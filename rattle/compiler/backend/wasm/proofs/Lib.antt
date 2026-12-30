@@ -720,8 +720,7 @@ gather-returns w =
     let next = rw w.in_ok-gather.is at w.gather.ensures.value in
     rw count (
       fetch-field {ab = 0 ∷ (0 + w.args.offset) ∷ tail} {mid = tail} grind_qf
-        (aligned (byte omega) omega omega (terminal64 omega (omega bound) λ e. absurd omega)
-          (omega bound))
+        (aligned (byte omega) omega omega (terminal64 omega (omega bound) λ e. absurd omega))
         (grind_qf next))
 
 pub slice_load-returns-then-len-eq0 {𝓁} : slice_load-returns-then-len-eq0-goal {𝓁}
@@ -748,11 +747,9 @@ slice_load-returns w more rest scopes debt onward d ctx m platform st p n q k bu
       (load-fields {off = offset} {source = operand_of w.args.place.pointer} {positions = [ 0, 4 ]}
         {after = after} tt (included ctx ready.1 (operand_of w.args.place.pointer))
         (fetch-field {ab = 0 ∷ (offset + 0) ∷ mid} {mid = mid} grind_qf
-          (aligned (byte omega) omega omega (terminal64 omega (omega bound) λ last. absurd omega)
-            (omega bound))
+          (aligned (byte omega) omega omega (terminal64 omega (omega bound) λ last. absurd omega))
           (fetch-field {ab = 0 ∷ (offset + 4) ∷ after} {mid = after} grind_qf
-            (aligned (byte omega) omega omega (terminal64 omega bound λ last. absurd omega)
-              (omega bound))
+            (aligned (byte omega) omega omega (terminal64 omega bound λ last. absurd omega))
             no-fetch))
         grind_qf grind_qf grind_qf (onward d ctx m platform st p n q k built ready))
 
@@ -771,9 +768,9 @@ scatter-returns-then-count-le2 w =
         {arg = 0 ∷ (w.args.offset + 4) ∷ w.middle-rest.result.now} {mid = w.middle-rest.result.now}
         {idx' = w.middle-next.result.now} {arg' = 0 ∷ w.args.offset ∷ w.middle-tail.result.now}
         grind_qf grind_qf
-        (aligned (byte omega) omega omega (terminal64 omega high λ e. absurd omega) (omega high))
+        (aligned (byte omega) omega omega (terminal64 omega high λ e. absurd omega))
         grind_qf grind_qf
-        (aligned (byte omega) omega omega (terminal64 omega low λ e. absurd omega) (omega low)))
+        (aligned (byte omega) omega omega (terminal64 omega low λ e. absurd omega)))
 
 pub scatter-returns-then-count-eq0 {𝓁} : scatter-returns-then-count-eq0-goal {𝓁}
 scatter-returns-then-count-eq0 w =
@@ -786,7 +783,7 @@ scatter-returns-then-op-eq58 w =
       (put-field {op = 58} {idx = w.middle-index.result.now}
         {arg = 0 ∷ w.args.offset ∷ w.middle-rest.result.now} {after = w.middle-rest.result.now}
         grind_qf grind_qf refl omega
-        (aligned (byte omega) omega omega (terminal64 omega bound λ e. absurd omega) (omega bound))
+        (aligned (byte omega) omega omega (terminal64 omega bound λ e. absurd omega))
         (λ e. absurd (cc e)) no-writes)
 
 pub scatter-returns-then-op-eq54 {𝓁} : scatter-returns-then-op-eq54-goal {𝓁}
@@ -796,7 +793,7 @@ scatter-returns-then-op-eq54 w =
       (put-field {op = 54} {idx = w.middle-index.result.now}
         {arg = 0 ∷ w.args.offset ∷ w.middle-rest.result.now} {after = w.middle-rest.result.now}
         grind_qf grind_qf refl omega
-        (aligned (byte omega) omega omega (terminal64 omega bound λ e. absurd omega) (omega bound))
+        (aligned (byte omega) omega omega (terminal64 omega bound λ e. absurd omega))
         (λ e. absurd (cc e)) no-writes)
 
 pub scatter-returns {𝓁} : scatter-returns-goal {𝓁}
@@ -811,7 +808,7 @@ scatter-returns w =
     rw count (
       put-field {op = 54} {idx = w.middle-index.result.now} {arg = 0 ∷ w.args.offset ∷ tail}
         {after = tail} grind_qf grind_qf refl omega
-        (aligned (byte omega) omega omega (terminal64 omega bound λ e. absurd omega) (omega bound))
+        (aligned (byte omega) omega omega (terminal64 omega bound λ e. absurd omega))
         (λ rev. omega (length-widths w.args.last (suc (w.args.count - 2)), showbound rev))
         (grind_qf next))
 
@@ -868,8 +865,7 @@ literal_bytes-returns w =
         put-byte {val = w.element-raw.value ∷ 58 ∷ 0 ∷ w.args.offset ∷ tail}
           {memarg = 0 ∷ w.args.offset ∷ tail} {more = tail} grind_qf
           (positive omega small λ e. absurd omega) (omega small)
-          (aligned (byte omega) omega omega (terminal64 omega bound λ e. absurd omega)
-            (omega bound))
+          (aligned (byte omega) omega omega (terminal64 omega bound λ e. absurd omega))
           (grind_qf next.1))
 
 pub order_array-returns {𝓁} : order_array-returns-goal {𝓁}
@@ -927,7 +923,7 @@ continuation-returns-in-Load w d ctx m platform st p n q k built ready =
     rw (w.in-Assign.is, w.in-Load.is)
       (load-at {off = target.3} {arg = 0} {ab = 0 ∷ 0 ∷ 33 ∷ bytes} {tb = bytes} tt target.4
         target.7 (target.9 ctx ready.1) (rw shape at target.5)
-        (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega)
+        (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
         grind_qf grind_qf grind_qf (rest d ctx m platform st p n q k built ready))
 
 pub continuation-returns-in-Store {𝓁} : continuation-returns-in-Store-goal {𝓁}
@@ -940,7 +936,7 @@ continuation-returns-in-Store w d ctx m platform st p n q k built ready =
     rw w.in-Store.is (
       store-at {off = target.3} {arg = 0} {mid = ops.2.now} {ab = 0 ∷ 0 ∷ tail} {after = tail} tt
         target.4 (target.8 refl) (target.9 ctx ready.1) target.5 grind_qf
-        (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega)
+        (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
         (rest d ctx m platform st p n q k built ready))
 
 pub destination-returns-then-index-eq0 {𝓁} : destination-returns-then-index-eq0-goal {𝓁}
@@ -1149,7 +1145,7 @@ inspect_bound-returns known _ =
             rw w.in-Some.is ((grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf,
                 grind_qf),
               grind_qf, grind_qf, (runtime, grind_qf, grind_qf, limits bound.0, rw bound.1 refl,
-              bound.2))
+              bound.2, rw bound.1 (grind_qf only (w.memory_is_64.ensures.value, w.if-memory_is_64.is, bound.1))))
         | inr w ↦ rw w.in-None.is tt
       ])
 

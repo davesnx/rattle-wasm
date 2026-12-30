@@ -1,0 +1,290 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim use ⊥
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleWasm.Binary use byte, terminal64
+from RattleWasm.Machine use Exported, here, later
+from RattleWasm.Module use
+    Counted, Decodes, Element, Export, Module, Resolved, Typed, Valid, bounded-memory, decoded,
+    done, empty, export-content, exports-in-range, extra-memory, function, global, global-type,
+    has-memory, in-range, item, known, magic, memory, memory-content, memory-export, references,
+    resolved-none, segments-placed, start, table-extern, tag-extern, typed-none, uncounted, vector,
+    wide-memory
+from RattleWasm.Typing use Signature
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, length
+from std.Bool use false, true
+from std.List use List, List-discrete, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, some
+from std.Path use ap, refl, ◌≡◌
+
+pub data CoreExport (m : Module) : Export → Type 0 where
+  core-function : (name : List ℕ) (i : ℕ)
+      → i < length m.functions
+      → CoreExport m (record { name = name; target = function i })
+  core-table : (name : List ℕ) (i : ℕ)
+      → i < length m.tables
+      → CoreExport m (record { name = name; target = table-extern i })
+  core-memory : (name : List ℕ)
+      → has-memory m.memory ≡ true
+      → CoreExport m (record { name = name; target = memory })
+  core-extra-memory : (name : List ℕ) (i : ℕ)
+      → i < length m.extra
+      → CoreExport m (record { name = name; target = extra-memory i })
+  core-global : (name : List ℕ) (i : ℕ)
+      → i < length m.globals
+      → CoreExport m (record { name = name; target = global i })
+  core-tag : (name : List ℕ) (i : ℕ)
+      → i < length m.tags
+      → CoreExport m (record { name = name; target = tag-extern i })
+
+pub data CoreExports (m : Module) : List Export → Type 0 where
+  core-empty : CoreExports m []
+  core-next :
+      {e : Export} {es : List Export} → CoreExport m e → CoreExports m es → CoreExports m (e ∷ es)
+
+pub data CoreNameAbsent (name : List ℕ) : List Export → Type 0 where
+  name-absent-empty : CoreNameAbsent name []
+  name-absent-next : {e : Export} {es : List Export}
+      → name ≢ e.name
+      → CoreNameAbsent name es
+      → CoreNameAbsent name (e ∷ es)
+
+pub data CoreDistinctNames : List Export → Type 0 where
+  names-empty : CoreDistinctNames []
+  names-next : {e : Export} {es : List Export}
+      → CoreNameAbsent e.name es
+      → CoreDistinctNames es
+      → CoreDistinctNames (e ∷ es)
+
+decide-absent : (name : List ℕ) (es : List Export) → Dec (CoreNameAbsent name es)
+decide-absent name [] = yes name-absent-empty
+decide-absent name (e ∷ es) = elim (List-discrete ℕ_discrete name e.name) [
+  | yes same ↦ no (elim [ name-absent-next different _ ↦ different same ])
+  | no different ↦ elim (decide-absent name es) [
+    | yes rest ↦ yes (name-absent-next different rest)
+    | no found ↦ no (elim [ name-absent-next _ rest ↦ found rest ])
+  ]
+]
+
+pub decide-names : (es : List Export) → Dec (CoreDistinctNames es)
+decide-names [] = yes names-empty
+decide-names (e ∷ es) = elim (decide-absent e.name es) [
+  | no found ↦ no (elim [ names-next fresh _ ↦ found fresh ])
+  | yes fresh ↦ elim (decide-names es) [
+    | yes rest ↦ yes (names-next fresh rest)
+    | no duplicate ↦ no (elim [ names-next _ rest ↦ duplicate rest ])
+  ]
+]
+
+pub absent-at : {name : List ℕ} {es : List Export} {e : Export}
+    → CoreNameAbsent name es
+    → (i : ℕ) → get_elem? es i ≡ some e
+    → name ≢ e.name
+absent-at name-absent-empty i found = absurd (grind found)
+absent-at (name-absent-next distinct rest) zero found = grind (found, distinct)
+absent-at (name-absent-next distinct rest) (suc i) found = absent-at rest i found
+
+pub distinct-lookup : {es : List Export} {name : List ℕ} {index : ℕ}
+    → CoreDistinctNames es
+    → (i : ℕ) → get_elem? es i ≡ some (record { name = name; target = function index })
+    → Exported es name index
+distinct-lookup names-empty i found = absurd (grind found)
+distinct-lookup (names-next {e} absent rest) zero found =
+    let same : e ≡ _ = cc found in rw same here
+distinct-lookup (names-next absent rest) (suc i) found =
+    later (absent-at absent i found) (distinct-lookup rest i found)
+
+pub exported-head : {e : Export} {es : List Export} {name : List ℕ} {i : ℕ}
+    → Exported (e ∷ es) name i
+    → e.name ≡ name
+    → e.target ≡ function i
+exported-head here _ = refl
+exported-head (later different _) same = absurd (different same)
+
+pub exported-tail : {e : Export} {es : List Export} {name : List ℕ} {i : ℕ}
+    → Exported (e ∷ es) name i
+    → (e.name ≡ name → ⊥)
+    → Exported es name i
+exported-tail here different = absurd (different refl)
+exported-tail (later _ rest) _ = rest
+
+pub distinct-index : {es : List Export} {a b : Export} (i j : ℕ)
+    → CoreDistinctNames es
+    → get_elem? es i ≡ some a
+    → get_elem? es j ≡ some b
+    → a.name ≡ b.name
+    → i ≡ j
+distinct-index i j names-empty first second equal = absurd (grind first)
+distinct-index zero zero (names-next absent rest) first second equal = refl
+distinct-index zero (suc j) (names-next absent rest) first second equal =
+    absurd (absent-at absent j second (cc (first, equal)))
+distinct-index (suc i) zero (names-next absent rest) first second equal =
+    absurd (absent-at absent i first (cc (second, equal)))
+distinct-index (suc i) (suc j) (names-next absent rest) first second equal =
+    ap suc (distinct-index i j rest first second equal)
+
+pub distinct-by-index : (es : List Export)
+    → ((a b : Export) (i j : ℕ)
+        → get_elem? es i ≡ some a
+        → get_elem? es j ≡ some b
+        → a.name ≡ b.name
+        → i ≡ j)
+    → CoreDistinctNames es
+distinct-by-index [] unique = names-empty
+distinct-by-index (e ∷ es) unique =
+    names-next (absent es λ a i found same. omega (unique e a zero (suc i) refl found same)) (
+      distinct-by-index es
+        λ a b i j first second same. omega (unique a b (suc i) (suc j) first second same))
+  where
+    absent : (rest : List Export)
+        → ((a : Export) (i : ℕ) → get_elem? rest i ≡ some a → e.name ≢ a.name)
+        → CoreNameAbsent e.name rest
+    absent [] fresh = name-absent-empty
+    absent (a ∷ rest) fresh =
+        name-absent-next (fresh a zero refl) (absent rest λ b i found. fresh b (suc i) found)
+
+pub record ValidWithNames (m : Module) : Type 0 where
+  pub valid : Valid m
+  pub distinct : CoreDistinctNames m.exports
+
+abbrev pub FunctionAt : List Export → List ℕ → ℕ → Type 0
+FunctionAt es name index =
+    (i : ℕ) × (get_elem? es i ≡ some (record { name = name; target = function index }))
+
+pub exported-position : {es : List Export} {name : List ℕ} {index : ℕ}
+    → Exported es name index
+    → FunctionAt es name index
+exported-position here = (0, refl)
+exported-position (later _ rest) = let (i, found) = exported-position rest in (suc i, found)
+
+pub validated-lookup : {m : Module} {name : List ℕ} {result : Option ℕ}
+    → ValidWithNames m
+    → ((index : ℕ) → result ≡ some index → Exported m.exports name index)
+    → ((index : ℕ) → Exported m.exports name index → result ≡ some index)
+    → (index : ℕ)
+    → (result ≡ some index → FunctionAt m.exports name index)
+      × (FunctionAt m.exports name index → result ≡ some index)
+validated-lookup valid sound complete index = (λ returned. exported-position (sound index returned),
+    λ found. complete index (distinct-lookup valid.distinct found.0 found.1))
+
+pub check-names : (m : Module) → Valid m → Dec (ValidWithNames m)
+check-names m valid = elim (decide-names m.exports) [
+  | yes distinct ↦ yes (record { valid = valid; distinct = distinct })
+  | no duplicate ↦ no λ v. duplicate v.distinct
+]
+
+pub export-sound : (m : Module) (e : Export) → in-range m e.target ≡ true → CoreExport m e
+export-sound m (record { name = name; target = function i }) h = core-function name i (grind h)
+export-sound m (record { name = name; target = table-extern i }) h = core-table name i (grind h)
+export-sound m (record { name = name; target = memory }) h = core-memory name h
+export-sound m (record { name = name; target = extra-memory i }) h =
+    core-extra-memory name i (grind h)
+export-sound m (record { name = name; target = global i }) h = core-global name i (grind h)
+export-sound m (record { name = name; target = tag-extern i }) h = core-tag name i (grind h)
+
+pub export-complete : {m : Module} {e : Export} → CoreExport m e → in-range m e.target ≡ true
+export-complete (core-function name i h) = grind h
+export-complete (core-table name i h) = grind h
+export-complete (core-memory name h) = h
+export-complete (core-extra-memory name i h) = grind h
+export-complete (core-global name i h) = grind h
+export-complete (core-tag name i h) = grind h
+
+pub exports-sound :
+    (m : Module) (es : List Export) → exports-in-range m es ≡ true → CoreExports m es
+exports-sound m [] h = core-empty
+exports-sound m (e ∷ es) h = core-next (export-sound m e (grind h)) (exports-sound m es (grind h))
+
+pub exports-complete :
+    {m : Module} {es : List Export} → CoreExports m es → exports-in-range m es ≡ true
+exports-complete core-empty = refl
+exports-complete (core-next e es) = grind (export-complete e, exports-complete es)
+
+pub valid-exports : {m : Module} → Valid m → CoreExports m m.exports
+valid-exports {m} v = exports-sound m m.exports v.exported
+
+pub export-rejection : {m : Module} {e : Export} → CoreExport m e → in-range m e.target ≡ false → ⊥
+export-rejection e refused = cc (export-complete e, refused)
+
+pub exports-rejection :
+    {m : Module} {es : List Export} → CoreExports m es → exports-in-range m es ≡ false → ⊥
+exports-rejection es refused = cc (exports-complete es, refused)
+
+pub valid-from-core-exports :
+    (m : Module) (count-proof : Counted m.declared m.segments) (functions : List Signature)
+    → Resolved m.types m.functions functions
+    → Typed
+        (map global-type m.globals)
+        (has-memory m.memory)
+        (wide-memory m.memory)
+        (map (λ l. l.wide) m.extra)
+        m.declared m.tables
+        (map (λ e. e.external) m.elements)
+        (references m.globals m.exports m.elements m.tables)
+        m.tags m.types functions functions m.codes
+    → CoreExports m m.exports
+    → segments-placed m ≡ true
+    → ((i a n : ℕ) (e : Element)
+        → get_elem? m.elements i ≡ some e
+        → get_elem? e.entries a ≡ some n
+        → n < 4294967297)
+    → ((i : ℕ)
+        → m.initializer ≡ some i
+        → (t : ℕ) × (get_elem? m.functions i ≡ some t)
+          × (get_elem? m.types t ≡ some (record { parameters = []; results = [] })))
+    → Valid m
+valid-from-core-exports m count-proof functions resolved bodies exported placed element-bounds
+      starting =
+    record {
+      counted = count-proof;
+      functions = functions;
+      resolved = resolved;
+      bodies = bodies;
+      exported = exports-complete exported;
+      placed = placed;
+      element-bounds = element-bounds;
+      starting = starting;
+    }
+
+abbrev pub duplicate-module : Module
+duplicate-module = record empty {
+  memory = some (record { minimum = 0; maximum = 1; wide = false });
+  exports =
+      [ record { name = [ 102 ]; target = memory }, record { name = [ 102 ]; target = memory } ];
+}
+
+abbrev pub duplicate-bytes : List ℕ
+duplicate-bytes = magic ++ [ 5, 4, 1, 1, 0, 1, 7, 9, 2, 1, 102, 2, 0, 1, 102, 2, 0 ]
+
+pub duplicate-decoded : Decodes duplicate-bytes duplicate-module
+duplicate-decoded =
+    decoded
+      (known
+        (known start (byte omega) omega omega (
+          memory-content (
+            bounded-memory (byte omega) (terminal64 omega omega λ _. omega)
+              (terminal64 omega omega λ _. omega) omega omega)))
+        (byte omega) omega omega
+        (export-content (
+          vector (byte omega) (
+            item (memory-export (byte omega) omega refl (byte omega))
+              (item (memory-export (byte omega) omega refl (byte omega)) done)))))
+      uncounted
+
+pub duplicate-valid : Valid duplicate-module
+duplicate-valid =
+    valid-from-core-exports duplicate-module uncounted [] resolved-none typed-none
+      (core-next (core-memory [ 102 ] refl) (core-next (core-memory [ 102 ] refl) core-empty)) refl
+      (λ i a n e exists value. absurd (grind exists)) λ i exists. absurd (cc exists)
+
+pub duplicate-name-rejected : CoreDistinctNames duplicate-module.exports → ⊥
+duplicate-name-rejected (names-next (name-absent-next distinct _) _) = distinct refl
+
+pub valid-insufficient :
+    ((bytes : List ℕ) (m : Module) → Decodes bytes m → Valid m → ValidWithNames m) → ⊥
+valid-insufficient complete =
+    duplicate-name-rejected
+      (complete duplicate-bytes duplicate-module duplicate-decoded duplicate-valid).distinct

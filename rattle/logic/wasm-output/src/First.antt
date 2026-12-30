@@ -15,7 +15,8 @@ from RattleLanguage.Target use Target as Platform, wasm_js
 from RattleLanguage.Types use Concrete, scalar
 from RattleLanguage.Value use Callee as Instance, Value
 from RattleMemory.Memory use Memory
-from RattleWasm.Binary use Signed32, byte, continued, more, positive, terminal, terminal64
+from RattleWasm.Binary use
+    Signed32, byte, continued, continued64, more, positive, terminal, terminal64
 from RattleWasm.Execution use
     binary-step, copies, declared, get-local, group, literal, none-left, zeros
 from RattleWasm.Machine use
@@ -23,7 +24,7 @@ from RattleWasm.Machine use
     invocation, memory-size, out, pages, plain
 from RattleWasm.Module use
     Code, Decodes, FunctionType, Module, Valid, bounded-memory, code-content, code-entry,
-    context-with, decoded, done as done-items, export-content, function, function-content,
+    context-counted, decoded, done as done-items, export-content, function, function-content,
     function-export, function-type, global-content, global-entry, i32-constant, index, item, known,
     memory, memory-content, memory-export, resolved-none, resolved-one, start, type-content,
     typed-none, typed-one, uncounted, value-type, vector
@@ -90,7 +91,9 @@ abbrev pub first-module : Module
 first-module = record {
   types = [ binary, binary ];
   functions = [ 0, 1, 0 ];
-  memory = some (record { minimum = 257; maximum = 8192 });
+  tables = [];
+  memory = some (record { minimum = 257; maximum = 8192; wide = false });
+  extra = [];
   globals = [ record { mutable = true; scalar = i32; value = 16777216 } ];
   exports = [
     record { name = [ 102, 105, 114, 115, 116 ]; target = function 2 },
@@ -98,13 +101,17 @@ first-module = record {
   ];
   codes = [ record { locals = first-locals; code = first-code }, len-entry,
       record { locals = []; code = entry-code } ];
+  elements = [];
   segments = [];
+  declared = none;
+  tags = [];
+  initializer = none;
 }
 
 abbrev inside : Context
 inside =
-    context-with [ record { mutable = true; scalar = i32 } ] true [ binary, binary, binary ] binary
-      first-locals
+    context-counted [ record { mutable = true; scalar = i32 } ] true false [] none [] []
+      [ [ 0 ], [ 3, 0 ], [] ] [] first-module.types [ binary, binary, binary ] binary first-locals
 
 overflow : {ls : Labels} {rest : List ℕ} → Expression inside ([] ∷ ls) 11 (0 ∷ 11 ∷ rest) [] [] rest
 overflow = then trap end
@@ -160,9 +167,10 @@ taken-typed = then (const (positive omega omega λ last. absurd omega)) (
                   then (set (byte omega) refl) (
                     then (get (byte omega) refl) (
                       then
-                        (load-typed refl refl omega (
-                          aligned (byte omega) omega omega
-                            (terminal64 omega omega λ last. absurd omega) omega))
+                        (load-typed refl refl omega
+                          (aligned (byte omega) omega omega
+                            (terminal64 omega omega λ last. absurd omega))
+                          (inr omega))
                         (then (set (byte omega) refl)
                           (then (get (byte omega) refl) (then (set (byte omega) refl) end)))))))))))
 
@@ -244,7 +252,7 @@ first-emits ctx slice len =
                       (byte omega) refl omega
                       (loads tt (through-pointer (copied refl (one-get (byte omega) no-gets)))
                         (aligned (byte omega) omega omega
-                          (terminal64 omega omega λ last. absurd omega) omega)
+                          (terminal64 omega omega λ last. absurd omega))
                         (byte omega) refl omega
                         (sets (casts (copied refl (one-get (byte omega) no-gets))) (byte omega) refl
                           omega done))))))))
@@ -380,8 +388,8 @@ stack-base =
 
 abbrev pub outside : Context
 outside =
-    context-with [ record { mutable = true; scalar = i32 } ] true [ binary, binary, binary ] binary
-      []
+    context-counted [ record { mutable = true; scalar = i32 } ] true false [] none [] []
+      [ [ 0 ], [ 3, 0 ], [] ] [] first-module.types [ binary, binary, binary ] binary []
 
 pub refused : {rest : List ℕ} → Expression outside [ [], [ i32 ] ] 11 (0 ∷ 11 ∷ rest) [] [] rest
 refused = then trap end
@@ -458,9 +466,9 @@ first-decodes =
               (byte omega) omega omega
               (memory-content (
                 bounded-memory (byte omega)
-                  (continued omega omega omega (terminal omega omega λ last. absurd omega))
-                  (continued omega omega omega (terminal omega omega λ last. absurd omega)) omega
-                  omega)))
+                  (continued64 omega omega omega (terminal64 omega omega λ last. absurd omega))
+                  (continued64 omega omega omega (terminal64 omega omega λ last. absurd omega))
+                  omega omega)))
             (byte omega) omega omega
             (global-content (
               vector (byte omega) (
@@ -502,9 +510,11 @@ first-body = then (get (byte omega) refl) (
 
 pub len-body :
     Body
-      (context-with
+      (context-counted
         [ record { mutable = true; scalar = i32 } ]
-        true
+        true false [] none [] []
+        [ [ 0 ], [ 3, 0 ], [] ]
+        [] first-module.types
         [ binary, binary, binary ]
         binary len-locals)
       len-code
@@ -540,9 +550,13 @@ pub first-valid : Valid first-module
 first-valid = record {
   functions = [ binary, binary, binary ];
   resolved = resolved-one refl (resolved-one refl (resolved-one refl resolved-none));
-  bodies = typed-one first-body (typed-one len-body (typed-one entry-body typed-none));
+  bodies =
+      typed-one refl first-body (typed-one refl len-body (typed-one refl entry-body typed-none));
   exported = refl;
   placed = refl;
+  element-bounds = λ _ _ _ _ h _. grind h;
+  starting = λ _ h. grind h;
+  counted = uncounted;
 }
 
 -- Whatever the MIR function returns for a slice, in a program that has `len`, calling the export

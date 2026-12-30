@@ -3,10 +3,10 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌
 from RattleWasm.Binary use Signed32, Unsigned
-from RattleWasm.Numeric use BinaryOp, Scalar, UnaryOp
-from RattleWasm.Typing use Body, Context, block-type, i32
+from RattleWasm.Numeric use BinaryOp, Scalar, TruncOp, UnaryOp, saturate, trunc-in-range
+from RattleWasm.Typing use Body, Context, Written, block-type, i32
 from native.List use get_elem?, length, set
-from std.Bool use false
+from std.Bool use false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -23,6 +23,11 @@ pub data Groups : ℕ → List ℕ → List Scalar → List ℕ → Type 0 where
   none-left : {code : List ℕ} → Groups zero code [] code
   group : {count n : ℕ} {ty : Scalar} {bytes tail code : List ℕ} {more : List Scalar}
       → Unsigned 5 bytes n (block-type (some ty) ∷ tail)
+      → Groups count tail more code
+      → Groups (suc count) bytes (copies n ty more) code
+  group-written : {count n : ℕ} {ty : Scalar} {bytes middle tail code : List ℕ} {more : List Scalar}
+      → Unsigned 5 bytes n middle
+      → Written middle ty tail
       → Groups count tail more code
       → Groups (suc count) bytes (copies n ty more) code
 
@@ -55,12 +60,25 @@ pub data State : Type 0 where
   trapped : State
 
 pub data Transition : State → State → Type 0 where
+  nop : {rest stack ls : List ℕ} → Transition (running (1 ∷ rest) stack ls) (running rest stack ls)
   literal : {bytes rest stack ls : List ℕ} {value : ℕ}
       → Signed32 5 bytes value rest
       → Transition (running (65 ∷ bytes) stack ls) (running rest (value ∷ stack) ls)
   plus : {rest before after ls : List ℕ}
       → add-stack before ≡ some after
       → Transition (running (106 ∷ rest) before ls) (running rest after ls)
+  truncate : {op code x : ℕ} {rest s ls : List ℕ}
+      → TruncOp op code
+      → trunc-in-range code x ≡ true
+      → Transition (running (op ∷ rest) (x ∷ s) ls) (running rest (saturate code x ∷ s) ls)
+  truncate-trap : {op code x : ℕ} {rest s ls : List ℕ}
+      → TruncOp op code
+      → trunc-in-range code x ≡ false
+      → Transition (running (op ∷ rest) (x ∷ s) ls) trapped
+  truncate-sat : {code x : ℕ} {bytes rest s ls : List ℕ}
+      → Unsigned 5 bytes code rest
+      → code < 8
+      → Transition (running (252 ∷ bytes) (x ∷ s) ls) (running rest (saturate code x ∷ s) ls)
   unary-step : {op x : ℕ} {a b : Scalar} {f : ℕ → ℕ} {rest s ls : List ℕ}
       → UnaryOp op a b f
       → Transition (running (op ∷ rest) (x ∷ s) ls) (running rest (f x ∷ s) ls)
@@ -68,7 +86,7 @@ pub data Transition : State → State → Type 0 where
       → BinaryOp op a b f
       → f x y ≡ some z
       → Transition (running (op ∷ rest) (y ∷ x ∷ s) ls) (running rest (z ∷ s) ls)
-  zero-divisor : {op x y : ℕ} {a b : Scalar} {f : ℕ → ℕ → Option ℕ} {rest s ls : List ℕ}
+  binary-trap : {op x y : ℕ} {a b : Scalar} {f : ℕ → ℕ → Option ℕ} {rest s ls : List ℕ}
       → BinaryOp op a b f
       → f x y ≡ none
       → Transition (running (op ∷ rest) (y ∷ x ∷ s) ls) trapped
@@ -109,6 +127,14 @@ single-context locals = record {
   results = [ i32 ];
   globals = [];
   memory = false;
+  wide = false;
+  extra = [];
+  declared = none;
+  tables = [];
+  element-types = [];
+  refs = [ [], [ 1 ] ];
+  tags = [];
+  types = [];
 }
 
 pub data Invoke (bytes : List ℕ) (name budget value : ℕ) : Type 0 where

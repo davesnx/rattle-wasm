@@ -3,24 +3,41 @@
 
 from RattleGenerated.Prelude use ThisTarget
 mod Stack ⦃this_target : ThisTarget⦄ where
-from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌
+from RattleLanguage.Target use address_space
+from Rattle.core.specs.Lemmas.Auto use with_lists
+from Rattle.wasm.crate.needs use
+    validate-impl-Checker-m-table_types-loop-i-init-goal,
+    validate-impl-Checker-m-table_types-loop-i-preserved-goal,
+    validate-impl-Checker-m-table_types-returns-goal
 from Rattle.wasm.specs use
     Closes, block-scalar, branch-types, checker-context, closing-list, labels-of, result-list,
         stop-byte, opcode, plain-op, stacked, Holds, Instances, Popped, any-instance,
             known-instance, no-instances,
         scalar
 from Rattle.wasm.types use
-    Drop, Else, End, F32ConvertI32S, I32Add, I32And, I32Clz, I32Ctz, I32DivU, I32Eq, I32Eqz,
-    I32Extend8S,
-    I32GeU, I32GtU, I32LeU, I32LtS, I32LtU, I32Mul, I32Ne, I32Or, I32ReinterpretF32,
-    I32RemU, I32Shl,
+    F64Eq, F64Ne, F64Lt, F64Gt, F64Le, F64Ge,
+    F64Abs, F64Neg, F64Ceil, F64Floor, F64Trunc, F64Nearest, F64Sqrt, F64ReinterpretI64, I64ReinterpretF64,
+    F64Copysign, F64Add, F64Sub, F64Mul, F64Div, F64Min, F64Max,
+    F32ConvertI32U, F32ConvertI64S, F32ConvertI64U, F32DemoteF64, F64ConvertI32S, F64ConvertI32U, F64ConvertI64S, F64ConvertI64U, F64PromoteF32, Truncate,
+    F32Eq, F32Ne, F32Lt, F32Gt, F32Le, F32Ge,
+    F32Abs, F32Neg, F32ReinterpretI32, F32Copysign,
+    F32Ceil, F32Floor, F32Trunc, F32Nearest, F32Sqrt, F32Add, F32Sub, F32Mul, F32Div, F32Min, F32Max,
+    I32DivS, I32RemS, I64DivS, I64RemS, RefIsNull, RefAsNonNull,
+    I32ShrS, I32Rotl, I32Rotr, I64ShrS, I64Rotl, I64Rotr,
+    I32Popcnt, I64Popcnt, I32Extend16S, I64Extend8S, I64Extend16S, I64Extend32S,
+    Drop, Else, End, F32ConvertI32S, I32Add, I32And, I32Clz, I32Ctz, I32DivU, I32Eq, I32Eqz, Nop,
+    I32Extend8S, I32GeU, I32GtU, I32LeU, I32GtS, I32LeS, I32GeS, I64LtS, I64GtS, I64LeS, I64GeS,
+    I32LtS, I32LtU, I32Mul, I32Ne, I32Or, I32ReinterpretF32, I32RemU, I32Shl,
     I32ShrU, I32Sub, I32WrapI64, I32Xor, I64Add, I64And, I64Clz, I64Ctz, I64DivU, I64Eq, I64Eqz,
     I64ExtendI32S, I64ExtendI32U, I64GeU, I64GtU, I64LeU, I64LtU, I64Mul, I64Ne, I64Or, I64RemU,
     I64Shl,
     I64ShrU, I64Sub, I64Xor, Module, Op, Return, Select, Unreachable, ValueType, validate-Label
-from RattleWasm.Typing use Expression, push, results-of
-from RattleWasm.Numeric use Scalar, i32
-from native.List use get_elem?, length, length-append, take, take_left
+from RattleWasm.Binary use TableLabels, Unsigned, entry, fallback, unsigned-rest, unsigned-value
+from RattleWasm.Typing use Expression, Labels, SingleTargets, TableTypes, default-type, entry-type,
+    mixed-type, push, results-of, single-default, single-entry
+from RattleWasm.Numeric use Scalar, bottom, funcref, i32, reference
+from native.List use get_elem?, length, length-append, length-map, take, take_left
 from native.Bool use eqb
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], append_assoc, map, map-append, reverse, reverse-cons, ◌++◌, ◌∷◌
@@ -83,7 +100,10 @@ plain-byte byte op found =
     elim (cond-some (eqb byte 0) (some Unreachable) _ op found) [
       | inl hit ↦ grind only (hit.0, hit.1)
       | inr no-0 ↦
-    elim (cond-some (eqb byte 5) (some Else) _ op no-0.1) [
+    elim (cond-some (eqb byte 1) (some Nop) _ op no-0.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-nop ↦
+    elim (cond-some (eqb byte 5) (some Else) _ op no-nop.1) [
       | inl hit ↦ grind only (hit.0, hit.1)
       | inr no-1 ↦
     elim (cond-some (eqb byte 11) (some End) _ op no-1.1) [
@@ -95,7 +115,7 @@ plain-byte byte op found =
     elim (cond-some (eqb byte 26) (some Drop) _ op no-3.1) [
       | inl hit ↦ grind only (hit.0, hit.1)
       | inr no-4 ↦
-    elim (cond-some (eqb byte 27) (some Select) _ op no-4.1) [
+    elim (cond-some (eqb byte 27) (some (Select none)) _ op no-4.1) [
       | inl hit ↦ grind only (hit.0, hit.1)
       | inr no-5 ↦
     elim (cond-some (eqb byte 69) (some I32Eqz) _ op no-5.1) [
@@ -113,13 +133,22 @@ plain-byte byte op found =
     elim (cond-some (eqb byte 73) (some I32LtU) _ op no-9.1) [
       | inl hit ↦ grind only (hit.0, hit.1)
       | inr no-10 ↦
-    elim (cond-some (eqb byte 75) (some I32GtU) _ op no-10.1) [
+    elim (cond-some (eqb byte 74) (some I32GtS) _ op no-10.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-I32GtS ↦
+    elim (cond-some (eqb byte 75) (some I32GtU) _ op no-I32GtS.1) [
       | inl hit ↦ grind only (hit.0, hit.1)
       | inr no-11 ↦
-    elim (cond-some (eqb byte 77) (some I32LeU) _ op no-11.1) [
+    elim (cond-some (eqb byte 76) (some I32LeS) _ op no-11.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-I32LeS ↦
+    elim (cond-some (eqb byte 77) (some I32LeU) _ op no-I32LeS.1) [
       | inl hit ↦ grind only (hit.0, hit.1)
       | inr no-12 ↦
-    elim (cond-some (eqb byte 79) (some I32GeU) _ op no-12.1) [
+    elim (cond-some (eqb byte 78) (some I32GeS) _ op no-12.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-I32GeS ↦
+    elim (cond-some (eqb byte 79) (some I32GeU) _ op no-I32GeS.1) [
       | inl hit ↦ grind only (hit.0, hit.1)
       | inr no-13 ↦
     elim (cond-some (eqb byte 80) (some I64Eqz) _ op no-13.1) [
@@ -131,16 +160,28 @@ plain-byte byte op found =
     elim (cond-some (eqb byte 82) (some I64Ne) _ op no-15.1) [
       | inl hit ↦ grind only (hit.0, hit.1)
       | inr no-16 ↦
-    elim (cond-some (eqb byte 84) (some I64LtU) _ op no-16.1) [
+    elim (cond-some (eqb byte 83) (some I64LtS) _ op no-16.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-I64LtS ↦
+    elim (cond-some (eqb byte 84) (some I64LtU) _ op no-I64LtS.1) [
       | inl hit ↦ grind only (hit.0, hit.1)
       | inr no-17 ↦
-    elim (cond-some (eqb byte 86) (some I64GtU) _ op no-17.1) [
+    elim (cond-some (eqb byte 85) (some I64GtS) _ op no-17.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-I64GtS ↦
+    elim (cond-some (eqb byte 86) (some I64GtU) _ op no-I64GtS.1) [
       | inl hit ↦ grind only (hit.0, hit.1)
       | inr no-18 ↦
-    elim (cond-some (eqb byte 88) (some I64LeU) _ op no-18.1) [
+    elim (cond-some (eqb byte 87) (some I64LeS) _ op no-18.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-I64LeS ↦
+    elim (cond-some (eqb byte 88) (some I64LeU) _ op no-I64LeS.1) [
       | inl hit ↦ grind only (hit.0, hit.1)
       | inr no-19 ↦
-    elim (cond-some (eqb byte 90) (some I64GeU) _ op no-19.1) [
+    elim (cond-some (eqb byte 89) (some I64GeS) _ op no-19.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-I64GeS ↦
+    elim (cond-some (eqb byte 90) (some I64GeU) _ op no-I64GeS.1) [
       | inl hit ↦ grind only (hit.0, hit.1)
       | inr no-20 ↦
     elim (cond-some (eqb byte 103) (some I32Clz) _ op no-20.1) [
@@ -233,9 +274,253 @@ plain-byte byte op found =
     elim (cond-some (eqb byte 192) (some I32Extend8S) _ op no-49.1) [
       | inl hit ↦ grind only (hit.0, hit.1)
       | inr no-50 ↦
-    grind only (no-50.1)
-    ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ]
+    elim (cond-some (eqb byte 105) (some I32Popcnt) _ op no-50.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-51 ↦
+    elim (cond-some (eqb byte 123) (some I64Popcnt) _ op no-51.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-52 ↦
+    elim (cond-some (eqb byte 193) (some I32Extend16S) _ op no-52.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-53 ↦
+    elim (cond-some (eqb byte 194) (some I64Extend8S) _ op no-53.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-54 ↦
+    elim (cond-some (eqb byte 195) (some I64Extend16S) _ op no-54.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-55 ↦
+    elim (cond-some (eqb byte 196) (some I64Extend32S) _ op no-55.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-56 ↦
+    elim (cond-some (eqb byte 117) (some I32ShrS) _ op no-56.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-57 ↦
+    elim (cond-some (eqb byte 119) (some I32Rotl) _ op no-57.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-58 ↦
+    elim (cond-some (eqb byte 120) (some I32Rotr) _ op no-58.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-59 ↦
+    elim (cond-some (eqb byte 135) (some I64ShrS) _ op no-59.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-60 ↦
+    elim (cond-some (eqb byte 137) (some I64Rotl) _ op no-60.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-61 ↦
+    elim (cond-some (eqb byte 138) (some I64Rotr) _ op no-61.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-62 ↦
+    elim (cond-some (eqb byte 109) (some I32DivS) _ op no-62.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-63 ↦
+    elim (cond-some (eqb byte 111) (some I32RemS) _ op no-63.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-64 ↦
+    elim (cond-some (eqb byte 127) (some I64DivS) _ op no-64.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-65 ↦
+    elim (cond-some (eqb byte 129) (some I64RemS) _ op no-65.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-66 ↦
+    elim (cond-some (eqb byte 209) (some RefIsNull) _ op no-66.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr not-is-null ↦
+    elim (cond-some (eqb byte 212) (some RefAsNonNull) _ op not-is-null.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr not-null ↦
+    elim (cond-some (eqb byte 91) (some F32Eq) _ op not-null.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-67 ↦
+    elim (cond-some (eqb byte 92) (some F32Ne) _ op no-67.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-68 ↦
+    elim (cond-some (eqb byte 93) (some F32Lt) _ op no-68.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-69 ↦
+    elim (cond-some (eqb byte 94) (some F32Gt) _ op no-69.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-70 ↦
+    elim (cond-some (eqb byte 95) (some F32Le) _ op no-70.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-71 ↦
+    elim (cond-some (eqb byte 96) (some F32Ge) _ op no-71.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-72 ↦
+    elim (cond-some (eqb byte 139) (some F32Abs) _ op no-72.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-73 ↦
+    elim (cond-some (eqb byte 140) (some F32Neg) _ op no-73.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-74 ↦
+    elim (cond-some (eqb byte 190) (some F32ReinterpretI32) _ op no-74.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-75 ↦
+    elim (cond-some (eqb byte 152) (some F32Copysign) _ op no-75.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-76 ↦
+    elim (cond-some (eqb byte 141) (some F32Ceil) _ op no-76.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-77 ↦
+    elim (cond-some (eqb byte 142) (some F32Floor) _ op no-77.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-78 ↦
+    elim (cond-some (eqb byte 143) (some F32Trunc) _ op no-78.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-79 ↦
+    elim (cond-some (eqb byte 144) (some F32Nearest) _ op no-79.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-80 ↦
+    elim (cond-some (eqb byte 145) (some F32Sqrt) _ op no-80.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-81 ↦
+    elim (cond-some (eqb byte 146) (some F32Add) _ op no-81.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-82 ↦
+    elim (cond-some (eqb byte 147) (some F32Sub) _ op no-82.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-83 ↦
+    elim (cond-some (eqb byte 148) (some F32Mul) _ op no-83.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-84 ↦
+    elim (cond-some (eqb byte 149) (some F32Div) _ op no-84.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-85 ↦
+    elim (cond-some (eqb byte 150) (some F32Min) _ op no-85.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-86 ↦
+    elim (cond-some (eqb byte 151) (some F32Max) _ op no-86.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-87 ↦
+    elim (cond-some (eqb byte 97) (some F64Eq) _ op no-87.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-88 ↦
+    elim (cond-some (eqb byte 98) (some F64Ne) _ op no-88.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-89 ↦
+    elim (cond-some (eqb byte 99) (some F64Lt) _ op no-89.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-90 ↦
+    elim (cond-some (eqb byte 100) (some F64Gt) _ op no-90.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-91 ↦
+    elim (cond-some (eqb byte 101) (some F64Le) _ op no-91.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-92 ↦
+    elim (cond-some (eqb byte 102) (some F64Ge) _ op no-92.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-93 ↦
+    elim (cond-some (eqb byte 153) (some F64Abs) _ op no-93.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-94 ↦
+    elim (cond-some (eqb byte 154) (some F64Neg) _ op no-94.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-95 ↦
+    elim (cond-some (eqb byte 155) (some F64Ceil) _ op no-95.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-96 ↦
+    elim (cond-some (eqb byte 156) (some F64Floor) _ op no-96.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-97 ↦
+    elim (cond-some (eqb byte 157) (some F64Trunc) _ op no-97.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-98 ↦
+    elim (cond-some (eqb byte 158) (some F64Nearest) _ op no-98.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-99 ↦
+    elim (cond-some (eqb byte 159) (some F64Sqrt) _ op no-99.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-100 ↦
+    elim (cond-some (eqb byte 191) (some F64ReinterpretI64) _ op no-100.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-101 ↦
+    elim (cond-some (eqb byte 189) (some I64ReinterpretF64) _ op no-101.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-102 ↦
+    elim (cond-some (eqb byte 166) (some F64Copysign) _ op no-102.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-103 ↦
+    elim (cond-some (eqb byte 160) (some F64Add) _ op no-103.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-104 ↦
+    elim (cond-some (eqb byte 161) (some F64Sub) _ op no-104.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-105 ↦
+    elim (cond-some (eqb byte 162) (some F64Mul) _ op no-105.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-106 ↦
+    elim (cond-some (eqb byte 163) (some F64Div) _ op no-106.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-107 ↦
+    elim (cond-some (eqb byte 164) (some F64Min) _ op no-107.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-108 ↦
+    elim (cond-some (eqb byte 165) (some F64Max) _ op no-108.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-109 ↦
+    elim (cond-some (eqb byte 179) (some F32ConvertI32U) _ op no-109.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-110 ↦
+    elim (cond-some (eqb byte 180) (some F32ConvertI64S) _ op no-110.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-111 ↦
+    elim (cond-some (eqb byte 181) (some F32ConvertI64U) _ op no-111.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-112 ↦
+    elim (cond-some (eqb byte 182) (some F32DemoteF64) _ op no-112.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-113 ↦
+    elim (cond-some (eqb byte 183) (some F64ConvertI32S) _ op no-113.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-114 ↦
+    elim (cond-some (eqb byte 184) (some F64ConvertI32U) _ op no-114.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-115 ↦
+    elim (cond-some (eqb byte 185) (some F64ConvertI64S) _ op no-115.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-116 ↦
+    elim (cond-some (eqb byte 186) (some F64ConvertI64U) _ op no-116.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-117 ↦
+    elim (cond-some (eqb byte 187) (some F64PromoteF32) _ op no-117.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-118 ↦
+    elim (cond-some (eqb byte 168) (some (Truncate 0)) _ op no-118.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-119 ↦
+    elim (cond-some (eqb byte 169) (some (Truncate 1)) _ op no-119.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-120 ↦
+    elim (cond-some (eqb byte 170) (some (Truncate 2)) _ op no-120.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-121 ↦
+    elim (cond-some (eqb byte 171) (some (Truncate 3)) _ op no-121.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-122 ↦
+    elim (cond-some (eqb byte 174) (some (Truncate 4)) _ op no-122.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-123 ↦
+    elim (cond-some (eqb byte 175) (some (Truncate 5)) _ op no-123.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-124 ↦
+    elim (cond-some (eqb byte 176) (some (Truncate 6)) _ op no-124.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-125 ↦
+    elim (cond-some (eqb byte 177) (some (Truncate 7)) _ op no-125.1) [
+      | inl hit ↦ grind only (hit.0, hit.1)
+      | inr no-126 ↦
+    grind only (no-126.1)
+    ] ] ] ] ] ] ] ]
+    ] ] ] ] ] ] ] ] ]
+    ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ]
     ] ] ] ] ] ] ] ] ] ] ]
+    ] ] ] ]
+    ] ] ] ] ] ]
+    ] ] ] ]
+    ] ] ] ] ] ]
+    ] ] ] ] ] ]
+    ] ] ] ] ] ] ]
+    ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ] ]
+    ] ] ] ] ] ] ] ] ] ] ] ] ] ]
 
 pub stacked-snoc : (types : List ValueType) (ty : ValueType)
     → reverse (map scalar (types ++ [ ty ])) ≡ scalar ty ∷ reverse (map scalar types)
@@ -319,35 +604,51 @@ pub popped-mono : {P Q : List Scalar → Type 0} (popped : Option ValueType)
 popped-mono (some ty) weaken s found = weaken (scalar ty) s found
 popped-mono none weaken s found = weaken i32 s (found i32)
 
-pub select-none : {unreachable : Bool} {P Q : List Scalar → Type 0}
-    (values : List (Option ValueType))
-    → Holds unreachable values (Popped none (Popped none P))
-    → ((t : Scalar) (below : List Scalar) → P (t ∷ t ∷ below) → Q (t ∷ below))
-    → Holds unreachable (values ++ [ none ]) Q
-select-none values holds weaken s junk instances adjust =
+pub popped-reference : {P Q : List Scalar → Type 0} (operand : Option ValueType)
+    → ((ty : ValueType) → operand ≡ some ty → reference (scalar ty) ≡ true)
+    → ((t : Scalar) (s : List Scalar) → reference t ≡ true → P (t ∷ s) → Q s)
+    → (s : List Scalar) → Popped operand P s → Q s
+popped-reference (some ty) valid step s found = step (scalar ty) s (valid ty refl) found
+popped-reference none _ step s found = step funcref s refl (found funcref)
+
+pub as-non-null-holds : {unreachable : Bool} {values : List (Option ValueType)}
+    {P Q : List Scalar → Type 0} (operand : Option ValueType)
+    → ((ty : ValueType) → operand ≡ some ty → reference (scalar ty) ≡ true)
+    → Holds unreachable values (Popped operand P)
+    → ((t : Scalar) (below : List Scalar) → reference t ≡ true → P (t ∷ below) → Q (t ∷ below))
+    → ((t : Scalar) (below : List Scalar) → P (bottom ∷ below) → Q (t ∷ below))
+    → Holds unreachable (values ++ [ operand ]) Q
+as-non-null-holds {values = values} {P = P} (some a) valid holds step _ s junk instances adjust =
+    let (below, on, kept) = holds-push {P = Popped (some a) P} values a holds s junk instances adjust in
+    rw on (step (scalar a) below (valid a refl) kept)
+as-non-null-holds {values = values} none _ holds _ unknown s junk instances adjust =
     let (t, below, is, rest) = any-inverse (rw (reverse-snoc values none) at instances) in
-    rw is (weaken t (below ++ junk) (holds below junk rest adjust t t))
+    rw is (unknown t (below ++ junk) (holds below junk rest adjust bottom))
 
 pub select-holds : {unreachable : Bool} {values : List (Option ValueType)}
     {P Q : List Scalar → Type 0} (left right : Option ValueType)
     → ((a b : ValueType) → left ≡ some a → right ≡ some b → a ≡ b)
+    → ((ty : ValueType) → elim left [ | some x ↦ some x | none ↦ right ] ≡ some ty
+        → reference (scalar ty) ≡ false)
     → Holds unreachable values (Popped left (Popped right P))
-    → ((t : Scalar) (below : List Scalar) → P (t ∷ t ∷ below) → Q (t ∷ below))
+    → ((t : Scalar) (below : List Scalar) → reference t ≡ false → P (t ∷ t ∷ below) → Q (t ∷ below))
+    → ((t : Scalar) (below : List Scalar) → P (bottom ∷ bottom ∷ below) → Q (t ∷ below))
     → Holds unreachable (values ++ [ elim left [ | some x ↦ some x | none ↦ right ] ]) Q
-select-holds {values = values} {P = P} (some a) (some b) same holds weaken s junk instances adjust =
+select-holds {values = values} {P = P} (some a) (some b) same valid holds step _ s junk instances adjust =
     let (below, on, kept) = holds-push {P = Popped (some a) (Popped (some b)
         P)} values a holds s junk instances adjust in
-    rw on (weaken (scalar a) below (rw (sym (same a b refl refl)) at kept))
-select-holds {values = values} {P = P} (some a) none _ holds weaken s junk instances adjust =
+    rw on (step (scalar a) below (valid a refl) (rw (sym (same a b refl refl)) at kept))
+select-holds {values = values} {P = P} (some a) none _ valid holds step _ s junk instances adjust =
     let (below, on, kept) = holds-push {P = Popped (some a) (Popped none
         P)} values a holds s junk instances adjust in
-    rw on (weaken (scalar a) below (kept (scalar a)))
-select-holds {values = values} {P = P} none (some b) _ holds weaken s junk instances adjust =
+    rw on (step (scalar a) below (valid a refl) (kept (scalar a)))
+select-holds {values = values} {P = P} none (some b) _ valid holds step _ s junk instances adjust =
     let (below, on, kept) = holds-push {P = Popped none (Popped (some b)
         P)} values b holds s junk instances adjust in
-    rw on (weaken (scalar b) below (kept (scalar b)))
-select-holds {values = values} {P = P} {Q = Q} none none _ holds weaken s junk instances adjust =
-    select-none {P = P} {Q = Q} values holds weaken s junk instances adjust
+    rw on (step (scalar b) below (valid b refl) (kept (scalar b)))
+select-holds {values = values} none none _ _ holds _ unknown s junk instances adjust =
+    let (t, below, is, rest) = any-inverse (rw (reverse-snoc values none) at instances) in
+    rw is (unknown t (below ++ junk) (holds below junk rest adjust bottom bottom))
 
 pub holds-popped : {unreachable : Bool} {values : List (Option ValueType)}
     {Q : List Scalar → Type 0} (popped : Option ValueType) (P : List Scalar → Type 0)
@@ -404,13 +705,12 @@ pub nested-body : {m : Module} {locals results : List ValueType} {labels : List 
     → label.outer ≡ false
     → Closes m locals results (labels ++ [ label ]) label ended mid rest
     → Expression (checker-context m locals results)
-        (branch-types results label ∷ labels-of labels results) (stop-byte ended) mid []
-        (push (results-of (block-scalar label.result)) []) rest
+        (branch-types results label ∷ labels-of labels results) (stop-byte ended) mid
+        (stacked label.inputs.now []) (stacked label.outputs.now []) rest
 nested-body {m = m} {locals = locals} {results = results} {labels = labels} {ended = ended}
     {mid = mid} {rest = rest} label outer closes =
-    let stack : stacked (closing-list results label) [] ≡ push (results-of (block-scalar
-        label.result)) [] =
-      rw outer (ap (λ types. reverse types ++ []) (result-types label.result)) in
+    let stack : stacked (closing-list results label) [] ≡ stacked label.outputs.now [] =
+      rw outer refl in
     rw (sym (labels-snoc labels label results), sym stack) closes
 
 pub holds-block : {unreachable : Bool} {values : List (Option ValueType)}
@@ -442,3 +742,74 @@ none-of (some _) bad = absurd (grind (bad))
 pub not-ended : (ended : Bool) → (ended ≡ true → false ≡ true) → ended ≡ false
 not-ended true bad = absurd (grind (bad refl))
 not-ended false _ = refl
+
+single-at : {ls : Labels} {i : ℕ} {ty : List Scalar}
+    → get_elem? ls i ≡ some ty → length ty ≡ 1 → (t : Scalar) × (get_elem? ls i ≡ some [ t ])
+single-at {ty = []} _ bad = absurd (omega bad)
+single-at {ty = t ∷ ts} found size = (t, rw (empty-of-length ts (omega size)) at found)
+
+table-next : {ls : Labels} {ty actual : List Scalar} {bytes next xs ys rest : List ℕ} {d depth i n : ℕ}
+    {mixed : Bool}
+    → i < n
+    → length ys ≡ n - i
+    → TableLabels bytes ys d rest
+    → (mixed ≡ false → TableTypes ls ty ys d → TableTypes ls ty xs d)
+    → (mixed ≡ true → length ty ≡ 1)
+    → (length ty ≡ 1 → SingleTargets ls ys d → SingleTargets ls xs d)
+    → Unsigned 5 bytes depth next
+    → get_elem? ls depth ≡ some actual
+    → (mixed ≡ false → actual ≡ ty)
+    → (length ty ≡ 1 → length actual ≡ 1)
+    → (zs : List ℕ) × (length zs ≡ n - suc i) × TableLabels next zs d rest
+        × (mixed ≡ false → TableTypes ls ty zs d → TableTypes ls ty xs d)
+        × (mixed ≡ true → length ty ≡ 1)
+        × (length ty ≡ 1 → SingleTargets ls zs d → SingleTargets ls xs d)
+table-next lt size (fallback _) _ _ _ _ _ _ _ = absurd (omega (lt, size))
+table-next {ls} {depth} lt size (entry {targets = zs} u us) finish one singles v typed equal arity =
+    (zs, omega (lt, size), rw (unsigned-rest v u) us,
+      λ same more. finish same (entry-type (rw (unsigned-value u v) (rw (equal same) at typed)) more),
+      one, λ len more.
+        let (t, found) = single-at {ls = ls} {i = depth} typed (arity len) in
+        singles len (single-entry {t = t} (rw (unsigned-value u v) found) more))
+
+pub validate-impl-Checker-m-table_types-loop-i-init {𝓁} :
+    validate-impl-Checker-m-table_types-loop-i-init-goal {𝓁}
+validate-impl-Checker-m-table_types-loop-i-init known xs rest size labels =
+    (xs, omega, labels, λ _ typed. typed, λ bad. absurd (grind only bad), λ _ typed. typed)
+
+pub validate-impl-Checker-m-table_types-loop-i-preserved {𝓁} :
+    validate-impl-Checker-m-table_types-loop-i-preserved-goal {𝓁}
+validate-impl-Checker-m-table_types-loop-i-preserved known xs rest size labels =
+    let (ys, left, remaining, finish, one, singles) = known.loop-i.invariant xs rest size labels in
+    let (read, _) = rw known.in_ok-depth.is at known.index-depth.ensures.value in
+    let target = rw known.in_ok-label.is at known.target-label.ensures.value in
+    let next : (known.loop-i.i + 1) % (address_space known.target) ≡ suc known.loop-i.i =
+      grind_qf in
+    let actual = known.branching-actual.result.now in
+    let types = known.branching-types.result.now in
+    rw next (table-next {actual = map scalar actual} {i = known.loop-i.i} {n = known.args.count}
+      omega left remaining
+      (λ same. finish (grind)) (λ diff. grind (one, length-map types scalar)) singles read
+      (rw known.branching-actual.ensures.value target)
+      (λ same. ap (map scalar) (grind (with_lists, known.eq.ensures.value)))
+      (λ len. grind (with_lists, known.eq.ensures.value, length-map types scalar, length-map actual scalar)))
+
+table-finish : {ls : Labels} {ty : List Scalar} {xs : List ℕ} {d : ℕ} (mixed : Bool)
+    → get_elem? ls d ≡ some ty
+    → (mixed ≡ false → TableTypes ls ty [] d → TableTypes ls ty xs d)
+    → (mixed ≡ true → length ty ≡ 1)
+    → (length ty ≡ 1 → SingleTargets ls [] d → SingleTargets ls xs d)
+    → TableTypes ls (cond mixed [ bottom ] ty) xs d
+table-finish false found finish _ _ = finish refl (default-type found)
+table-finish {ls} {d} true found _ one singles =
+    let (t, at-default) = single-at {ls = ls} {i = d} found (one refl) in
+    mixed-type refl (singles (one refl) (single-default {t = t} at-default))
+
+pub validate-impl-Checker-m-table_types-returns {𝓁} :
+    validate-impl-Checker-m-table_types-returns-goal {𝓁}
+validate-impl-Checker-m-table_types-returns known xs rest size labels =
+    let (ys, left, _, finish, one, singles) = known.loop-i.invariant xs rest size labels in
+    let target = rw known.in_ok-fallback.is at known.target-fallback.ensures.value in
+    let empty = empty-of-length ys (omega left) in
+    table-finish known.loop-i.mixed (rw known.branching-types.ensures.value target)
+      (rw empty at finish) one (rw empty at singles)

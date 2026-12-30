@@ -7,16 +7,16 @@ from RattleWasm.Execution use
     Locals, binary-step, copies, declared, get-local, group, none-left, set-local, tee-local,
     unary-step
 from RattleWasm.Machine use
-    Instantiated, Invocation, Store, by-return, callee, halt, here, if-skipped, invocation, later,
-    next, out, plain, without-memory
+    Instantiated, Invocation, Store, by-return, callee, elements-none, halt, here, if-skipped,
+    invocation, later, next, no-start, out, plain, without-memory
 from RattleWasm.Module use
     Decodes, FunctionType, Module, Valid, code-entry, context, decodes, done, function,
     function-export, function-type, index, item, resolved-none, resolved-one, section, typed-none,
-    typed-one, value-type, vector
+    typed-one, uncounted, value-type, vector
 from RattleWasm.Numeric use BinaryOp, Scalar, add64, extend-s, ne64, sub64, wrap
 from RattleWasm.Typing use
-    Body, Signature, binary-op, end, get, i32, i64, if-then, leave, next as then, set, tee, trap,
-    unary-op
+    Body, Context, Signature, binary-op, end, get, i32, i64, if-then, leave, next as then, set, tee,
+    trap, unary-op
 from native.List use drop
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none
@@ -44,6 +44,8 @@ pair-module = record {
   types = [ binary, binary ];
   functions = [ 0, 1 ];
   memory = none;
+  extra = [];
+  tables = [];
   globals = [];
   exports = [
     record { name = [ 97, 100, 100 ]; target = function 0 },
@@ -53,7 +55,11 @@ pair-module = record {
     record { locals = declared-locals; code = checked 124 },
     record { locals = declared-locals; code = checked 125 },
   ];
+  elements = [];
   segments = [];
+  declared = none;
+  tags = [];
+  initializer = none;
 }
 
 binary-type : {rest : List ℕ} → FunctionType (96 ∷ 2 ∷ 127 ∷ 127 ∷ 1 ∷ 127 ∷ rest) binary rest
@@ -81,9 +87,10 @@ pair-decodes =
           item (code-entry (byte omega) omega declared-twice)
             (item (code-entry (byte omega) omega declared-twice) done))))
 
-checked-body : {op : ℕ} {f : ℕ → ℕ → Option ℕ}
-    → BinaryOp op i64 i64 f
-    → Body (context [ binary, binary ] binary declared-locals) (checked op)
+abbrev inside : Context
+inside = record (context [ binary, binary ] binary declared-locals) { refs = [ [], [ 1, 2 ], [] ] }
+
+checked-body : {op : ℕ} {f : ℕ → ℕ → Option ℕ} → BinaryOp op i64 i64 f → Body inside (checked op)
 checked-body arithmetic = then (get (byte omega) refl) (
     then (unary-op extend-s) (
       then (get (byte omega) refl) (
@@ -105,16 +112,26 @@ pub pair-valid : Valid pair-module
 pair-valid = record {
   functions = [ binary, binary ];
   resolved = resolved-one refl (resolved-one refl resolved-none);
-  bodies = typed-one (checked-body add64) (typed-one (checked-body sub64) typed-none);
+  bodies = typed-one refl (checked-body add64) (typed-one refl (checked-body sub64) typed-none);
   exported = refl;
   placed = refl;
+  element-bounds = λ _ _ _ _ h _. grind h;
+  starting = λ _ h. grind h;
+  counted = uncounted;
 }
 
 abbrev pub pair-store : Store
-pair-store = record { globals = []; memory = [] }
+pair-store = record {
+  globals = [];
+  memory = [];
+  extra = [];
+  dropped = [];
+  tables = [];
+  dropped-elements = [];
+}
 
 pub pair-instantiated : Instantiated pair-module pair-store
-pair-instantiated = without-memory refl refl
+pair-instantiated = no-start (without-memory refl refl refl elements-none) refl
 
 pub pair-add : Invocation pair-module [ 97, 100, 100 ] [ 5, 3 ] 16 pair-store [ 8 ] pair-store
 pair-add = invocation here (callee refl refl refl) refl (
@@ -128,10 +145,8 @@ pair-add = invocation here (callee refl refl refl) refl (
                   next (plain (unary-step extend-s)) (
                     next (plain (get-local (byte omega) refl)) (
                       next (plain (binary-step ne64 refl)) (
-                        next
-                          (if-skipped {c = context [ binary, binary ] binary declared-locals}
-                            {ls' = [ [ i32 ] ]} (then trap end))
-                          (next (plain (get-local (byte omega) refl)) (
+                        next (if-skipped {c = inside} {ls' = [ [ i32 ] ]} (then trap end)) (
+                          next (plain (get-local (byte omega) refl)) (
                             next (plain (unary-step wrap)) (
                               next (plain (set-local (byte omega) omega)) (
                                 next (plain (get-local (byte omega) refl))
@@ -149,10 +164,8 @@ pair-sub = invocation (later (λ clash. cc clash) here) (callee refl refl refl) 
                   next (plain (unary-step extend-s)) (
                     next (plain (get-local (byte omega) refl)) (
                       next (plain (binary-step ne64 refl)) (
-                        next
-                          (if-skipped {c = context [ binary, binary ] binary declared-locals}
-                            {ls' = [ [ i32 ] ]} (then trap end))
-                          (next (plain (get-local (byte omega) refl)) (
+                        next (if-skipped {c = inside} {ls' = [ [ i32 ] ]} (then trap end)) (
+                          next (plain (get-local (byte omega) refl)) (
                             next (plain (unary-step wrap)) (
                               next (plain (set-local (byte omega) omega)) (
                                 next (plain (get-local (byte omega) refl))

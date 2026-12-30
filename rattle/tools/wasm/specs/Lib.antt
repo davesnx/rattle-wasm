@@ -1,60 +1,117 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
+from RattleWasm.Machine use scalar-bits
+from RattleWasm.Numeric use trunc-format
+from RattleIeee.Bits use of_bits
+from RattleIeee.Float use is_nan
 from RattleGenerated.Prelude use ThisTarget, ⊤
 mod specs ⦃this_target : ThisTarget⦄ where
+from Rattle.wasm.types use Table as TableTarget
+from RattleWasm.Module use Extern as MemoryExportTarget
+from RattleWasm.Machine use ExportedGlobal
+from RattleWasm.CoreValid use CoreDistinctNames
+pub from RattleWasm.Typing use ScalarArg, implicit-arg, explicit-arg
+from RattleWasm.Binary use BlockIndex
+from RattleWasm.Typing use ExtraArg
+from Rattle.wasm.types use ExtraLoad, ExtraStore, ExtraSize, ExtraGrow, IndexedCopy, ExtraFill, ExtraInit
+from Rattle.wasm.types use Annotation, Inline, Indexed
 from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleOwnership.References use RefValue
+from Rattle.wasm.types use CallIndirect
+from Rattle.wasm.types use ReturnCallIndirect, ExtraMemory
+from Rattle.wasm.types use FuncRef as FuncRefValue
 from Rattle.wasm.types use
-    Block, Body, Br, BrIf, Call, Drop, Else, End, Export, F32ConvertI32S, Function, Global,
-    Global-Type, GlobalGet, GlobalSet, I32, I32Add, I32And, I32Clz, I32Const, I32Ctz, I32DivU,
+    FuncRef, ExternRef, NullFunc, RefNull, RefIsNull, RefAsNonNull, RefFunc, NullReference,
+    V128, V128Const, Vector as VectorInstruction, Relaxed, Lane, Shuffle, Bitselect,
+    VectorLoad, VectorLoadLane, VectorStore,
+    F64Eq, F64Ne, F64Lt, F64Gt, F64Le, F64Ge,
+    F64Abs, F64Neg, F64Ceil, F64Floor, F64Trunc, F64Nearest, F64Sqrt, F64ReinterpretI64, I64ReinterpretF64,
+    F64Copysign, F64Add, F64Sub, F64Mul, F64Div, F64Min, F64Max,
+    F32ConvertI32U, F32ConvertI64S, F32ConvertI64U, F32DemoteF64, F64ConvertI32S, F64ConvertI32U, F64ConvertI64S, F64ConvertI64U, F64PromoteF32,
+    F32Eq, F32Ne, F32Lt, F32Gt, F32Le, F32Ge,
+    F32Abs, F32Neg, F32ReinterpretI32, F32Copysign,
+    F32Ceil, F32Floor, F32Trunc, F32Nearest, F32Sqrt, F32Add, F32Sub, F32Mul, F32Div, F32Min, F32Max,
+    I32DivS, I32RemS, I64DivS, I64RemS,
+    I32ShrS, I32Rotl, I32Rotr, I64ShrS, I64Rotl, I64Rotr,
+    I32Popcnt, I64Popcnt, I32Extend16S, I64Extend8S, I64Extend16S, I64Extend32S,
+    Block, Body, Br, BrIf, BrTable, Call, ReturnCall, Throw, MemoryInit, DataDrop, Drop, Else, End, Export, F32ConvertI32S, Function, Global, Nop,
+    Global-Type, GlobalGet, GlobalSet, TableGet, TableSet, TableSize, TableFill, TableCopy, TableGrow, TableInit, ElemDrop,
+    I32, I32Add, I32And, I32Clz, I32Const, I32Ctz, I32DivU,
     I32Eq, I32Eqz,
-    I32Extend8S, I32GeU, I32GtU, I32LeU, I32LtS, I32LtU, I32Mul, I32Ne, I32Or, I32ReinterpretF32,
-    I32RemU, I32Shl, I32ShrU, I32Sub, I32WrapI64, I32Xor, I64, I64Add, I64And, I64Clz, I64Const,
-    F32, I64Ctz, I64DivU, I64Eq, I64Eqz, I64ExtendI32S, I64ExtendI32U, I64GeU, I64GtU, I64LeU, I64LtU,
+    I32Extend8S, I32GeU, I32GtU, I32LeU, I32GtS, I32LeS, I32GeS, I64LtS, I64GtS, I64LeS, I64GeS,
+    I32LtS, I32LtU, I32Mul, I32Ne, I32Or, I32ReinterpretF32,
+    I32RemU, I32Shl, I32ShrU, I32Sub, I32WrapI64, I32Xor, I64, I64Add, I64And, I64Clz, I64Const, F32Const, F64Const,
+    F32, F64, I64Ctz, I64DivU, I64Eq, I64Eqz, I64ExtendI32S, I64ExtendI32U, I64GeU, I64GtU, I64LeU, I64LtU,
     I64Mul, I64Ne, I64Or, I64RemU, I64Shl, I64ShrU, I64Sub, I64Xor, If, Instruction, Jump, Load,
         LocalGet,
-    Limits, LocalSet, LocalTee, Loop, Memory, MemoryCopy, MemoryFill, MemoryGrow, MemorySize, Module,
+    Limits, LocalSet, LocalTee, Loop, Memory, MemoryCopy, MemoryFill, Saturate, Truncate, MemoryGrow, MemorySize, Module,
     Op, Return,
-    Segment, Select, Signature, Store, Target, Unreachable, ValueType, validate-Label,
-    Budget, DivideByZero, InvalidState, MemoryBounds, execute-Fault, execute-Value, execute-Label,
+    Element, Segment, Select, Signature, Store, Table, Table-Type, Tag, Target, Exception, Unreachable, ValueType, validate-Label,
+    Budget, DivideByZero, IntegerOverflow, InvalidConversion, InvalidState, MemoryBounds, TableBounds,
+    UndefinedElement, UninitializedElement, IndirectType, execute-Fault, execute-Value, execute-Label,
         execute-Frame, Exit, Repeat
-from RattleWasm.Binary use Signed32, Signed64, Unsigned, Unsigned64
+from RattleWasm.Binary use Float32, Float64, Signed32, Signed64, TableLabels, Unsigned, Unsigned64, Vector128
 from Rattle.core.specs.Text.Utf8 use IsUtf8
 from RattleWasm.Module use
-    Code, Extern, Index, Vector, function, global, memory, Export as ModelExport,
-    global-type as model-global-type,
+    references, FunctionPrefix,
+    InitStack, Items, MemoryEntry, TagEntry, extra-memory, tag-extern, order as model-order,
+    Code, Extern, Index, TableDeclaration, Vector, function, global, memory, only-passive, table-extern, Export as ModelExport,
+    Table as ModelTable, Element as ModelElement, ElementEntry,
+    global-type as model-global-type, wide-memory as model-wide-memory,
     Global as ModelGlobal, Limits as ModelLimits, Module as Model, Segment as ModelSegment
 from RattleWasm.Execution use zeros
 from RattleWasm.Machine use
-    Callee, Config, Exported, Invocation, Run, active, exit, faulted, frame, pages, repeat,
+    Callee, Config, Entry, Exported, IndirectFault, Invocation, Run, active, exit, faulted, thrown, frame, pages, repeat,
     Frame as ModelFrame, Label as ModelLabel, Store as MachineStore
-from RattleWasm.Numeric use BinaryOp, Scalar, UnaryOp, f32, i32, i64
+from RattleWasm.Numeric use BinaryOp, Scalar, UnaryOp, VectorOp, bottom, f32, f64, i32, i64, v128, vload-code, vstore-code
+from RattleWasm.Typing use inline, VArg, NullHeap, funcref, externref, table-type
 from RattleWasm.Typing use Context, Expression, GlobalType, Partial, push, results-of, Signature as
     ModelSignature
 from native.List use drop, get_elem?, get_or, length, take
 from native.Bool use eqb, ltb
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, reverse, ◌++◌, ◌∷◌
-from std.Logic use ◌⊎◌
+from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
-from std.Path use ◌≡◌
+from std.Path use refl, ◌≡◌
 
 pub mod Allows
+
+abbrev pub scalar : ValueType → Scalar
+scalar I32 = i32
+scalar I64 = i64
+scalar F32 = f32
+scalar F64 = f64
+scalar V128 = v128
+scalar FuncRef = funcref
+scalar ExternRef = externref
 
 pub data Kind : List ℕ → ValueType → List ℕ → Type 0 where
   kind-i32 : {rest : List ℕ} → Kind (127 ∷ rest) I32 rest
   kind-i64 : {rest : List ℕ} → Kind (126 ∷ rest) I64 rest
+  kind-f32 : {rest : List ℕ} → Kind (125 ∷ rest) F32 rest
+  kind-f64 : {rest : List ℕ} → Kind (124 ∷ rest) F64 rest
+  kind-v128 : {rest : List ℕ} → Kind (123 ∷ rest) V128 rest
+  kind-func : {rest : List ℕ} → Kind (112 ∷ rest) FuncRef rest
+  kind-extern : {rest : List ℕ} → Kind (111 ∷ rest) ExternRef rest
+  kind-long-func : {rest : List ℕ} → Kind (99 ∷ 112 ∷ rest) FuncRef rest
+  kind-long-extern : {rest : List ℕ} → Kind (99 ∷ 111 ∷ rest) ExternRef rest
 
 pub data TypeEntry : List ℕ → Signature → List ℕ → Type 0 where
-  type-entry : {bytes middle rest : List ℕ} {parameters results : List ValueType}
+  type-entry : {start bytes middle rest : List ℕ} {parameters results : List ValueType}
+      → FunctionPrefix start bytes
       → Vector Kind bytes parameters middle
       → Vector Kind middle results rest
-      → TypeEntry (96 ∷ bytes) (record { parameters = parameters; results = results }) rest
+      → TypeEntry start (record { parameters = parameters; results = results }) rest
 
 pub data Targets : ℕ → ℕ → Target → Type 0 where
   function-target : {index : ℕ} → Targets 0 index (Function index)
+  table-target : {index : ℕ} → Targets 1 index (Table index)
   memory-target : Targets 2 0 Memory
   global-target : {index : ℕ} → Targets 3 index (Global index)
+  extra-memory-target : {i : ℕ} → Targets 2 (suc i) (ExtraMemory i)
+  tag-target : {index : ℕ} → Targets 4 index (Tag index)
 
 pub data ExportItem : List ℕ → Export → List ℕ → Type 0 where
   export-item : {size tag index : ℕ} {bytes after tail rest : List ℕ} {export : Export}
@@ -85,28 +142,100 @@ pub data Declared : List ℕ → List ValueType → List ℕ → Type 0 where
       → LocalGroups count middle locals rest
       → Declared bytes locals rest
 
+abbrev pub float-op : ℕ → Option Op
+float-op byte =
+    cond (eqb byte 91) (some F32Eq) (
+    cond (eqb byte 92) (some F32Ne) (
+    cond (eqb byte 93) (some F32Lt) (
+    cond (eqb byte 94) (some F32Gt) (
+    cond (eqb byte 95) (some F32Le) (
+    cond (eqb byte 96) (some F32Ge) (
+    cond (eqb byte 139) (some F32Abs) (
+    cond (eqb byte 140) (some F32Neg) (
+    cond (eqb byte 190) (some F32ReinterpretI32) (
+    cond (eqb byte 152) (some F32Copysign) (
+    cond (eqb byte 141) (some F32Ceil) (
+    cond (eqb byte 142) (some F32Floor) (
+    cond (eqb byte 143) (some F32Trunc) (
+    cond (eqb byte 144) (some F32Nearest) (
+    cond (eqb byte 145) (some F32Sqrt) (
+    cond (eqb byte 146) (some F32Add) (
+    cond (eqb byte 147) (some F32Sub) (
+    cond (eqb byte 148) (some F32Mul) (
+    cond (eqb byte 149) (some F32Div) (
+    cond (eqb byte 150) (some F32Min) (
+    cond (eqb byte 151) (some F32Max) (
+    cond (eqb byte 97) (some F64Eq) (
+    cond (eqb byte 98) (some F64Ne) (
+    cond (eqb byte 99) (some F64Lt) (
+    cond (eqb byte 100) (some F64Gt) (
+    cond (eqb byte 101) (some F64Le) (
+    cond (eqb byte 102) (some F64Ge) (
+    cond (eqb byte 153) (some F64Abs) (
+    cond (eqb byte 154) (some F64Neg) (
+    cond (eqb byte 155) (some F64Ceil) (
+    cond (eqb byte 156) (some F64Floor) (
+    cond (eqb byte 157) (some F64Trunc) (
+    cond (eqb byte 158) (some F64Nearest) (
+    cond (eqb byte 159) (some F64Sqrt) (
+    cond (eqb byte 191) (some F64ReinterpretI64) (
+    cond (eqb byte 189) (some I64ReinterpretF64) (
+    cond (eqb byte 166) (some F64Copysign) (
+    cond (eqb byte 160) (some F64Add) (
+    cond (eqb byte 161) (some F64Sub) (
+    cond (eqb byte 162) (some F64Mul) (
+    cond (eqb byte 163) (some F64Div) (
+    cond (eqb byte 164) (some F64Min) (
+    cond (eqb byte 165) (some F64Max) (
+    cond (eqb byte 179) (some F32ConvertI32U) (
+    cond (eqb byte 180) (some F32ConvertI64S) (
+    cond (eqb byte 181) (some F32ConvertI64U) (
+    cond (eqb byte 182) (some F32DemoteF64) (
+    cond (eqb byte 183) (some F64ConvertI32S) (
+    cond (eqb byte 184) (some F64ConvertI32U) (
+    cond (eqb byte 185) (some F64ConvertI64S) (
+    cond (eqb byte 186) (some F64ConvertI64U) (
+    cond (eqb byte 187) (some F64PromoteF32) (
+    cond (eqb byte 168) (some (Truncate 0)) (
+    cond (eqb byte 169) (some (Truncate 1)) (
+    cond (eqb byte 170) (some (Truncate 2)) (
+    cond (eqb byte 171) (some (Truncate 3)) (
+    cond (eqb byte 174) (some (Truncate 4)) (
+    cond (eqb byte 175) (some (Truncate 5)) (
+    cond (eqb byte 176) (some (Truncate 6)) (
+    cond (eqb byte 177) (some (Truncate 7)) (
+    none))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+
 abbrev pub plain-op : ℕ → Option Op
 plain-op byte =
     cond (eqb byte 0) (some Unreachable) (
+    cond (eqb byte 1) (some Nop) (
     cond (eqb byte 5) (some Else) (
     cond (eqb byte 11) (some End) (
     cond (eqb byte 15) (some Return) (
     cond (eqb byte 26) (some Drop) (
-    cond (eqb byte 27) (some Select) (
+    cond (eqb byte 27) (some (Select none)) (
     cond (eqb byte 69) (some I32Eqz) (
     cond (eqb byte 70) (some I32Eq) (
     cond (eqb byte 71) (some I32Ne) (
     cond (eqb byte 72) (some I32LtS) (
     cond (eqb byte 73) (some I32LtU) (
+    cond (eqb byte 74) (some I32GtS) (
     cond (eqb byte 75) (some I32GtU) (
+    cond (eqb byte 76) (some I32LeS) (
     cond (eqb byte 77) (some I32LeU) (
+    cond (eqb byte 78) (some I32GeS) (
     cond (eqb byte 79) (some I32GeU) (
     cond (eqb byte 80) (some I64Eqz) (
     cond (eqb byte 81) (some I64Eq) (
     cond (eqb byte 82) (some I64Ne) (
+    cond (eqb byte 83) (some I64LtS) (
     cond (eqb byte 84) (some I64LtU) (
+    cond (eqb byte 85) (some I64GtS) (
     cond (eqb byte 86) (some I64GtU) (
+    cond (eqb byte 87) (some I64LeS) (
     cond (eqb byte 88) (some I64LeU) (
+    cond (eqb byte 89) (some I64GeS) (
     cond (eqb byte 90) (some I64GeU) (
     cond (eqb byte 103) (some I32Clz) (
     cond (eqb byte 104) (some I32Ctz) (
@@ -138,37 +267,57 @@ plain-op byte =
     cond (eqb byte 178) (some F32ConvertI32S) (
     cond (eqb byte 188) (some I32ReinterpretF32) (
     cond (eqb byte 192) (some I32Extend8S) (
-    none)))))))))))))))))))))))))))))))))))))))))))))))))))
+    cond (eqb byte 105) (some I32Popcnt) (
+    cond (eqb byte 123) (some I64Popcnt) (
+    cond (eqb byte 193) (some I32Extend16S) (
+    cond (eqb byte 194) (some I64Extend8S) (
+    cond (eqb byte 195) (some I64Extend16S) (
+    cond (eqb byte 196) (some I64Extend32S) (
+    cond (eqb byte 117) (some I32ShrS) (
+    cond (eqb byte 119) (some I32Rotl) (
+    cond (eqb byte 120) (some I32Rotr) (
+    cond (eqb byte 135) (some I64ShrS) (
+    cond (eqb byte 137) (some I64Rotl) (
+    cond (eqb byte 138) (some I64Rotr) (
+    cond (eqb byte 109) (some I32DivS) (
+    cond (eqb byte 111) (some I32RemS) (
+    cond (eqb byte 127) (some I64DivS) (
+    cond (eqb byte 129) (some I64RemS) (
+    cond (eqb byte 209) (some RefIsNull) (
+    cond (eqb byte 212) (some RefAsNonNull) (float-op byte)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
 
 abbrev pub Binary32 : Op → ℕ → ℕ → Option ℕ → Type 0
 Binary32 op left right result =
-    (byte : ℕ) (out : Scalar) (f : ℕ → ℕ → Option ℕ) → plain-op byte ≡ some op
-    → BinaryOp byte i32 out f → f left right ≡ result
+    (byte : ℕ) (input out : Scalar) (f : ℕ → ℕ → Option ℕ) → plain-op byte ≡ some op
+    → BinaryOp byte input out f → (scalar-bits input ≡ 64 → ⊥) → f left right ≡ result
 
 abbrev pub Binary64 : Op → ℕ → ℕ → Option ℕ → Type 0
 Binary64 op left right result =
-    (byte : ℕ) (out : Scalar) (f : ℕ → ℕ → Option ℕ) → plain-op byte ≡ some op
-    → BinaryOp byte i64 out f → f left right ≡ result
+    (byte : ℕ) (input out : Scalar) (f : ℕ → ℕ → Option ℕ) → plain-op byte ≡ some op
+    → BinaryOp byte input out f → scalar-bits input ≡ 64 → f left right ≡ result
 
 abbrev pub Unary : Op → ℕ → ℕ → Type 0
 Unary op n result =
     (byte : ℕ) (input out : Scalar) (f : ℕ → ℕ) → plain-op byte ≡ some op
-    → UnaryOp byte input out f → (out ≡ f32 → ⊥) → (input ≡ i64) ⊎ (n < 2 ^ 32) → f n ≡ result
+    → UnaryOp byte input out f → (byte ≡ 178 → ⊥) → (scalar-bits input ≡ 64) ⊎ (n < 2 ^ 32) ⊎ ((179 ≤ byte) × (byte ≤ 187)) → f n ≡ result
 
-pub data BlockType : List ℕ → Option ValueType → List ℕ → Type 0 where
-  empty-block : {rest : List ℕ} → BlockType (64 ∷ rest) none rest
+pub data BlockType : List ℕ → Annotation → List ℕ → Type 0 where
+  empty-block : {rest : List ℕ} → BlockType (64 ∷ rest) (Inline none) rest
   valued-block : {bytes rest : List ℕ} {ty : ValueType}
       → Kind bytes ty rest
-      → BlockType bytes (some ty) rest
+      → BlockType bytes (Inline (some ty)) rest
+  indexed-block : {bytes rest : List ℕ} {idx : ℕ}
+      → BlockIndex 5 bytes idx rest
+      → BlockType bytes (Indexed idx) rest
 
 abbrev pub memory-type : ℕ → ValueType
 memory-type op =
     cond (eqb op 40 || eqb op 54 || eqb op 44 || eqb op 45 || eqb op 58 || eqb op 46 || eqb op 47
-      || eqb op 59) I32 I64
+      || eqb op 59) I32 (cond (eqb op 42 || eqb op 56) F32 (cond (eqb op 43 || eqb op 57) F64 I64))
 
 abbrev pub memory-exponent : ℕ → ℕ
 memory-exponent op =
-    cond (eqb op 40 || eqb op 54) 2 (cond (eqb op 41 || eqb op 55) 3 (
+    cond (eqb op 40 || eqb op 54) 2 (cond (eqb op 41 || eqb op 55 || eqb op 43 || eqb op 57) 3 (
       cond (eqb op 44 || eqb op 45 || eqb op 58 || eqb op 48 || eqb op 49 || eqb op 60) 0 (
         cond (eqb op 46 || eqb op 47 || eqb op 59 || eqb op 50 || eqb op 51 || eqb op 61) 1 2)))
 
@@ -181,7 +330,6 @@ pub data MemArg : ℕ → List ℕ → ℕ → List ℕ → Type 0 where
       → flags < 64
       → flags ≤ exponent
       → Unsigned64 10 middle offset rest
-      → offset < 4294967296
       → MemArg exponent bytes offset rest
   indexed : {exponent flags offset : ℕ} {bytes middle indexed rest : List ℕ}
       → Unsigned 5 bytes flags middle
@@ -190,8 +338,8 @@ pub data MemArg : ℕ → List ℕ → ℕ → List ℕ → Type 0 where
       → Unsigned 5 middle 0 indexed
       → flags % 64 ≤ exponent
       → Unsigned64 10 indexed offset rest
-      → offset < 4294967296
       → MemArg exponent bytes offset rest
+
 
 pub data MemoryOp : ℕ → List ℕ → Op → List ℕ → Type 0 where
   load : {op offset : ℕ} {bytes rest : List ℕ}
@@ -203,6 +351,36 @@ pub data MemoryOp : ℕ → List ℕ → Op → List ℕ → Type 0 where
       → 53 < op
       → MemArg (memory-exponent op) bytes offset rest
       → MemoryOp op bytes (Store (memory-type op) (2 ^ memory-exponent op) offset) rest
+  extra-load : {op i offset : ℕ} {bytes rest : List ℕ}
+      → op < 54
+      → ExtraArg (memory-exponent op) bytes i offset rest
+      → MemoryOp op bytes
+          (ExtraLoad (memory-type op) (2 ^ memory-exponent op) (memory-signed op) offset i) rest
+  extra-store : {op i offset : ℕ} {bytes rest : List ℕ}
+      → 53 < op
+      → ExtraArg (memory-exponent op) bytes i offset rest
+      → MemoryOp op bytes (ExtraStore (memory-type op) (2 ^ memory-exponent op) offset i) rest
+
+pub data VectorMemory : ℕ → List ℕ → Op → List ℕ → Type 0 where
+  vload : {k offset mem : ℕ} {bytes rest : List ℕ}
+      → vload-code k ≡ true → VArg k 0 mem offset bytes rest
+      → VectorMemory k bytes (VectorLoad k offset mem) rest
+  vload-lane : {k offset i mem : ℕ} {bytes rest : List ℕ}
+      → 84 ≤ k → k < 88 → VArg k i mem offset bytes rest
+      → VectorMemory k bytes (VectorLoadLane k offset i mem) rest
+  vstore : {k offset i mem : ℕ} {bytes rest : List ℕ}
+      → vstore-code k ≡ true → VArg k i mem offset bytes rest
+      → VectorMemory k bytes (VectorStore k offset i mem) rest
+
+pub vmem-range : {k : ℕ} {bytes rest : List ℕ} {op : Op}
+    → VectorMemory k bytes op rest → (k < 12) ⊎ ((84 ≤ k) × (k < 94))
+vmem-range {k = k} (vload code _) =
+    let cases : (k < 12) ⊎ (12 ≤ k) = omega in
+    elim cases [ inl lo ↦ inl lo | inr hi ↦ inr (grind only (code, hi), grind only code) ]
+vmem-range (vload-lane lo hi _) = inr (lo, omega)
+vmem-range {k = k} (vstore code _) =
+    let cases : (k < 12) ⊎ (12 ≤ k) = omega in
+    elim cases [ inl lo ↦ inl lo | inr hi ↦ inr (grind only (code, hi), grind only code) ]
 
 abbrev pub index-op : ℕ → ℕ → Option Op
 index-op op index =
@@ -210,28 +388,44 @@ index-op op index =
       cond (eqb op 16) (some (Call index)) (cond (eqb op 32) (some (LocalGet index)) (
         cond (eqb op 33) (some (LocalSet index)) (cond (eqb op 34) (some (LocalTee index)) (
           cond (eqb op 35) (some (GlobalGet index)) (
-            cond (eqb op 36) (some (GlobalSet index)) none)))))))
+            cond (eqb op 36) (some (GlobalSet index)) (
+              cond (eqb op 18) (some (ReturnCall index)) (
+                cond (eqb op 37) (some (TableGet index)) (
+                  cond (eqb op 38) (some (TableSet index)) (
+                    cond (eqb op 210) (some (RefFunc index)) (
+                      cond (eqb op 8) (some (Throw index)) none))))))))))))
 
 abbrev pub is-memory : ℕ → Bool
-is-memory op = eqb op 40 || eqb op 41 || (ltb 43 op && ltb op 56) || (ltb 57 op && ltb op 63)
+is-memory op = ltb 39 op && ltb op 63
 
 pub data Decoded : List ℕ → Op → List ℕ → Type 0 where
   plain-decoded : {byte : ℕ} {rest : List ℕ} {op : Op}
       → plain-op byte ≡ some op
       → Decoded (byte ∷ rest) op rest
-  block-decoded : {bytes rest : List ℕ} {result : Option ValueType}
+  null-decoded : {ty : ValueType} {rest : List ℕ} {byte : ℕ}
+      → NullHeap byte (scalar ty)
+      → Decoded (208 ∷ byte ∷ rest) (RefNull ty) rest
+  block-decoded : {bytes rest : List ℕ} {result : Annotation}
       → BlockType bytes result rest
       → Decoded (2 ∷ bytes) (Block result) rest
-  loop-decoded : {bytes rest : List ℕ} {result : Option ValueType}
+  loop-decoded : {bytes rest : List ℕ} {result : Annotation}
       → BlockType bytes result rest
       → Decoded (3 ∷ bytes) (Loop result) rest
-  if-decoded : {bytes rest : List ℕ} {result : Option ValueType}
+  if-decoded : {bytes rest : List ℕ} {result : Annotation}
       → BlockType bytes result rest
       → Decoded (4 ∷ bytes) (If result) rest
   index-decoded : {byte index : ℕ} {bytes rest : List ℕ} {op : Op}
       → index-op byte index ≡ some op
       → Unsigned 5 bytes index rest
       → Decoded (byte ∷ bytes) op rest
+  indirect-decoded : {idx tab : ℕ} {bytes middle rest : List ℕ}
+      → Unsigned 5 bytes idx middle
+      → Unsigned 5 middle tab rest
+      → Decoded (17 ∷ bytes) (CallIndirect idx tab) rest
+  tail-indirect-decoded : {idx tab : ℕ} {bytes middle rest : List ℕ}
+      → Unsigned 5 bytes idx middle
+      → Unsigned 5 middle tab rest
+      → Decoded (19 ∷ bytes) (ReturnCallIndirect idx tab) rest
   memory-decoded : {byte : ℕ} {bytes rest : List ℕ} {op : Op}
       → is-memory byte ≡ true
       → MemoryOp byte bytes op rest
@@ -239,24 +433,116 @@ pub data Decoded : List ℕ → Op → List ℕ → Type 0 where
   size-decoded : {bytes rest : List ℕ}
       → Unsigned 5 bytes 0 rest
       → Decoded (63 ∷ bytes) MemorySize rest
+  size-extra-decoded : {i : ℕ} {bytes rest : List ℕ}
+      → Unsigned 5 bytes (suc i) rest
+      → Decoded (63 ∷ bytes) (ExtraSize i) rest
   grow-decoded : {bytes rest : List ℕ}
       → Unsigned 5 bytes 0 rest
       → Decoded (64 ∷ bytes) MemoryGrow rest
+  grow-extra-decoded : {i : ℕ} {bytes rest : List ℕ}
+      → Unsigned 5 bytes (suc i) rest
+      → Decoded (64 ∷ bytes) (ExtraGrow i) rest
   i32-decoded : {value : ℕ} {bytes rest : List ℕ}
       → Signed32 5 bytes value rest
       → Decoded (65 ∷ bytes) (I32Const value) rest
   i64-decoded : {value : ℕ} {bytes rest : List ℕ}
       → Signed64 10 bytes value rest
       → Decoded (66 ∷ bytes) (I64Const value) rest
+  float-decoded : {value : ℕ} {bytes rest : List ℕ}
+      → Float32 bytes value rest
+      → Decoded (67 ∷ bytes) (F32Const value) rest
+  double-decoded : {value : ℕ} {bytes rest : List ℕ}
+      → Float64 bytes value rest
+      → Decoded (68 ∷ bytes) (F64Const value) rest
+  v128-decoded : {value : ℕ} {bytes more rest : List ℕ}
+      → Unsigned 5 bytes 12 more → Vector128 more value rest
+      → Decoded (253 ∷ bytes) (V128Const value) rest
+  vector-decoded : {code : ℕ} {bytes rest : List ℕ}
+      → Unsigned 5 bytes code rest → VectorOp code
+      → Decoded (253 ∷ bytes) (VectorInstruction code) rest
+  relaxed-decoded : {k : ℕ} {bytes rest : List ℕ}
+      → Unsigned 5 bytes k rest → 256 ≤ k → k < 276
+      → Decoded (253 ∷ bytes) (Relaxed k) rest
+  table-decoded : {bytes xs rest : List ℕ} {tail : RefValue (List ℕ)} {n d : ℕ}
+      → Unsigned 5 bytes n tail.now → length xs ≡ n → TableLabels tail.now xs d rest
+      → Decoded (14 ∷ bytes) (BrTable tail n d) rest
+  lane-decoded : {k i : ℕ} {bytes rest : List ℕ}
+      → Unsigned 5 bytes k (i ∷ rest) → 21 ≤ k → k < 35 → i < 256
+      → Decoded (253 ∷ bytes) (Lane k i) rest
+  shuffle-decoded : {p : ℕ} {bytes more rest : List ℕ}
+      → Unsigned 5 bytes 13 more → Vector128 more p rest
+      → Decoded (253 ∷ bytes) (Shuffle p) rest
+  bitselect-decoded : {bytes rest : List ℕ}
+      → Unsigned 5 bytes 82 rest
+      → Decoded (253 ∷ bytes) Bitselect rest
+  vmem-decoded : {k : ℕ} {bytes more rest : List ℕ} {op : Op}
+      → Unsigned 5 bytes k more → VectorMemory k more op rest
+      → Decoded (253 ∷ bytes) op rest
+  indexed-copy-decoded : {dst src : ℕ} {bytes first second rest : List ℕ}
+      → Unsigned 5 bytes 10 first
+      → Unsigned 5 first dst second
+      → Unsigned 5 second src rest
+      → (0 < dst) ⊎ (0 < src)
+      → Decoded (252 ∷ bytes) (IndexedCopy dst src) rest
+  extra-fill-decoded : {i : ℕ} {bytes first rest : List ℕ}
+      → Unsigned 5 bytes 11 first
+      → Unsigned 5 first (suc i) rest
+      → Decoded (252 ∷ bytes) (ExtraFill i) rest
+  extra-init-decoded : {index i : ℕ} {bytes first second rest : List ℕ}
+      → Unsigned 5 bytes 8 first
+      → Unsigned 5 first index second
+      → Unsigned 5 second (suc i) rest
+      → Decoded (252 ∷ bytes) (ExtraInit index i) rest
   copy-decoded : {bytes first second rest : List ℕ}
       → Unsigned 5 bytes 10 first
       → Unsigned 5 first 0 second
       → Unsigned 5 second 0 rest
       → Decoded (252 ∷ bytes) MemoryCopy rest
+  select-decoded : {ty : ValueType} {bytes counted rest : List ℕ}
+      → Unsigned 5 bytes 1 counted → Kind counted ty rest
+      → Decoded (28 ∷ bytes) (Select (some ty)) rest
+  sat-decoded : {code : ℕ} {bytes rest : List ℕ}
+      → Unsigned 5 bytes code rest → code < 8
+      → Decoded (252 ∷ bytes) (Saturate code) rest
   fill-decoded : {bytes first rest : List ℕ}
       → Unsigned 5 bytes 11 first
       → Unsigned 5 first 0 rest
       → Decoded (252 ∷ bytes) MemoryFill rest
+  init-decoded : {index : ℕ} {bytes first second rest : List ℕ}
+      → Unsigned 5 bytes 8 first
+      → Unsigned 5 first index second
+      → Unsigned 5 second 0 rest
+      → Decoded (252 ∷ bytes) (MemoryInit index) rest
+  drop-data-decoded : {index : ℕ} {bytes first rest : List ℕ}
+      → Unsigned 5 bytes 9 first
+      → Unsigned 5 first index rest
+      → Decoded (252 ∷ bytes) (DataDrop index) rest
+  table-init-decoded : {idx dst : ℕ} {bytes first second rest : List ℕ}
+      → Unsigned 5 bytes 12 first
+      → Unsigned 5 first idx second
+      → Unsigned 5 second dst rest
+      → Decoded (252 ∷ bytes) (TableInit idx dst) rest
+  elem-drop-decoded : {idx : ℕ} {bytes first rest : List ℕ}
+      → Unsigned 5 bytes 13 first
+      → Unsigned 5 first idx rest
+      → Decoded (252 ∷ bytes) (ElemDrop idx) rest
+  table-size-decoded : {index : ℕ} {bytes first rest : List ℕ}
+      → Unsigned 5 bytes 16 first
+      → Unsigned 5 first index rest
+      → Decoded (252 ∷ bytes) (TableSize index) rest
+  table-fill-decoded : {index : ℕ} {bytes first rest : List ℕ}
+      → Unsigned 5 bytes 17 first
+      → Unsigned 5 first index rest
+      → Decoded (252 ∷ bytes) (TableFill index) rest
+  table-copy-decoded : {dst src : ℕ} {bytes first second rest : List ℕ}
+      → Unsigned 5 bytes 14 first
+      → Unsigned 5 first dst second
+      → Unsigned 5 second src rest
+      → Decoded (252 ∷ bytes) (TableCopy dst src) rest
+  table-grow-decoded : {index : ℕ} {bytes first rest : List ℕ}
+      → Unsigned 5 bytes 15 first
+      → Unsigned 5 first index rest
+      → Decoded (252 ∷ bytes) (TableGrow index) rest
 
 abbrev pub ops : List Instruction → List Op
 ops code = map (λ instruction. instruction.op) code
@@ -271,16 +557,28 @@ pub data Ops : List ℕ → List Op → List ℕ → Type 0 where
 pub data OneMemory : List ℕ → Limits → List ℕ → Type 0 where
   unbounded : {minimum : ℕ} {bytes limits rest : List ℕ}
       → Unsigned 5 bytes 1 (0 ∷ limits)
-      → Unsigned 5 limits minimum rest
+      → Unsigned64 10 limits minimum rest
       → minimum ≤ 65536
-      → OneMemory bytes (record { minimum = minimum; maximum = 65536 }) rest
+      → OneMemory bytes (record { minimum = minimum; maximum = 65536; wide = false; bounded = false }) rest
   bounded : {minimum maximum : ℕ} {bytes limits middle rest : List ℕ}
       → Unsigned 5 bytes 1 (1 ∷ limits)
-      → Unsigned 5 limits minimum middle
-      → Unsigned 5 middle maximum rest
+      → Unsigned64 10 limits minimum middle
+      → Unsigned64 10 middle maximum rest
       → minimum ≤ maximum
       → maximum ≤ 65536
-      → OneMemory bytes (record { minimum = minimum; maximum = maximum }) rest
+      → OneMemory bytes (record { minimum = minimum; maximum = maximum; wide = false; bounded = true }) rest
+  unbounded-wide : {minimum : ℕ} {bytes limits rest : List ℕ}
+      → Unsigned 5 bytes 1 (4 ∷ limits)
+      → Unsigned64 10 limits minimum rest
+      → minimum ≤ 2 ^ 48
+      → OneMemory bytes (record { minimum = minimum; maximum = 2 ^ 48; wide = true; bounded = false }) rest
+  bounded-wide : {minimum maximum : ℕ} {bytes limits middle rest : List ℕ}
+      → Unsigned 5 bytes 1 (5 ∷ limits)
+      → Unsigned64 10 limits minimum middle
+      → Unsigned64 10 middle maximum rest
+      → minimum ≤ maximum
+      → maximum ≤ 2 ^ 48
+      → OneMemory bytes (record { minimum = minimum; maximum = maximum; wide = true; bounded = true }) rest
 
 pub data Constant : ValueType → List ℕ → ℕ → List ℕ → Type 0 where
   i32-constant : {number : ℕ} {bytes rest : List ℕ}
@@ -289,13 +587,48 @@ pub data Constant : ValueType → List ℕ → ℕ → List ℕ → Type 0 where
   i64-constant : {number : ℕ} {bytes rest : List ℕ}
       → Signed64 10 bytes number (11 ∷ rest)
       → Constant I64 (66 ∷ bytes) number rest
+  f32-constant : {number : ℕ} {bytes rest : List ℕ}
+      → Float32 bytes number (11 ∷ rest)
+      → Constant F32 (67 ∷ bytes) number rest
+  f64-constant : {number : ℕ} {bytes rest : List ℕ}
+      → Float64 bytes number (11 ∷ rest)
+      → Constant F64 (68 ∷ bytes) number rest
+  vector-constant : {number : ℕ} {bytes more rest : List ℕ}
+      → Unsigned 5 bytes 12 more → Vector128 more number (11 ∷ rest)
+      → Constant V128 (253 ∷ bytes) number rest
+  reference-constant : {ty : ValueType} {rest : List ℕ} {byte : ℕ}
+      → NullHeap byte (scalar ty)
+      → Constant ty (208 ∷ byte ∷ 11 ∷ rest) 0 rest
+  function-constant : {id : ℕ} {bytes rest : List ℕ}
+      → Unsigned 5 bytes id (11 ∷ rest)
+      → Constant FuncRef (210 ∷ bytes) (id + 1) rest
 
-pub data GlobalItem : List ℕ → Global-Type → List ℕ → Type 0 where
+abbrev pub global-of : Global-Type → ModelGlobal
+global-of g = record { mutable = g.mutable; scalar = scalar g.ty; value = g.bits }
+
+abbrev pub GlobalValue : List Global-Type → ValueType → List ℕ → ℕ → List ℕ → Type 0
+GlobalValue gs ty bytes bits rest =
+    Constant ty bytes bits rest ⊎ InitStack (map global-of gs) (scalar ty) bytes [ bits ] (11 ∷ rest)
+
+pub data GlobalItem (functions : ℕ) (gs : List Global-Type) : List ℕ → Global-Type → List ℕ → Type 0 where
   global-item : {flag bits : ℕ} {ty : ValueType} {bytes middle rest : List ℕ}
       → Kind bytes ty (flag ∷ middle)
       → flag < 2
-      → Constant ty middle bits rest
-      → GlobalItem bytes (record { mutable = eqb flag 1; ty = ty; bits = bits }) rest
+      → GlobalValue gs ty middle bits rest
+      → (ty ≡ FuncRef → bits ≤ functions)
+      → GlobalItem functions gs bytes (record { mutable = eqb flag 1; ty = ty; bits = bits }) rest
+
+pub data GlobalItems (functions : ℕ) (gs : List Global-Type) :
+    ℕ → List ℕ → List Global-Type → List ℕ → Type 0 where
+  no-globals : {start : List ℕ} → GlobalItems functions gs zero start [] start
+  add-global : {n : ℕ} {start middle rest : List ℕ} {xs : List Global-Type} {x : Global-Type}
+      → GlobalItems functions gs n start xs middle
+      → GlobalItem functions (gs ++ xs) middle x rest
+      → GlobalItems functions gs (suc n) start (xs ++ [ x ]) rest
+
+abbrev pub GlobalVector : ℕ → List Global-Type → List ℕ → List Global-Type → List ℕ → Type 0
+GlobalVector functions gs bytes xs rest =
+    (n : ℕ) × (start : List ℕ) × Unsigned 5 bytes n start × GlobalItems functions gs n start xs rest
 
 pub data DataHead : List ℕ → List ℕ → Type 0 where
   memory-zero : {bytes rest : List ℕ} → Unsigned 5 bytes 0 rest → DataHead bytes rest
@@ -304,49 +637,103 @@ pub data DataHead : List ℕ → List ℕ → Type 0 where
       → Unsigned 5 middle 0 rest
       → DataHead bytes rest
 
-pub data DataItem : List ℕ → Segment → List ℕ → Type 0 where
+pub data DataItem (wide : Bool) (extra : List Bool) (gs : List Global-Type) : List ℕ → Segment → List ℕ → Type 0 where
   data-item : {number size : ℕ} {bytes middle tail after rest : List ℕ} {segment : Segment}
       → DataHead bytes middle
-      → Constant I32 middle number tail
+      → GlobalValue gs (cond wide I64 I32) middle number tail
       → Unsigned 5 tail size after
       → size ≤ length after
-      → segment.address ≡ number % (2 ^ 32)
+      → segment.idx ≡ 0
+      → segment.address ≡ some (number % (cond wide (2 ^ 64) (2 ^ 32)))
       → segment.bytes.now ≡ take size after
       → rest ≡ drop size after
-      → DataItem bytes segment rest
+      → DataItem wide extra gs bytes segment rest
+  extra-item : {i number size : ℕ} {w : Bool} {bytes middle offsetBytes tail after rest : List ℕ}
+      {segment : Segment}
+      → Unsigned 5 bytes 2 middle
+      → Unsigned 5 middle (suc i) offsetBytes
+      → get_elem? extra i ≡ some w
+      → GlobalValue gs (cond w I64 I32) offsetBytes number tail
+      → Unsigned 5 tail size after
+      → size ≤ length after
+      → segment.idx ≡ suc i
+      → segment.address ≡ some (number % (cond w (2 ^ 64) (2 ^ 32)))
+      → segment.bytes.now ≡ take size after
+      → rest ≡ drop size after
+      → DataItem wide extra gs bytes segment rest
+  passive-item : {size : ℕ} {bytes tail after rest : List ℕ} {segment : Segment}
+      → Unsigned 5 bytes 1 tail
+      → Unsigned 5 tail size after
+      → size ≤ length after
+      → segment.idx ≡ 0
+      → segment.address ≡ none
+      → segment.bytes.now ≡ take size after
+      → rest ≡ drop size after
+      → DataItem wide extra gs bytes segment rest
 
 pub data Counted : Option ℕ → List Segment → Type 0 where
   no-data-count : {segments : List Segment} → Counted none segments
   data-count : {segments : List Segment} → Counted (some (length segments)) segments
 
-abbrev pub scalar : ValueType → Scalar
-scalar I32 = i32
-scalar I64 = i64
-scalar F32 = f32
-
 abbrev pub signature : Signature → ModelSignature
 signature s = record { parameters = map scalar s.parameters; results = map scalar s.results }
 
+abbrev pub table-of : Table-Type → ModelTable
+table-of t = record {
+  external = t.external; wide = t.wide; minimum = t.minimum; maximum = t.maximum; initial = t.initial;
+}
+
+abbrev pub TableItem : ℕ → List ℕ → Table-Type → List ℕ → Type 0
+TableItem functions bytes t rest = TableDeclaration functions bytes (table-of t) rest
+
 abbrev pub limits : Limits → ModelLimits
-limits l = record { minimum = l.minimum; maximum = l.maximum }
+limits l = record { minimum = l.minimum; maximum = l.maximum; wide = l.wide }
+
+abbrev pub limits-of : Limits → ModelLimits
+limits-of = limits
+
+abbrev pub widths : List Limits → List Bool
+widths xs = map (λ l. l.wide) (map limits-of xs)
+
+abbrev pub MemoryItem : List ℕ → Limits → List ℕ → Type 0
+MemoryItem bytes l rest = MemoryEntry bytes (limits-of l) rest
+
+pub data MemoryVector : List ℕ → Module → Module → List ℕ → Type 0 where
+  empty-memories : {body rest : List ℕ} {old new : Module}
+      → Unsigned 5 body 0 rest
+      → new.memory ≡ old.memory
+      → new.extra ≡ old.extra
+      → MemoryVector body old new rest
+  memories : {n : ℕ} {body tail mid rest : List ℕ} {old new : Module} {first : Limits} {xs : List Limits}
+      → Unsigned 5 body (suc n) tail
+      → MemoryItem tail first mid
+      → Items MemoryEntry n mid (map limits-of xs) rest
+      → new.memory ≡ some first
+      → new.extra ≡ old.extra ++ xs
+      → MemoryVector body old new rest
 
 abbrev pub memory-of : Option Limits → Option ModelLimits
 memory-of none = none
 memory-of (some l) = some (limits l)
 
-abbrev pub global-of : Global-Type → ModelGlobal
-global-of g = record { mutable = g.mutable; scalar = scalar g.ty; value = g.bits }
-
 abbrev pub extern : Target → Extern
 extern (Function index) = function index
+extern (Table index) = table-extern index
 extern Memory = memory
 extern (Global index) = global index
+extern (ExtraMemory i) = extra-memory i
+extern (Tag index) = tag-extern index
 
 abbrev pub export-of : Export → ModelExport
 export-of e = record { name = e.name.now; target = extern e.target }
 
 abbrev pub segment-of : Segment → ModelSegment
-segment-of s = record { address = s.address; bytes = s.bytes.now }
+segment-of s = record { idx = s.idx; address = s.address; bytes = s.bytes.now }
+
+abbrev pub element-of : Element → ModelElement
+element-of e = record {
+  active = e.active; offset = e.offset; external = e.external; passive = e.passive; entries = e.entries;
+}
 
 pub data Instances : List (Option ValueType) → List Scalar → Type 0 where
   no-instances : Instances [] []
@@ -368,25 +755,35 @@ Popped none P s = (ty : Scalar) → P (ty ∷ s)
 
 abbrev pub opcode : Op → ℕ
 opcode Unreachable = 0
+opcode Nop = 1
 opcode Else = 5
 opcode End = 11
 opcode Return = 15
 opcode Drop = 26
-opcode Select = 27
+opcode (Select none) = 27
+opcode RefIsNull = 209
+opcode RefAsNonNull = 212
 opcode I32Eqz = 69
 opcode I32Eq = 70
 opcode I32Ne = 71
 opcode I32LtS = 72
 opcode I32LtU = 73
+opcode I32GtS = 74
 opcode I32GtU = 75
+opcode I32LeS = 76
 opcode I32LeU = 77
+opcode I32GeS = 78
 opcode I32GeU = 79
 opcode I64Eqz = 80
 opcode I64Eq = 81
 opcode I64Ne = 82
+opcode I64LtS = 83
 opcode I64LtU = 84
+opcode I64GtS = 85
 opcode I64GtU = 86
+opcode I64LeS = 87
 opcode I64LeU = 88
+opcode I64GeS = 89
 opcode I64GeU = 90
 opcode I32Clz = 103
 opcode I32Ctz = 104
@@ -418,6 +815,82 @@ opcode I64ExtendI32U = 173
 opcode F32ConvertI32S = 178
 opcode I32ReinterpretF32 = 188
 opcode I32Extend8S = 192
+opcode I32Popcnt = 105
+opcode I64Popcnt = 123
+opcode I32Extend16S = 193
+opcode I64Extend8S = 194
+opcode I64Extend16S = 195
+opcode I64Extend32S = 196
+opcode I32ShrS = 117
+opcode I32Rotl = 119
+opcode I32Rotr = 120
+opcode I64ShrS = 135
+opcode I64Rotl = 137
+opcode I64Rotr = 138
+opcode I32DivS = 109
+opcode I32RemS = 111
+opcode I64DivS = 127
+opcode I64RemS = 129
+opcode F32Eq = 91
+opcode F32Ne = 92
+opcode F32Lt = 93
+opcode F32Gt = 94
+opcode F32Le = 95
+opcode F32Ge = 96
+opcode F32Abs = 139
+opcode F32Neg = 140
+opcode F32ReinterpretI32 = 190
+opcode F32Copysign = 152
+opcode F32Ceil = 141
+opcode F32Floor = 142
+opcode F32Trunc = 143
+opcode F32Nearest = 144
+opcode F32Sqrt = 145
+opcode F32Add = 146
+opcode F32Sub = 147
+opcode F32Mul = 148
+opcode F32Div = 149
+opcode F32Min = 150
+opcode F32Max = 151
+opcode F64Eq = 97
+opcode F64Ne = 98
+opcode F64Lt = 99
+opcode F64Gt = 100
+opcode F64Le = 101
+opcode F64Ge = 102
+opcode F64Abs = 153
+opcode F64Neg = 154
+opcode F64Ceil = 155
+opcode F64Floor = 156
+opcode F64Trunc = 157
+opcode F64Nearest = 158
+opcode F64Sqrt = 159
+opcode F64ReinterpretI64 = 191
+opcode I64ReinterpretF64 = 189
+opcode F64Copysign = 166
+opcode F64Add = 160
+opcode F64Sub = 161
+opcode F64Mul = 162
+opcode F64Div = 163
+opcode F64Min = 164
+opcode F64Max = 165
+opcode F32ConvertI32U = 179
+opcode F32ConvertI64S = 180
+opcode F32ConvertI64U = 181
+opcode F32DemoteF64 = 182
+opcode F64ConvertI32S = 183
+opcode F64ConvertI32U = 184
+opcode F64ConvertI64S = 185
+opcode F64ConvertI64U = 186
+opcode F64PromoteF32 = 187
+opcode (Truncate zero) = 168
+opcode (Truncate (suc zero)) = 169
+opcode (Truncate (suc (suc zero))) = 170
+opcode (Truncate (suc (suc (suc zero)))) = 171
+opcode (Truncate (suc (suc (suc (suc zero))))) = 174
+opcode (Truncate (suc (suc (suc (suc (suc zero)))))) = 175
+opcode (Truncate (suc (suc (suc (suc (suc (suc zero))))))) = 176
+opcode (Truncate (suc (suc (suc (suc (suc (suc (suc zero)))))))) = 177
 opcode _ = 256
 
 abbrev pub stacked : List ValueType → List Scalar → List Scalar
@@ -436,42 +909,65 @@ abbrev pub has-memory : Option Limits → Bool
 has-memory (some _) = true
 has-memory none = false
 
+abbrev pub wide-memory : Option Limits → Bool
+wide-memory (some l) = l.wide
+wide-memory none = false
+
 abbrev pub target-in : Module → Target → Bool
 target-in m (Function index) = ltb index (length m.functions)
+target-in m (Table index) = ltb index (length m.tables)
 target-in m Memory = has-memory m.memory
 target-in m (Global index) = ltb index (length m.globals)
+target-in m (ExtraMemory i) = ltb i (length m.extra)
+target-in m (Tag index) = ltb index (length m.tags)
 
 abbrev pub targets-in : Module → List Export → Bool
 targets-in _ [] = true
 targets-in m (e ∷ rest) = target-in m e.target && targets-in m rest
 
-abbrev pub context-of : List Signature → List ℕ → List Global-Type → Option Limits
-    → List ValueType → List ValueType → Context
-context-of types functions globals limits locals results = record {
+abbrev pub context-of : List Signature → List ℕ → List Global-Type → Option Limits → List Limits
+    → Option ℕ → List Table-Type → List Element → List Export → List ℕ → List ValueType → List ValueType → Context
+context-of types functions globals limits extra declared tables elements exports tags locals results = record {
+  types = map signature types;
   functions = resolve (map signature types) functions;
   locals = map scalar locals;
   results = map scalar results;
   globals = map global-type globals;
   memory = has-memory limits;
+  wide = wide-memory limits;
+  extra = widths extra;
+  declared = declared;
+  tables = map table-of tables;
+  element-types = map (λ e. e.external) elements;
+  tags = tags;
+  refs = references (map global-of globals) (map export-of exports) (map element-of elements) (map table-of tables);
 }
 
 abbrev pub checker-context : Module → List ValueType → List ValueType → Context
-checker-context m locals results = context-of m.types m.functions m.globals m.memory locals results
+checker-context m locals results =
+    context-of m.types m.functions m.globals m.memory m.extra m.declared m.tables m.elements m.exports m.tags locals results
 
-abbrev pub Checked : List Signature → List ℕ → List Global-Type → Option Limits
-    → List ValueType → List ValueType → List ℕ → List ℕ → Type 0
-Checked types functions globals limits locals results bytes rest =
-    Expression (context-of types functions globals limits locals results) [ map scalar results ] 11
+abbrev pub Checked : List Signature → List ℕ → List Global-Type → Option Limits → List Limits
+    → Option ℕ → List Table-Type → List Element → List Export → List ℕ → List ValueType → List ValueType → List ℕ → List ℕ → Type 0
+Checked types functions globals limits extra declared tables elements exports tags locals results bytes rest =
+    Expression (context-of types functions globals limits extra declared tables elements exports tags locals results) [ map scalar results ] 11
       bytes [] (push (map scalar results) []) rest
 
 abbrev pub block-scalar : Option ValueType → Option Scalar
 block-scalar (some ty) = some (scalar ty)
 block-scalar none = none
 
+abbrev pub Resolved : List ModelSignature → Annotation → ModelSignature → Type 0
+Resolved types (Inline ty) f = f ≡ inline (block-scalar ty)
+Resolved types (Indexed idx) f = get_elem? types idx ≡ some f
+
+abbrev pub label-signature : validate-Label → ModelSignature
+label-signature l = record { parameters = map scalar l.inputs.now; results = map scalar l.outputs.now }
+
 abbrev pub Plain : Op → Type 0
 Plain op =
-    ((ty : Option ValueType) → op ≡ Block ty → ⊥) × ((ty : Option ValueType) → op ≡ Loop ty → ⊥)
-    × ((ty : Option ValueType) → op ≡ If ty → ⊥)
+    ((ty : Annotation) → op ≡ Block ty → ⊥) × ((ty : Annotation) → op ≡ Loop ty → ⊥)
+    × ((ty : Annotation) → op ≡ If ty → ⊥)
 
 abbrev pub At : List ℕ → List Op → ℕ → List ℕ → Type 0
 At start code index here = (index ≤ length code) × Ops start (take index code) here
@@ -480,43 +976,52 @@ abbrev pub arms : Option ValueType → List Scalar
 arms ty = results-of (block-scalar ty)
 
 pub record BlockFact (c : Context) (start : List ℕ) (code : List Op) (index : ℕ)
-    (ty : Option ValueType) (after : ℕ) : Type 0 where
+    (ty : Annotation) (j : Jump) : Type 0 where
+  pub f : ModelSignature
+  pub resolved : Resolved c.types ty f
+  pub inputs : j.inputs ≡ length f.parameters
+  pub outputs : j.outputs ≡ length f.results
   pub body : List ℕ
   pub tail : List ℕ
   pub labels : List (List Scalar)
   pub entered : At start code (suc index) body
-  pub left : At start code after tail
-  pub typed : Expression c (arms ty ∷ labels) 11 body [] (push (arms ty) []) tail
+  pub left : At start code j.after tail
+  pub typed : Expression c (f.results ∷ labels) 11 body (push f.parameters []) (push f.results []) tail
 
 pub record LoopFact (c : Context) (start : List ℕ) (code : List Op) (index : ℕ)
-    (ty : Option ValueType) : Type 0 where
+    (ty : Annotation) (j : Jump) : Type 0 where
+  pub f : ModelSignature
+  pub resolved : Resolved c.types ty f
+  pub inputs : j.inputs ≡ length f.parameters
+  pub outputs : j.outputs ≡ length f.results
   pub body : List ℕ
   pub tail : List ℕ
   pub labels : List (List Scalar)
   pub entered : At start code (suc index) body
-  pub typed : Expression c ([] ∷ labels) 11 body [] (push (arms ty) []) tail
+  pub typed : Expression c (f.parameters ∷ labels) 11 body (push f.parameters []) (push f.results []) tail
 
 pub data IfFact (c : Context) (start : List ℕ) (code : List Op) (index : ℕ)
-    (ty : Option ValueType) : Jump → Type 0 where
+    (ty : Annotation) : Jump → Type 0 where
   if-plain : {after : ℕ} {body tail : List ℕ} {ls : List (List Scalar)}
-      → ty ≡ none
+      → {f : ModelSignature} → Resolved c.types ty f → f.parameters ≡ f.results
       → At start code (suc index) body
       → At start code after tail
-      → Expression c ([] ∷ ls) 11 body [] [] tail
-      → IfFact c start code index ty (record { alternate = none; after = after })
+      → Expression c (f.results ∷ ls) 11 body (push f.parameters []) (push f.results []) tail
+      → IfFact c start code index ty (record { alternate = none; after = after; inputs = length f.parameters; outputs = length f.results })
   if-else : {other after : ℕ} {body middle tail : List ℕ} {ls : List (List Scalar)}
+      → {f : ModelSignature} → Resolved c.types ty f
       → At start code (suc index) body
       → At start code other middle
       → At start code after tail
-      → Expression c (arms ty ∷ ls) 5 body [] (push (arms ty) []) middle
-      → Expression c (arms ty ∷ ls) 11 middle [] (push (arms ty) []) tail
-      → IfFact c start code index ty (record { alternate = some other; after = after })
+      → Expression c (f.results ∷ ls) 5 body (push f.parameters []) (push f.results []) middle
+      → Expression c (f.results ∷ ls) 11 middle (push f.parameters []) (push f.results []) tail
+      → IfFact c start code index ty (record { alternate = some other; after = after; inputs = length f.parameters; outputs = length f.results })
 
 abbrev pub Jumped : Context → List ℕ → List Op → ℕ → Op → Jump → Type 0
 Jumped c start code index op j =
-    ((ty : Option ValueType) → op ≡ Block ty → BlockFact c start code index ty j.after)
-    × ((ty : Option ValueType) → op ≡ Loop ty → LoopFact c start code index ty)
-    × ((ty : Option ValueType) → op ≡ If ty → IfFact c start code index ty j)
+    ((ty : Annotation) → op ≡ Block ty → BlockFact c start code index ty j)
+    × ((ty : Annotation) → op ≡ Loop ty → LoopFact c start code index ty j)
+    × ((ty : Annotation) → op ≡ If ty → IfFact c start code index ty j)
 
 abbrev pub Jumps : Context → List ℕ → List Instruction → List Jump → ℕ → Type 0
 Jumps c start code jumps from =
@@ -525,26 +1030,30 @@ Jumps c start code jumps from =
     → Jumped c start (ops code) index instruction.op j
 
 pub data CodeMatch (types : List Signature) (functions : List ℕ) (globals : List Global-Type)
-    (limits : Option Limits) : Body → Code → Type 0 where
+    (limits : Option Limits) (extra : List Limits) (dc : Option ℕ) (tables : List Table-Type) (elements : List Element)
+    (exports : List Export) (tags : List ℕ) :
+    Body → Code → Type 0 where
   code-match : {body : Body} {declared : List ValueType} {bytes : List ℕ} {s : Signature}
       → get_elem? types body.ty ≡ some s
       → body.locals ≡ s.parameters ++ declared
       → Ops bytes (ops body.code) []
-      → Checked types functions globals limits body.locals s.results bytes []
+      → Checked types functions globals limits extra dc tables elements exports tags body.locals s.results bytes []
       → length body.jumps ≡ length body.code
-      → Jumps (context-of types functions globals limits body.locals s.results) bytes body.code
+      → Jumps (context-of types functions globals limits extra dc tables elements exports tags body.locals s.results) bytes body.code
           body.jumps 0
       → body.encoded.now ≡ bytes
-      → CodeMatch types functions globals limits body
+      → CodeMatch types functions globals limits extra dc tables elements exports tags body
           (record { locals = map scalar declared; code = bytes })
 
 pub data Pairwise (types : List Signature) (functions : List ℕ) (globals : List Global-Type)
-    (limits : Option Limits) : List Body → List Code → Type 0 where
-  no-pairs : Pairwise types functions globals limits [] []
+    (limits : Option Limits) (extra : List Limits) (dc : Option ℕ) (tables : List Table-Type) (elements : List Element)
+    (exports : List Export) (tags : List ℕ) :
+    List Body → List Code → Type 0 where
+  no-pairs : Pairwise types functions globals limits extra dc tables elements exports tags [] []
   more-pairs : {bodies : List Body} {codes : List Code} {body : Body} {code : Code}
-      → CodeMatch types functions globals limits body code
-      → Pairwise types functions globals limits bodies codes
-      → Pairwise types functions globals limits (body ∷ bodies) (code ∷ codes)
+      → CodeMatch types functions globals limits extra dc tables elements exports tags body code
+      → Pairwise types functions globals limits extra dc tables elements exports tags bodies codes
+      → Pairwise types functions globals limits extra dc tables elements exports tags (body ∷ bodies) (code ∷ codes)
 
 abbrev pub code-of : List Signature → Body → Code
 code-of types body =
@@ -560,10 +1069,16 @@ model-of m = record {
   types = map signature m.types;
   functions = m.functions;
   memory = memory-of m.memory;
+  extra = map limits-of m.extra;
   globals = map global-of m.globals;
   exports = map export-of m.exports;
   codes = map (code-of m.types) m.bodies;
   segments = map segment-of m.«data»;
+  declared = m.declared;
+  tables = map table-of m.tables;
+  elements = map element-of m.elements;
+  initializer = m.initializer;
+  tags = m.tags;
 }
 
 abbrev pub Matches : Module → Model → Type 0
@@ -571,12 +1086,20 @@ Matches runtime model =
     (model.types ≡ map signature runtime.types) × (model.functions ≡ runtime.functions)
     × (model.memory ≡ memory-of runtime.memory) × (model.globals ≡ map global-of runtime.globals)
     × (model.exports ≡ map export-of runtime.exports)
-    × Pairwise runtime.types runtime.functions runtime.globals runtime.memory runtime.bodies
-      model.codes
+    × Pairwise runtime.types runtime.functions runtime.globals runtime.memory runtime.extra runtime.declared
+      runtime.tables runtime.elements runtime.exports runtime.tags runtime.bodies model.codes
     × (model.segments ≡ map segment-of runtime.«data»)
+    × (model.declared ≡ runtime.declared)
+    × (model.tables ≡ map table-of runtime.tables)
+    × (model.elements ≡ map element-of runtime.elements)
+    × (model.extra ≡ map limits-of runtime.extra)
+    × (model.initializer ≡ runtime.initializer)
+    × (model.tags ≡ runtime.tags)
 
 pub data CodeItem (types : List Signature) (functions : List ℕ) (globals : List Global-Type)
-    (limits : Option Limits) : List ℕ → Body → List ℕ → Type 0 where
+    (limits : Option Limits) (extra : List Limits) (dc : Option ℕ) (tables : List Table-Type) (elements : List Element)
+    (exports : List Export) (tags : List ℕ) :
+    List ℕ → Body → List ℕ → Type 0 where
   code-item : {size : ℕ} {bytes after middle : List ℕ} {declared : List ValueType} {body : Body}
       {s : Signature}
       → Unsigned 5 bytes size after
@@ -585,49 +1108,122 @@ pub data CodeItem (types : List Signature) (functions : List ℕ) (globals : Lis
       → get_elem? types body.ty ≡ some s
       → body.locals ≡ s.parameters ++ declared
       → Ops middle (ops body.code) []
-      → Checked types functions globals limits body.locals s.results middle []
+      → Checked types functions globals limits extra dc tables elements exports tags body.locals s.results middle []
       → length body.jumps ≡ length body.code
-      → Jumps (context-of types functions globals limits body.locals s.results) middle body.code
+      → Jumps (context-of types functions globals limits extra dc tables elements exports tags body.locals s.results) middle body.code
           body.jumps 0
       → body.encoded.now ≡ middle
-      → CodeItem types functions globals limits bytes body (drop size after)
+      → CodeItem types functions globals limits extra dc tables elements exports tags bytes body (drop size after)
 
 abbrev pub types-only : Module → Module → Type 0
 types-only old new =
     (new.functions ≡ old.functions) × (new.memory ≡ old.memory) × (new.globals ≡ old.globals)
     × (new.data ≡ old.data) × (new.exports ≡ old.exports) × (new.bodies ≡ old.bodies)
+    × (new.declared ≡ old.declared) × (new.tables ≡ old.tables)
+    × (new.elements ≡ old.elements)
+    × (new.extra ≡ old.extra)
+    × (new.initializer ≡ old.initializer)
+    × (new.tags ≡ old.tags)
 
 abbrev pub functions-only : Module → Module → Type 0
 functions-only old new =
     (new.types ≡ old.types) × (new.memory ≡ old.memory) × (new.globals ≡ old.globals)
     × (new.data ≡ old.data) × (new.exports ≡ old.exports) × (new.bodies ≡ old.bodies)
+    × (new.declared ≡ old.declared) × (new.tables ≡ old.tables)
+    × (new.elements ≡ old.elements)
+    × (new.extra ≡ old.extra)
+    × (new.initializer ≡ old.initializer)
+    × (new.tags ≡ old.tags)
+
+abbrev pub tables-only : Module → Module → Type 0
+tables-only old new =
+    (new.types ≡ old.types) × (new.functions ≡ old.functions) × (new.memory ≡ old.memory)
+    × (new.globals ≡ old.globals) × (new.data ≡ old.data) × (new.exports ≡ old.exports)
+    × (new.bodies ≡ old.bodies) × (new.declared ≡ old.declared)
+    × (new.elements ≡ old.elements)
+    × (new.extra ≡ old.extra)
+    × (new.initializer ≡ old.initializer)
+    × (new.tags ≡ old.tags)
 
 abbrev pub memory-only : Module → Module → Type 0
 memory-only old new =
     (new.types ≡ old.types) × (new.functions ≡ old.functions) × (new.globals ≡ old.globals)
     × (new.data ≡ old.data) × (new.exports ≡ old.exports) × (new.bodies ≡ old.bodies)
+    × (new.declared ≡ old.declared) × (new.tables ≡ old.tables)
+    × (new.elements ≡ old.elements)
+    × (new.initializer ≡ old.initializer)
+    × (new.tags ≡ old.tags)
+
+abbrev pub tags-only : Module → Module → Type 0
+tags-only old new =
+    (new.types ≡ old.types) × (new.functions ≡ old.functions) × (new.memory ≡ old.memory)
+    × (new.globals ≡ old.globals) × (new.data ≡ old.data) × (new.exports ≡ old.exports)
+    × (new.bodies ≡ old.bodies) × (new.declared ≡ old.declared) × (new.tables ≡ old.tables)
+    × (new.elements ≡ old.elements) × (new.extra ≡ old.extra) × (new.initializer ≡ old.initializer)
 
 abbrev pub globals-only : Module → Module → Type 0
 globals-only old new =
     (new.types ≡ old.types) × (new.functions ≡ old.functions) × (new.memory ≡ old.memory)
     × (new.data ≡ old.data) × (new.exports ≡ old.exports) × (new.bodies ≡ old.bodies)
+    × (new.declared ≡ old.declared) × (new.tables ≡ old.tables)
+    × (new.elements ≡ old.elements)
+    × (new.extra ≡ old.extra)
+    × (new.initializer ≡ old.initializer)
+    × (new.tags ≡ old.tags)
 
 abbrev pub data-only : Module → Module → Type 0
 data-only old new =
     (new.types ≡ old.types) × (new.functions ≡ old.functions) × (new.memory ≡ old.memory)
     × (new.globals ≡ old.globals) × (new.exports ≡ old.exports) × (new.bodies ≡ old.bodies)
+    × (new.declared ≡ old.declared) × (new.tables ≡ old.tables)
+    × (new.elements ≡ old.elements)
+    × (new.extra ≡ old.extra)
+    × (new.initializer ≡ old.initializer)
+    × (new.tags ≡ old.tags)
 
 abbrev pub exports-only : Module → Module → Type 0
 exports-only old new =
     (new.types ≡ old.types) × (new.functions ≡ old.functions) × (new.memory ≡ old.memory)
     × (new.globals ≡ old.globals) × (new.data ≡ old.data) × (new.bodies ≡ old.bodies)
+    × (new.declared ≡ old.declared) × (new.tables ≡ old.tables)
+    × (new.elements ≡ old.elements)
+    × (new.extra ≡ old.extra)
+    × (new.initializer ≡ old.initializer)
+    × (new.tags ≡ old.tags)
 
 abbrev pub bodies-only : Module → Module → Type 0
 bodies-only old new =
     (new.types ≡ old.types) × (new.functions ≡ old.functions) × (new.memory ≡ old.memory)
     × (new.globals ≡ old.globals) × (new.data ≡ old.data) × (new.exports ≡ old.exports)
+    × (new.declared ≡ old.declared) × (new.tables ≡ old.tables)
+    × (new.elements ≡ old.elements)
+    × (new.extra ≡ old.extra)
+    × (new.initializer ≡ old.initializer)
+    × (new.tags ≡ old.tags)
+
+abbrev pub elements-only : Module → Module → Type 0
+elements-only old new =
+    (new.types ≡ old.types) × (new.functions ≡ old.functions) × (new.memory ≡ old.memory)
+    × (new.globals ≡ old.globals) × (new.data ≡ old.data) × (new.exports ≡ old.exports)
+    × (new.bodies ≡ old.bodies) × (new.declared ≡ old.declared) × (new.tables ≡ old.tables)
+    × (new.extra ≡ old.extra)
+    × (new.initializer ≡ old.initializer)
+    × (new.tags ≡ old.tags)
+
+abbrev pub Started : Module → Module → ℕ → Type 0
+Started old new i =
+    (new.initializer ≡ some i)
+    × (new.types ≡ old.types) × (new.functions ≡ old.functions) × (new.memory ≡ old.memory)
+    × (new.globals ≡ old.globals) × (new.data ≡ old.data) × (new.exports ≡ old.exports)
+    × (new.bodies ≡ old.bodies) × (new.declared ≡ old.declared) × (new.tables ≡ old.tables)
+    × (new.extra ≡ old.extra) × (new.elements ≡ old.elements)
+    × (new.tags ≡ old.tags)
 
 pub data Read : ℕ → List ℕ → Module → Module → Option ℕ → Option ℕ → Type 0 where
+  read-empty : {id : ℕ} {body : List ℕ} {old : Module} {count : Option ℕ}
+      → id ≡ 2
+      → Unsigned 5 body 0 []
+      → Read id body old old count count
   read-types : {body : List ℕ} {old new : Module} {count : Option ℕ} {xs : List Signature}
       → Vector TypeEntry body xs []
       → new.types ≡ old.types ++ xs
@@ -638,13 +1234,22 @@ pub data Read : ℕ → List ℕ → Module → Module → Option ℕ → Option
       → new.functions ≡ old.functions ++ xs
       → functions-only old new
       → Read 3 body old new count count
+  read-tables : {body : List ℕ} {old new : Module} {count : Option ℕ} {xs : List Table-Type}
+      → Vector (TableItem (length old.functions)) body xs []
+      → new.tables ≡ old.tables ++ xs
+      → tables-only old new
+      → Read 4 body old new count count
   read-memory : {body : List ℕ} {old new : Module} {count : Option ℕ}
-      → (Unsigned 5 body 0 [] × (new.memory ≡ old.memory))
-        ⊎ ((limits : Limits) × OneMemory body limits [] × (new.memory ≡ some limits))
+      → MemoryVector body old new []
       → memory-only old new
       → Read 5 body old new count count
+  read-tags : {body : List ℕ} {old new : Module} {count : Option ℕ} {xs : List ℕ}
+      → Vector (TagEntry (map signature old.types)) body xs []
+      → new.tags ≡ old.tags ++ xs
+      → tags-only old new
+      → Read 13 body old new count count
   read-globals : {body : List ℕ} {old new : Module} {count : Option ℕ} {xs : List Global-Type}
-      → Vector GlobalItem body xs []
+      → GlobalVector (length old.functions) old.globals body xs []
       → new.globals ≡ old.globals ++ xs
       → globals-only old new
       → Read 6 body old new count count
@@ -652,27 +1257,39 @@ pub data Read : ℕ → List ℕ → Module → Module → Option ℕ → Option
       → Vector ExportItem body xs []
       → targets-in old xs ≡ true
       → new.exports ≡ old.exports ++ xs
+      → (CoreDistinctNames (map export-of old.exports) → CoreDistinctNames (map export-of new.exports))
       → exports-only old new
       → Read 7 body old new count count
+  read-start : {body : List ℕ} {old new : Module} {count : Option ℕ} {i t : ℕ}
+      → Unsigned 5 body i []
+      → get_elem? old.functions i ≡ some t
+      → get_elem? (map signature old.types) t ≡ some no-signature
+      → Started old new i
+      → Read 8 body old new count count
+  read-elements : {body : List ℕ} {old new : Module} {count : Option ℕ} {xs : List Element}
+      → Vector (ElementEntry (length old.functions) (map table-of old.tables) (map global-of old.globals)) body (map element-of xs) []
+      → new.elements ≡ old.elements ++ xs
+      → elements-only old new
+      → Read 9 body old new count count
   read-code : {body : List ℕ} {old new : Module} {count : Option ℕ} {xs : List Body}
-      → Vector (CodeItem old.types old.functions old.globals old.memory) body xs []
+      → Vector (CodeItem old.types old.functions old.globals old.memory old.extra old.declared old.tables old.elements old.exports old.tags) body xs []
       → map (λ item. item.ty) xs ≡ old.functions
       → new.bodies ≡ old.bodies ++ xs
       → bodies-only old new
       → Read 10 body old new count count
   read-data : {body : List ℕ} {old new : Module} {count : Option ℕ} {xs : List Segment}
-      → Vector DataItem body xs []
-      → (xs ≡ []) ⊎ (has-memory old.memory ≡ true)
+      → Vector (DataItem (wide-memory old.memory) (widths old.extra) old.globals) body xs []
+      → (only-passive (map segment-of xs) ≡ true) ⊎ (has-memory old.memory ≡ true)
       → new.data ≡ old.data ++ xs
       → data-only old new
       → Read 11 body old new count count
   read-count : {body : List ℕ} {current : Module} {count : Option ℕ} {n : ℕ}
       → Unsigned 5 body n []
       → n ≤ 4096
-      → Read 12 body current current count (some n)
+      → Read 12 body current (record current { declared = some n }) count (some n)
 
 abbrev pub order : ℕ → ℕ
-order id = cond (eqb id 12) 10 (cond (eqb id 10) 11 (cond (eqb id 11) 12 id))
+order = model-order
 
 pub data Sections : List ℕ → Module → ℕ → Option ℕ → Module → List ℕ → Type 0 where
   no-sections : {bytes : List ℕ} {start : Module} → Sections bytes start 0 none start bytes
@@ -696,7 +1313,8 @@ pub data Sections : List ℕ → Module → ℕ → Option ℕ → Module → Li
 
 abbrev pub empty : Module
 empty = record {
-  types = []; functions = []; memory = none; globals = []; «data» = []; exports = []; bodies = []
+  types = []; functions = []; memory = none; extra = []; globals = []; «data» = []; exports = []; bodies = [];
+  declared = none; tables = []; elements = []; initializer = none; tags = []
 }
 
 abbrev pub result-list : Option ValueType → List ValueType
@@ -707,29 +1325,39 @@ abbrev pub index-code : Op → ℕ
 index-code (Br _) = 12
 index-code (BrIf _) = 13
 index-code (Call _) = 16
+index-code (ReturnCall _) = 18
 index-code (LocalGet _) = 32
 index-code (LocalSet _) = 33
 index-code (LocalTee _) = 34
 index-code (GlobalGet _) = 35
 index-code (GlobalSet _) = 36
+index-code (TableGet _) = 37
+index-code (TableSet _) = 38
+index-code (RefFunc _) = 210
+index-code (Throw _) = 8
 index-code _ = 256
 
 abbrev pub index-of : Op → ℕ
 index-of (Br index) = index
 index-of (BrIf index) = index
 index-of (Call index) = index
+index-of (ReturnCall index) = index
 index-of (LocalGet index) = index
 index-of (LocalSet index) = index
 index-of (LocalTee index) = index
 index-of (GlobalGet index) = index
 index-of (GlobalSet index) = index
+index-of (TableGet index) = index
+index-of (TableSet index) = index
+index-of (RefFunc index) = index
+index-of (Throw index) = index
 index-of _ = 0
 
 abbrev pub closing-list : List ValueType → validate-Label → List ValueType
-closing-list results label = cond label.outer results (result-list label.result)
+closing-list results label = cond label.outer results label.outputs.now
 
 abbrev pub branch-list : List ValueType → validate-Label → List ValueType
-branch-list results label = cond label.repeat [] (closing-list results label)
+branch-list results label = cond label.repeat label.inputs.now (closing-list results label)
 
 abbrev pub branch-types : List ValueType → validate-Label → List Scalar
 branch-types results label = map scalar (branch-list results label)
@@ -738,16 +1366,16 @@ abbrev pub labels-of : List validate-Label → List ValueType → List (List Sca
 labels-of labels results = reverse (map (branch-types results) labels)
 
 abbrev pub empty-label : validate-Label
-empty-label = record { result = none; repeat = false; outer = false }
+empty-label = record { inputs = record { now = [] }; outputs = record { now = [] }; repeat = false; outer = false }
 
 abbrev pub outer-labels : ℕ → List validate-Label
 outer-labels zero = []
 outer-labels (suc depth) = outer-labels depth ++ [ empty-label ]
 
-abbrev pub Ready : Module → List ValueType → List ValueType → List validate-Label → List ℕ
+abbrev pub Ready : Module → List ValueType → List ValueType → List validate-Label → validate-Label → List ℕ
     → List ℕ → List Scalar → Type 0
-Ready m locals results labels start here s =
-    Partial (checker-context m locals results) (labels-of labels results) start s here
+Ready m locals results labels label start here s =
+    Partial (checker-context m locals results) (labels-of labels results) start (stacked label.inputs.now []) s here
 
 abbrev pub stop-byte : Bool → ℕ
 stop-byte true = 5
@@ -757,21 +1385,30 @@ abbrev pub Closes : Module → List ValueType → List ValueType → List valida
     → validate-Label → Bool → List ℕ → List ℕ → Type 0
 Closes m locals results labels label ended start rest =
     Expression (checker-context m locals results) (labels-of labels results) (stop-byte ended)
-      start [] (stacked (closing-list results label) []) rest
+      start (stacked label.inputs.now []) (stacked (closing-list results label) []) rest
 
 
 abbrev pub value-bits : execute-Value → ℕ
 value-bits (I32 x) = x
 value-bits (I64 x) = x
 value-bits (F32 x) = x
+value-bits (F64 x) = x
+value-bits (V128 x) = x
+value-bits NullFunc = 0
+value-bits (FuncRefValue id) = id + 1
+value-bits (ExternRef none) = 0
+value-bits (ExternRef (some x)) = x + 1
+
+abbrev pub AddressValue : Bool → execute-Value → Type 0
+AddressValue wide v = v ≡ cond wide (I64 (value-bits v)) (I32 (value-bits v))
 
 abbrev pub LabelsMatch : List ℕ → List Op → List execute-Label → List ModelLabel → Type 0
 LabelsMatch _ _ [] [] = ⊤
 LabelsMatch start code (Exit base after keep ∷ ls) (exit arity tail height ∷ ml) =
-    (arity ≡ cond keep 1 0) × (height ≡ base) × At start code after tail
+    (arity ≡ keep) × (height ≡ base) × At start code after tail
     × LabelsMatch start code ls ml
-LabelsMatch start code (Repeat base entry ∷ ls) (repeat body height ∷ ml) =
-    (height ≡ base) × At start code entry body × LabelsMatch start code ls ml
+LabelsMatch start code (Repeat base entry keep ∷ ls) (repeat arity body height ∷ ml) =
+    (arity ≡ keep) × (height ≡ base) × At start code entry body × LabelsMatch start code ls ml
 LabelsMatch _ _ _ _ = ⊥
 
 pub record FrameMatch (runtime : Module) (model : Model) (f : execute-Frame) (F : ModelFrame)
@@ -794,15 +1431,17 @@ CallersMatch runtime model (f ∷ fs) (F ∷ Fs) =
     FrameMatch runtime model f F × CallersMatch runtime model fs Fs
 CallersMatch _ _ _ _ = ⊥
 
-abbrev pub store-of : List execute-Value → List ℕ → MachineStore
-store-of globals bytes = record { globals = map value-bits globals; memory = bytes }
+abbrev pub store-of : List execute-Value → List ℕ → List ℕ → List (List ℕ) → List ℕ → List (List ℕ) → MachineStore
+store-of globals bytes dropped tables droppedElements extra =
+    record { globals = map value-bits globals; memory = bytes; dropped = dropped; tables = tables;
+      dropped-elements = droppedElements; extra = extra }
 
 abbrev pub ConfigMatch : Module → Model → execute-Frame → List execute-Frame → List execute-Value
-    → List ℕ → Config → Type 0
-ConfigMatch runtime model f callers globals bytes C =
+    → List ℕ → List ℕ → List (List ℕ) → List ℕ → List (List ℕ) → Config → Type 0
+ConfigMatch runtime model f callers globals bytes dropped tables droppedElements extra C =
     (F : ModelFrame) × (Fs : List ModelFrame) × FrameMatch runtime model f F
     × CallersMatch runtime model (reverse callers) Fs
-    × (C ≡ active F Fs (store-of globals bytes))
+    × (C ≡ active F Fs (store-of globals bytes dropped tables droppedElements extra))
 
 abbrev pub Entered : Module → ℕ → List execute-Value → ℕ → ℕ → execute-Frame → Type 0
 Entered runtime index arguments before after f =
@@ -813,66 +1452,172 @@ Entered runtime index arguments before after f =
         ≡ map value-bits arguments ++ zeros (map scalar (drop (length arguments) body.locals)))
     × (after + length body.locals ≡ before)
 
-abbrev pub Start : Model → List ℕ → List ℕ → MachineStore → Config → Type 0
+abbrev pub entry-name : Option (RefValue (List ℕ)) → Option (List ℕ)
+entry-name (some name) = some name.now
+entry-name none = none
+
+abbrev pub Start : Model → Option (List ℕ) → List ℕ → MachineStore → Config → Type 0
 Start model name arguments st C =
-    (i : ℕ) × (s : ModelSignature) × (c : Code) × Exported model.exports name i
+    (i : ℕ) × (s : ModelSignature) × (c : Code) × Entry model.exports model.initializer name i
     × Callee model i s c × (length arguments ≡ length s.parameters)
     × (C ≡ active (frame (length s.results) c.code [] (arguments ++ zeros c.locals) []) [] st)
 
-abbrev pub Running : Module → Model → List ℕ → List ℕ → MachineStore → ℕ → execute-Frame
-    → List execute-Frame → List execute-Value → List ℕ → Type 0
-Running runtime model name arguments st spent f callers globals bytes =
+abbrev pub Running : Module → Model → Option (List ℕ) → List ℕ → MachineStore → ℕ → execute-Frame
+    → List execute-Frame → List execute-Value → List ℕ → List ℕ → List (List ℕ) → List ℕ → List (List ℕ) → Type 0
+Running runtime model name arguments st spent f callers globals bytes dropped tables droppedElements extra =
     (C0 C : Config) × (k : ℕ) × Start model name arguments st C0 × Run model k C0 C × (k ≤ spent)
-    × ConfigMatch runtime model f callers globals bytes C
+    × ConfigMatch runtime model f callers globals bytes dropped tables droppedElements extra C
 
 abbrev pub option-bits : Option execute-Value → List ℕ
 option-bits none = []
 option-bits (some v) = [ value-bits v ]
 
+abbrev pub trunc-fault : ℕ → ℕ → ℕ → ℕ → execute-Fault
+trunc-fault code raw index offset =
+    cond (is_nan (of_bits (trunc-format code) raw))
+      (InvalidConversion index offset) (IntegerOverflow index offset)
+
+abbrev pub null-reference : ℕ → ℕ → execute-Fault
+null-reference index offset = NullReference index offset
+
+abbrev pub division-fault : ℕ → ℕ → ℕ → execute-Fault
+division-fault right index offset =
+    cond (eqb right 0) (DivideByZero index offset) (IntegerOverflow index offset)
+
 abbrev pub traps : execute-Fault → Bool
 traps (Unreachable _ _) = true
+traps (NullReference _ _) = true
 traps (DivideByZero _ _) = true
+traps (IntegerOverflow _ _) = true
+traps (InvalidConversion _ _) = true
 traps (MemoryBounds _ _) = true
+traps (TableBounds _ _) = true
+traps (UndefinedElement _ _) = true
+traps (UninitializedElement _ _ _) = true
+traps (IndirectType _ _) = true
 traps _ = false
+
+abbrev pub stops : execute-Fault → Bool
+stops (Exception _) = true
+stops f = traps f
+
+abbrev pub stop-config : execute-Fault → MachineStore → Config
+stop-config (Exception tag) st = thrown tag st
+stop-config _ st = faulted st
+
+pub trap-config : {f : execute-Fault} {st : MachineStore} → traps f ≡ true → stop-config f st ≡ faulted st
+trap-config {f = (Unreachable _ _)} _ = refl
+trap-config {f = (NullReference _ _)} _ = refl
+trap-config {f = (DivideByZero _ _)} _ = refl
+trap-config {f = (IntegerOverflow _ _)} _ = refl
+trap-config {f = (InvalidConversion _ _)} _ = refl
+trap-config {f = (MemoryBounds _ _)} _ = refl
+trap-config {f = (TableBounds _ _)} _ = refl
+trap-config {f = (UndefinedElement _ _)} _ = refl
+trap-config {f = (UninitializedElement _ _ _)} _ = refl
+trap-config {f = (IndirectType _ _)} _ = refl
+trap-config h = absurd (grind (h))
+
+abbrev pub Dispatched : Model → List (List ℕ) → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Dispatched m tables ty tab addr i count =
+    (s : ModelSignature) × (cells : List ℕ) × (c : Code)
+    × (get_elem? m.types ty ≡ some s) × (get_elem? tables tab ≡ some cells)
+    × (get_elem? cells addr ≡ some (i + 1)) × Callee m i s c × (count ≡ length s.parameters)
+
+abbrev pub DispatchError : Model → List (List ℕ) → ℕ → ℕ → ℕ → execute-Fault → Type 0
+DispatchError m tables ty tab addr fault =
+    ((fault ≡ InvalidState) × ((get_elem? m.types ty ≡ none) ⊎ (get_elem? tables tab ≡ none)))
+    ⊎ ((traps fault ≡ true) × (s : ModelSignature) × (cells : List ℕ)
+        × (get_elem? m.types ty ≡ some s) × (get_elem? tables tab ≡ some cells)
+        × IndirectFault m cells addr s)
 
 abbrev pub Wide : List execute-Value → Type 0
 Wide stack =
-    (stack ≡ []) ⊎ ((rest : List execute-Value) × (value : ℕ) × (stack ≡ rest ++ [ I64 value ])
-      × (4294967296 ≤ value))
+    (stack ≡ []) ⊎ ((rest : List execute-Value) × (value : execute-Value) × (stack ≡ rest ++ [ value ])
+      × (4294967296 ≤ value-bits value))
+
+abbrev pub Wide64 : List execute-Value → Type 0
+Wide64 stack =
+    (stack ≡ []) ⊎ ((rest : List execute-Value) × (value : execute-Value) × (stack ≡ rest ++ [ value ])
+      × (2 ^ 64 ≤ value-bits value))
+
+abbrev pub FitsAt : Bool → Scalar → ℕ → Type 0
+FitsAt _ i32 x = x < 2 ^ 32
+FitsAt _ f32 x = x < 2 ^ 32
+FitsAt check i64 x = cond check (x < 2 ^ 64) ⊤
+FitsAt check f64 x = cond check (x < 2 ^ 64) ⊤
+FitsAt _ v128 x = x < 2 ^ 128
+FitsAt _ funcref x = x < 4294967297
+FitsAt _ externref x = x < 4294967297
+FitsAt _ bottom x = ⊥
 
 abbrev pub Fits : Scalar → ℕ → Type 0
-Fits i32 x = x < 2 ^ 32
-Fits i64 _ = ⊤
-Fits f32 x = x < 2 ^ 32
+Fits = FitsAt true
+
+abbrev pub ValuesAt : Bool → List Scalar → List ℕ → Type 0
+ValuesAt check [] [] = ⊤
+ValuesAt check (t ∷ ts) (x ∷ xs) = FitsAt check t x × ValuesAt check ts xs
+ValuesAt check _ _ = ⊥
 
 abbrev pub Values : List Scalar → List ℕ → Type 0
-Values [] [] = ⊤
-Values (t ∷ ts) (x ∷ xs) = Fits t x × Values ts xs
-Values _ _ = ⊥
+Values = ValuesAt true
 
 abbrev pub Bytes : List ℕ → Type 0
 Bytes [] = ⊤
 Bytes (x ∷ xs) = (x < 256) × Bytes xs
 
-abbrev pub StoreFits : Model → MachineStore → Type 0
-StoreFits m st =
-    Values (map (λ g. g.scalar) (map model-global-type m.globals)) st.globals × Bytes st.memory
+abbrev pub TableFits : Model → MachineStore → Type 0
+TableFits m st =
+    (length st.tables ≡ length m.tables)
+    × ((i : ℕ) (t : ModelTable) (xs : List ℕ)
+        → get_elem? m.tables i ≡ some t → get_elem? st.tables i ≡ some xs
+        → (length xs < 2 ^ 32) × ((a n : ℕ) → get_elem? xs a ≡ some n → FitsAt true (table-type t) n))
+
+abbrev pub ExtraFits : Model → MachineStore → Type 0
+ExtraFits m st =
+    (length st.extra ≡ length m.extra)
+    × ((i : ℕ) (xs : List ℕ) → get_elem? st.extra i ≡ some xs → Bytes xs)
+    × ((i : ℕ) (l : ModelLimits) (xs : List ℕ) → get_elem? m.extra i ≡ some l
+        → get_elem? st.extra i ≡ some xs
+        → (pages xs ≤ l.maximum) × (l.maximum < cond l.wide (2 ^ 64) (2 ^ 32)))
+
+abbrev pub StoreFitsAt : Bool → Model → MachineStore → Type 0
+StoreFitsAt check m st =
+    ValuesAt check (map (λ g. g.scalar) (map model-global-type m.globals)) st.globals × Bytes st.memory
     × ((l : ModelLimits) → m.memory ≡ some l → pages st.memory ≤ l.maximum)
+    × TableFits m st × ExtraFits m st
+
+abbrev pub StoreFits : Model → MachineStore → Type 0
+StoreFits = StoreFitsAt true
+
+abbrev pub EntryFittedAt : Bool → Model → Option (List ℕ) → List ℕ → MachineStore → Type 0
+EntryFittedAt check model name arguments st =
+    StoreFitsAt check model st
+    × ((l : ModelLimits) → model.memory ≡ some l → l.maximum < cond (model-wide-memory model.memory) (2 ^ 64) (2 ^ 32))
+    × ((i : ℕ) (s : ModelSignature) (c : Code) → Entry model.exports model.initializer name i → Callee model i s c
+      → ValuesAt check s.parameters arguments)
+
+abbrev pub FittedAt : Bool → Model → List ℕ → List ℕ → MachineStore → Type 0
+FittedAt check model name = EntryFittedAt check model (some name)
+
+abbrev pub EntryFitted : Model → Option (List ℕ) → List ℕ → MachineStore → Type 0
+EntryFitted = EntryFittedAt true
 
 abbrev pub Fitted : Model → List ℕ → List ℕ → MachineStore → Type 0
-Fitted model name arguments st =
-    StoreFits model st × ((l : ModelLimits) → model.memory ≡ some l → l.maximum < 2 ^ 32)
-    × ((i : ℕ) (s : ModelSignature) (c : Code) → Exported model.exports name i → Callee model i s c
-      → Values s.parameters arguments)
+Fitted model name = EntryFitted model (some name)
+
+abbrev pub EntryStopped : Model → Option (List ℕ) → List ℕ → ℕ → MachineStore → MachineStore → execute-Fault
+    → Type 0
+EntryStopped model name arguments budget st final fault =
+    (stops fault ≡ true
+      → (C0 : Config) × Start model name arguments st C0 × Run model budget C0 (stop-config fault final))
+    × (fault ≡ Budget
+      → (C0 C : Config) × Start model name arguments st C0 × Run model budget C0 C)
+    × (fault ≡ InvalidState → EntryFitted model name arguments st → ⊥)
 
 abbrev pub Stopped : Model → List ℕ → List ℕ → ℕ → MachineStore → MachineStore → execute-Fault
     → Type 0
-Stopped model name arguments budget st final fault =
-    (traps fault ≡ true
-      → (C0 : Config) × Start model name arguments st C0 × Run model budget C0 (faulted final))
-    × (fault ≡ Budget
-      → (C0 C : Config) × Start model name arguments st C0 × Run model budget C0 C)
-    × (fault ≡ InvalidState → Fitted model name arguments st → ⊥)
+Stopped model name = EntryStopped model (some name)
 
 abbrev pub Typed : Module → Type 0
 Typed runtime = map (λ body. body.ty) runtime.bodies ≡ runtime.functions
@@ -884,3 +1629,163 @@ Refused runtime index arguments fault =
         ⊎ ((body : Body) × (get_elem? runtime.bodies index ≡ some body)
           × (length body.locals < length arguments))))
     ⊎ ((fault ≡ Budget) × (body : Body) × (get_elem? runtime.bodies index ≡ some body))
+
+abbrev pub ScalarWords : List ℕ → Type 0
+ScalarWords [] = ⊤
+ScalarWords (x ∷ xs) = (x < 2 ^ 64) × ScalarWords xs
+
+fits-scalar-word : (t : Scalar) (x : ℕ) → x < 2 ^ 64 → FitsAt false t x → FitsAt true t x
+fits-scalar-word i32 x bound fit = fit
+fits-scalar-word f32 x bound fit = fit
+fits-scalar-word i64 x bound fit = bound
+fits-scalar-word f64 x bound fit = bound
+fits-scalar-word v128 x bound fit = fit
+fits-scalar-word funcref x bound fit = fit
+fits-scalar-word externref x bound fit = fit
+fits-scalar-word bottom x bound fit = fit
+
+values-scalar-words :
+    (ts : List Scalar) (xs : List ℕ) → ScalarWords xs → ValuesAt false ts xs → ValuesAt true ts xs
+values-scalar-words [] [] bounds fits = fits
+values-scalar-words [] (x ∷ xs) bounds fits = fits
+values-scalar-words (t ∷ ts) [] bounds fits = fits
+values-scalar-words (t ∷ ts) (x ∷ xs) bounds fits =
+    (fits-scalar-word t x bounds.0 fits.0, values-scalar-words ts xs bounds.1 fits.1)
+
+pub fitted-scalar-words : (m : Model) (name arguments : List ℕ) (st : MachineStore)
+    → ScalarWords st.globals
+    → ScalarWords arguments
+    → FittedAt false m name arguments st
+    → FittedAt true m name arguments st
+fitted-scalar-words m name arguments st globals args old =
+    ((values-scalar-words (map (λ g. g.scalar) (map model-global-type m.globals)) st.globals globals
+          old.0.0,
+        old.0.1, old.0.2, old.0.3, old.0.4),
+      old.1,
+      λ i s c exported callee.
+        values-scalar-words s.parameters arguments args (old.2 i s c exported callee))
+
+pub stopped-scalar-words :
+    (m : Model) (name arguments : List ℕ) (budget : ℕ) (st final : MachineStore)
+    (fault : execute-Fault)
+    → ScalarWords st.globals
+    → ScalarWords arguments
+    → Stopped m name arguments budget st final fault
+    → fault ≡ InvalidState
+    → FittedAt false m name arguments st
+    → ⊥
+stopped-scalar-words m name arguments budget st final fault globals args stopped invalid old =
+    stopped.2 invalid (fitted-scalar-words m name arguments st globals args old)
+
+abbrev pub link-numeric : ValueType → Bool
+link-numeric FuncRef = false
+link-numeric ExternRef = false
+link-numeric _ = true
+
+abbrev pub link-types : List ValueType → Bool
+link-types [] = true
+link-types (ty ∷ rest) = link-numeric ty && link-types rest
+
+abbrev pub link-annotation : Option ValueType → Bool
+link-annotation none = true
+link-annotation (some ty) = link-numeric ty
+
+abbrev pub link-header : Annotation → Bool
+link-header (Inline ty) = link-annotation ty
+link-header (Indexed _) = false
+
+abbrev pub link-op : Op → Bool
+link-op (Block ty) = link-header ty
+link-op (Loop ty) = link-header ty
+link-op (If ty) = link-header ty
+link-op (Select ty) = link-annotation ty
+link-op (Br _) = true
+link-op (BrIf _) = true
+link-op (BrTable _ _ _) = true
+link-op (LocalGet _) = true
+link-op (LocalSet _) = true
+link-op (LocalTee _) = true
+link-op (I32Const _) = true
+link-op (I64Const _) = true
+link-op (F32Const _) = true
+link-op (F64Const _) = true
+link-op (V128Const _) = true
+link-op (Truncate _) = true
+link-op (Saturate _) = true
+link-op (VectorInstruction _) = true
+link-op (Lane _ _) = true
+link-op (Shuffle _) = true
+link-op Bitselect = true
+link-op (Relaxed _) = true
+link-op op = ltb (opcode op) 197
+
+abbrev pub link-code : List Instruction → Bool
+link-code [] = true
+link-code (ins ∷ rest) = link-op ins.op && link-code rest
+
+abbrev pub ResolvedImport : Module → List ℕ → Signature → ℕ → List ℕ → Type 0
+ResolvedImport provider name expected index bytes =
+    (t : ℕ) × (body : Body) × Exported (map export-of provider.exports) name index
+    × (get_elem? provider.functions index ≡ some t)
+    × (get_elem? provider.types t ≡ some expected)
+    × (get_elem? provider.bodies index ≡ some body)
+    × (bytes ≡ body.encoded.now)
+    × (length body.locals ≡ length expected.parameters)
+    × (link-types expected.parameters ≡ true)
+    × (link-types expected.results ≡ true)
+    × (link-code body.code ≡ true)
+
+abbrev pub ResolvedGlobal : Module → List ℕ → ValueType → ℕ → Type 0
+ResolvedGlobal provider name expected bits =
+    (index : ℕ) × (g : Global-Type) × ExportedGlobal (map export-of provider.exports) name index
+    × (get_elem? provider.globals index ≡ some g)
+    × (g.mutable ≡ false)
+    × (g.ty ≡ expected)
+    × (link-numeric expected ≡ true)
+    × (bits ≡ g.bits)
+
+pub data ExportedMemoryTarget : List ModelExport → List ℕ → MemoryExportTarget → Type 0 where
+  memory-target-here : {name : List ℕ} {target : MemoryExportTarget} {rest : List ModelExport}
+      → ExportedMemoryTarget (record { name = name; target = target } ∷ rest) name target
+  memory-target-later : {e : ModelExport} {rest : List ModelExport} {name : List ℕ} {target : MemoryExportTarget}
+      → (e.name ≡ name → ⊥)
+      → ExportedMemoryTarget rest name target
+      → ExportedMemoryTarget (e ∷ rest) name target
+
+abbrev pub SelectedMemory : Module → Target → ℕ → Limits → Type 0
+SelectedMemory provider target index actual =
+    ((target ≡ Memory) × (index ≡ 0) × (provider.memory ≡ some actual))
+    ⊎ ((0 < index) × (target ≡ ExtraMemory (index - 1))
+       × (get_elem? provider.extra (index - 1) ≡ some actual))
+
+abbrev pub TableMatches : Table-Type → Table-Type → Type 0
+TableMatches actual expected =
+    (actual.external ≡ expected.external)
+    × (actual.wide ≡ expected.wide)
+    × (expected.minimum ≤ actual.minimum)
+    × ((upper : ℕ) → expected.maximum ≡ some upper
+        → (lower : ℕ) × (actual.maximum ≡ some lower) × (lower ≤ upper))
+
+abbrev pub MemoryMatches : Limits → Limits → Type 0
+MemoryMatches actual expected =
+    (actual.wide ≡ expected.wide)
+    × (expected.minimum ≤ actual.minimum)
+    × (expected.bounded ≡ true → (actual.bounded ≡ true) × (actual.maximum ≤ expected.maximum))
+
+abbrev pub ResolvedMemory : Module → List ℕ → Limits → ℕ → Limits → Type 0
+ResolvedMemory provider name expected index actual =
+    (target : Target) × ExportedMemoryTarget (map export-of provider.exports) name (extern target)
+    × (length provider.data ≡ 0)
+    × SelectedMemory provider target index actual
+    × MemoryMatches actual expected
+
+abbrev pub SelectedTable : Module → Target → ℕ → Table-Type → Type 0
+SelectedTable provider target index actual =
+    (target ≡ TableTarget index) × (get_elem? provider.tables index ≡ some actual)
+
+abbrev pub ResolvedTable : Module → List ℕ → Table-Type → ℕ → Table-Type → Type 0
+ResolvedTable provider name expected index actual =
+    (target : Target) × ExportedMemoryTarget (map export-of provider.exports) name (extern target)
+    × (length provider.elements ≡ 0)
+    × SelectedTable provider target index actual
+    × TableMatches actual expected

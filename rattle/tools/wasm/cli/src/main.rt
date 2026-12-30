@@ -38,6 +38,10 @@ fn read_module(path: &str) -> Result<Vec<u8>, String> {
 
 fn diagnostic(fault: Fault) -> String {
     match fault {
+        Fault::Exception { tag } => format!("uncaught exception with tag {tag}"),
+        Fault::NullReference { function, offset } => {
+            format!("null reference in function {function} at byte {offset:#x}")
+        }
         Fault::Unreachable { function, offset } => {
             format!("unreachable in function {function} at byte {offset:#x}")
         }
@@ -45,9 +49,31 @@ fn diagnostic(fault: Fault) -> String {
         Fault::DivideByZero { function, offset } => {
             format!("integer divide by zero in function {function} at byte {offset:#x}")
         }
+        Fault::InvalidConversion { function, offset } => {
+            format!("invalid conversion to integer in function {function} at byte {offset:#x}")
+        }
+        Fault::IntegerOverflow { function, offset } => {
+            format!("integer overflow in function {function} at byte {offset:#x}")
+        }
         Fault::MemoryBounds { function, offset } => {
             format!("out of bounds memory access in function {function} at byte {offset:#x}")
         }
+        Fault::TableBounds { function, offset } => {
+            format!("out of bounds table access in function {function} at byte {offset:#x}")
+        }
+        Fault::UndefinedElement { function, offset } => {
+            format!("undefined element in function {function} at byte {offset:#x}")
+        }
+        Fault::UninitializedElement {
+            function,
+            offset,
+            slot,
+        } => { format!("uninitialized element {slot} in function {function} at byte {offset:#x}") }
+        Fault::IndirectType { function, offset } => {
+            format!("indirect call type mismatch in function {function} at byte {offset:#x}")
+        }
+        Fault::ElementBounds(index) => format!("element segment {index} is out of bounds"),
+        Fault::TableLimit => String::from("cannot allocate initial tables"),
         Fault::DataBounds(index) => format!("data segment {index} is out of bounds"),
         Fault::MemoryLimit => String::from("cannot allocate initial memory"),
         Fault::HostBounds => String::from("host copy out of bounds"),
@@ -105,6 +131,19 @@ fn run() -> Result<(), String> {
                 Value::I64(n.cast_unsigned())
             }
             ValueType::F32 => return Err(String::from("unsupported f32 argument")),
+            ValueType::F64 => return Err(String::from("unsupported f64 argument")),
+            ValueType::V128 => return Err(String::from("unsupported v128 argument")),
+            ValueType::FuncRef => {
+                if text.as_str() == "null" {
+                    Value::NullFunc
+                } else {
+                    Value::FuncRef(
+                        text.parse::<u32>()
+                            .map_err(|_| format!("invalid funcref: {text}"))?,
+                    )
+                }
+            }
+            ValueType::ExternRef => return Err(String::from("unsupported externref argument")),
         };
         values.push(value);
     }
@@ -119,6 +158,11 @@ fn run() -> Result<(), String> {
         Some(Value::I32(n)) => format!("{}\n", n.cast_signed()),
         Some(Value::I64(n)) => format!("{}\n", n.cast_signed()),
         Some(Value::F32(_)) => return Err(String::from("unsupported f32 result")),
+        Some(Value::F64(_)) => return Err(String::from("unsupported f64 result")),
+        Some(Value::V128(_)) => return Err(String::from("unsupported v128 result")),
+        Some(Value::NullFunc) => String::from("null\n"),
+        Some(Value::FuncRef(index)) => format!("{index}\n"),
+        Some(Value::ExternRef(_)) => return Err(String::from("unsupported externref result")),
         None => return Ok(()),
     };
     io::stdout()

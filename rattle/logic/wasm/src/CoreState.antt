@@ -1,0 +1,271 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from RattleWasm.Binary use Unsigned
+from RattleWasm.Machine use
+    Config, Frame, Label, Run, Step, Store, active, faulted, finished, frame, global-set, halt,
+    next, null-fault, table-set, table-set-fault, thrown
+from RattleWasm.Module use Module
+from native.List use get_elem?, length, set
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+pub data CoreRef : Type 0 where
+  null : CoreRef
+  function : ℕ → CoreRef
+  structure : ℕ → CoreRef
+  array : ℕ → CoreRef
+  exception : ℕ → CoreRef
+  external : ℕ → CoreRef
+
+pub data CoreValue : Type 0 where
+  i32 : ℕ → CoreValue
+  i64 : ℕ → CoreValue
+  f32 : ℕ → CoreValue
+  f64 : ℕ → CoreValue
+  v128 : ℕ → CoreValue
+  reference : CoreRef → CoreValue
+
+pub data RefRel : ℕ → CoreRef → Type 0 where
+  null-ref : RefRel zero null
+  function-ref : {a : ℕ} → RefRel (suc a) (function a)
+
+pub data ValueRel : ℕ → CoreValue → Type 0 where
+  word32 : {n : ℕ} → ValueRel n (i32 n)
+  word64 : {n : ℕ} → ValueRel n (i64 n)
+  float32 : {n : ℕ} → ValueRel n (f32 n)
+  float64 : {n : ℕ} → ValueRel n (f64 n)
+  vector128 : {n : ℕ} → ValueRel n (v128 n)
+  ref-value : {raw : ℕ} {ref : CoreRef} → RefRel raw ref → ValueRel raw (reference ref)
+
+pub data ValuesRel : List ℕ → List CoreValue → Type 0 where
+  empty : ValuesRel [] []
+  cons : {n : ℕ} {v : CoreValue} {ns : List ℕ} {vs : List CoreValue}
+      → ValueRel n v
+      → ValuesRel ns vs
+      → ValuesRel (n ∷ ns) (v ∷ vs)
+
+pub data RefsRel : List ℕ → List CoreRef → Type 0 where
+  no-refs : RefsRel [] []
+  more-refs : {n : ℕ} {ref : CoreRef} {ns : List ℕ} {refs : List CoreRef}
+      → RefRel n ref
+      → RefsRel ns refs
+      → RefsRel (n ∷ ns) (ref ∷ refs)
+
+pub data TablesRel : List (List ℕ) → List (List CoreRef) → Type 0 where
+  no-tables : TablesRel [] []
+  more-tables :
+      {ns : List ℕ} {refs : List CoreRef} {nss : List (List ℕ)} {rss : List (List CoreRef)}
+      → RefsRel ns refs
+      → TablesRel nss rss
+      → TablesRel (ns ∷ nss) (refs ∷ rss)
+
+pub record CoreStore : Type 0 where
+  pub globals : List CoreValue
+  pub memory : List ℕ
+  pub extra : List (List ℕ)
+  pub dropped : List ℕ
+  pub tables : List (List CoreRef)
+  pub dropped-elements : List ℕ
+
+pub record StoreRel (machine : Store) (core : CoreStore) : Type 0 where
+  pub globals : ValuesRel machine.globals core.globals
+  pub memory : machine.memory ≡ core.memory
+  pub extra : machine.extra ≡ core.extra
+  pub dropped : machine.dropped ≡ core.dropped
+  pub tables : TablesRel machine.tables core.tables
+  pub dropped-elements : machine.dropped-elements ≡ core.dropped-elements
+
+pub data FrameRel : Frame → List CoreValue → List CoreValue → Type 0 where
+  related-frame :
+      {r : ℕ} {code stack locals : List ℕ} {labels : List Label}
+      {typed-stack typed-locals : List CoreValue}
+      → ValuesRel stack typed-stack
+      → ValuesRel locals typed-locals
+      → FrameRel (frame r code stack locals labels) typed-stack typed-locals
+
+pub data ConfigRel : Config → CoreStore → Type 0 where
+  running :
+      {f : Frame} {cs : List Frame} {st : Store} {core : CoreStore} {stack locals : List CoreValue}
+      → StoreRel st core
+      → FrameRel f stack locals
+      → ConfigRel (active f cs st) core
+  returned : {result : List ℕ} {st : Store} {core : CoreStore} {values : List CoreValue}
+      → StoreRel st core
+      → ValuesRel result values
+      → ConfigRel (finished result st) core
+  trapped : {st : Store} {core : CoreStore} → StoreRel st core → ConfigRel (faulted st) core
+  uncaught :
+      {tag : ℕ} {st : Store} {core : CoreStore} → StoreRel st core → ConfigRel (thrown tag st) core
+
+pub values-write : {ns : List ℕ} {vs : List CoreValue} {n new : ℕ} {fresh : CoreValue}
+    → ValuesRel ns vs
+    → n < length ns
+    → ValueRel new fresh
+    → ValuesRel (set ns n new) (set vs n fresh)
+values-write empty room replacement = absurd omega
+values-write {n = zero} (cons head rest) room replacement = cons replacement rest
+values-write {n = suc i} (cons head rest) room replacement =
+    cons head (values-write rest omega replacement)
+
+pub refs-write : {ns : List ℕ} {refs : List CoreRef} {n new : ℕ} {fresh : CoreRef}
+    → RefsRel ns refs
+    → n < length ns
+    → RefRel new fresh
+    → RefsRel (set ns n new) (set refs n fresh)
+refs-write no-refs room replacement = absurd omega
+refs-write {n = zero} (more-refs head rest) room replacement = more-refs replacement rest
+refs-write {n = suc i} (more-refs head rest) room replacement =
+    more-refs head (refs-write rest omega replacement)
+
+pub tables-write :
+    {nss : List (List ℕ)} {rss : List (List CoreRef)} {idx : ℕ} {before : List ℕ}
+    {typed : List CoreRef} {after : List ℕ} {fresh : List CoreRef}
+    → TablesRel nss rss
+    → get_elem? nss idx ≡ some before
+    → get_elem? rss idx ≡ some typed
+    → RefsRel after fresh
+    → TablesRel (set nss idx after) (set rss idx fresh)
+tables-write no-tables found typed replacement = absurd cc
+tables-write {idx = zero} (more-tables row rest) found typed replacement =
+    more-tables replacement rest
+tables-write {idx = suc i} (more-tables row rest) found typed replacement =
+    more-tables row (tables-write rest found typed replacement)
+
+pub global-write : {st : Store} {core : CoreStore} {idx value : ℕ} {typed : CoreValue}
+    → StoreRel st core
+    → idx < length st.globals
+    → ValueRel value typed
+    → StoreRel
+        (record st { globals = set st.globals idx value })
+        (record core { globals = set core.globals idx typed })
+global-write related room replacement = record {
+  globals = values-write related.globals room replacement;
+  memory = related.memory;
+  extra = related.extra;
+  dropped = related.dropped;
+  tables = related.tables;
+  dropped-elements = related.dropped-elements;
+}
+
+pub table-write :
+    {st : Store} {core : CoreStore} {idx address value : ℕ} {cells : List ℕ}
+    {typed-cells : List CoreRef} {typed : CoreRef}
+    → StoreRel st core
+    → get_elem? st.tables idx ≡ some cells
+    → get_elem? core.tables idx ≡ some typed-cells
+    → address < length cells
+    → RefRel value typed
+    → StoreRel
+        (record st { tables = set st.tables idx (set cells address value) })
+        (record core { tables = set core.tables idx (set typed-cells address typed) })
+table-write related found typed-found room replacement = record {
+  globals = related.globals;
+  memory = related.memory;
+  extra = related.extra;
+  dropped = related.dropped;
+  tables =
+      tables-write related.tables found typed-found
+        (refs-write (tables-cell related.tables found typed-found) room replacement);
+  dropped-elements = related.dropped-elements;
+}
+  where
+    tables-cell :
+        {nss : List (List ℕ)} {rss : List (List CoreRef)} {idx : ℕ} {cells : List ℕ}
+        {typed-cells : List CoreRef}
+        → TablesRel nss rss
+        → get_elem? nss idx ≡ some cells
+        → get_elem? rss idx ≡ some typed-cells
+        → RefsRel cells typed-cells
+    tables-cell no-tables found typed-found = absurd cc
+    tables-cell {idx = zero} (more-tables row rest) found typed-found =
+        grind (row, found, typed-found)
+    tables-cell {idx = suc i} (more-tables row rest) found typed-found =
+        tables-cell rest found typed-found
+
+pub global-step-related :
+    {m : Module} {st : Store} {core : CoreStore} {r idx value : ℕ}
+    {bytes rest stack locals : List ℕ} {labels : List Label} {cs : List Frame} {typed : CoreValue}
+    {typed-stack typed-locals : List CoreValue}
+    → Unsigned 5 bytes idx rest
+    → idx < length st.globals
+    → ValueRel value typed
+    → StoreRel st core
+    → ValuesRel stack typed-stack
+    → ValuesRel locals typed-locals
+    → Step m (active (frame r (36 ∷ bytes) (value ∷ stack) locals labels) cs st) (
+        active
+          (frame r rest stack locals labels)
+          cs
+          (record st { globals = set st.globals idx value }))
+      × ConfigRel
+          (active
+            (frame r rest stack locals labels)
+            cs
+            (record st { globals = set st.globals idx value }))
+          (record core { globals = set core.globals idx typed })
+global-step-related decoded room value-related related stack-related locals-related =
+    (global-set decoded room,
+      running (global-write related room value-related)
+        (related-frame stack-related locals-related))
+
+pub table-step-related :
+    {m : Module} {st : Store} {core : CoreStore} {r idx address value : ℕ}
+    {bytes rest stack locals cells : List ℕ} {labels : List Label} {cs : List Frame}
+    {typed-cells : List CoreRef} {typed : CoreRef} {typed-stack typed-locals : List CoreValue}
+    → Unsigned 5 bytes idx rest
+    → get_elem? st.tables idx ≡ some cells
+    → get_elem? core.tables idx ≡ some typed-cells
+    → address < length cells
+    → RefRel value typed
+    → StoreRel st core
+    → ValuesRel stack typed-stack
+    → ValuesRel locals typed-locals
+    → Step m (active (frame r (38 ∷ bytes) (value ∷ address ∷ stack) locals labels) cs st) (
+        active
+          (frame r rest stack locals labels)
+          cs
+          (record st { tables = set st.tables idx (set cells address value) }))
+      × ConfigRel
+          (active
+            (frame r rest stack locals labels)
+            cs
+            (record st { tables = set st.tables idx (set cells address value) }))
+          (record core { tables = set core.tables idx (set typed-cells address typed) })
+table-step-related decoded found typed-found room ref-related related stack-related locals-related =
+    (table-set decoded found room,
+      running (table-write related found typed-found room ref-related)
+        (related-frame stack-related locals-related))
+
+pub table-fault-related :
+    {m : Module} {st : Store} {core : CoreStore} {r idx address value : ℕ}
+    {bytes rest stack locals cells : List ℕ} {labels : List Label} {cs : List Frame}
+    → Unsigned 5 bytes idx rest
+    → get_elem? st.tables idx ≡ some cells
+    → length cells ≤ address
+    → StoreRel st core
+    → Step m
+        (active (frame r (38 ∷ bytes) (value ∷ address ∷ stack) locals labels) cs st)
+        (faulted st)
+      × ConfigRel (faulted st) core
+table-fault-related decoded found outside related =
+    (table-set-fault decoded found outside, trapped related)
+
+pub mutation-before-trap :
+    {m : Module} {st : Store} {core : CoreStore} {r idx value : ℕ} {bytes stack locals : List ℕ}
+    {labels : List Label} {cs : List Frame} {typed : CoreValue}
+    → Unsigned 5 bytes idx [ 212 ]
+    → idx < length st.globals
+    → ValueRel value typed
+    → StoreRel st core
+    → Run m 2
+        (active (frame r (36 ∷ bytes) (value ∷ zero ∷ stack) locals labels) cs st)
+        (faulted (record st { globals = set st.globals idx value }))
+      × ConfigRel
+          (faulted (record st { globals = set st.globals idx value }))
+          (record core { globals = set core.globals idx typed })
+mutation-before-trap decoded room value-related related =
+    (next (global-set decoded room) (next null-fault halt),
+      trapped (global-write related room value-related))

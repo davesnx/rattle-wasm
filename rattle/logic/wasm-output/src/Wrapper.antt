@@ -257,7 +257,14 @@ apart st p (suc n) q (suc k) extra tail a b dis =
     cover l r false e = dis p grind (grind (r, e))
 
 abbrev pub heap : ℕ → List ℕ → Store
-heap cursor memory = record { globals = [ stack-top, cursor ]; memory = memory }
+heap cursor memory = record {
+  globals = [ stack-top, cursor ];
+  memory = memory;
+  extra = [];
+  dropped = [];
+  tables = [];
+  dropped-elements = [];
+}
 
 abbrev extra : Bool → ℕ → List ℕ
 extra false x = []

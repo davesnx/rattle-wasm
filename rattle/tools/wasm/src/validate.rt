@@ -1,19 +1,22 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::ValueType::{F32, I32, I64};
+use crate::ValueType::{ExternRef, F32, F64, FuncRef, I32, I64, V128};
 use crate::{
-    Body, Error, Instruction, Jump, Kind, MAX_ENTRIES, MAX_NESTING, MAX_OPERANDS, Module, Op,
-    Reader, ValueType,
+    Annotation, Body, Error, Instruction, Jump, Kind, Limits, MAX_ENTRIES, MAX_NESTING,
+    MAX_OPERANDS, Module, Op, Reader, Signature, Table, ValueType,
 };
 
-ghost { from RattleWasm.Numeric use Scalar };
-ghost { from RattleWasm.Typing use Expression, Step };
+ghost { from RattleWasm.Numeric use Scalar, bottom, i32, reference };
+ghost { from RattleWasm.Binary use TableLabels };
+ghost { from RattleWasm.Typing use Expression, Step, TableTypes, WidthAt, address-type as address_type, table-type as table_type };
+ghost { from std.List use map };
 ghost { from native.List use get_elem? };
 
 #[derive(Clone, Copy)]
-struct Label {
-    result: Option<ValueType>,
+struct Label<'m> {
+    inputs: &'m [ValueType],
+    outputs: &'m [ValueType],
     repeat: bool,
     outer: bool,
 }
@@ -22,11 +25,223 @@ const NOTHING: [ValueType; 0] = [];
 const ONE_I32: [ValueType; 1] = [I32];
 const ONE_I64: [ValueType; 1] = [I64];
 const ONE_F32: [ValueType; 1] = [F32];
+const ONE_F64: [ValueType; 1] = [F64];
+const TWO_F64: [ValueType; 2] = [F64, F64];
+const TWO_F32: [ValueType; 2] = [F32, F32];
 const TWO_I32: [ValueType; 2] = [I32, I32];
 const TWO_I64: [ValueType; 2] = [I64, I64];
 const I32_I64: [ValueType; 2] = [I32, I64];
 const I32_F32: [ValueType; 2] = [I32, F32];
+const I32_F64: [ValueType; 2] = [I32, F64];
+const I64_I32: [ValueType; 2] = [I64, I32];
+const I64_F32: [ValueType; 2] = [I64, F32];
+const I64_F64: [ValueType; 2] = [I64, F64];
+const I64_V128: [ValueType; 2] = [I64, V128];
+const SELECT_I64: [ValueType; 3] = [I64, I64, I32];
+const SELECT_F32: [ValueType; 3] = [F32, F32, I32];
+const SELECT_F64: [ValueType; 3] = [F64, F64, I32];
 const THREE_I32: [ValueType; 3] = [I32, I32, I32];
+const THREE_I64: [ValueType; 3] = [I64, I64, I64];
+const FILL_I64: [ValueType; 3] = [I64, I32, I64];
+const INIT_I64: [ValueType; 3] = [I64, I32, I32];
+const ONE_V128: [ValueType; 1] = [V128];
+const TWO_V128: [ValueType; 2] = [V128, V128];
+const THREE_V128: [ValueType; 3] = [V128, V128, V128];
+const I32_V128: [ValueType; 2] = [I32, V128];
+const SELECT_V128: [ValueType; 3] = [V128, V128, I32];
+const ONE_FUNCREF: [ValueType; 1] = [FuncRef];
+const ONE_EXTERNREF: [ValueType; 1] = [ExternRef];
+const SELECT_FUNCREF: [ValueType; 3] = [FuncRef, FuncRef, I32];
+const SELECT_EXTERNREF: [ValueType; 3] = [ExternRef, ExternRef, I32];
+const I32_FUNCREF: [ValueType; 2] = [I32, FuncRef];
+const I32_EXTERNREF: [ValueType; 2] = [I32, ExternRef];
+const I64_FUNCREF: [ValueType; 2] = [I64, FuncRef];
+const I64_EXTERNREF: [ValueType; 2] = [I64, ExternRef];
+const FILL_FUNCREF32: [ValueType; 3] = [I32, FuncRef, I32];
+const FILL_EXTERNREF32: [ValueType; 3] = [I32, ExternRef, I32];
+const FILL_FUNCREF64: [ValueType; 3] = [I64, FuncRef, I64];
+const FILL_EXTERNREF64: [ValueType; 3] = [I64, ExternRef, I64];
+const GROW_FUNCREF32: [ValueType; 2] = [FuncRef, I32];
+const GROW_EXTERNREF32: [ValueType; 2] = [ExternRef, I32];
+const GROW_FUNCREF64: [ValueType; 2] = [FuncRef, I64];
+const GROW_EXTERNREF64: [ValueType; 2] = [ExternRef, I64];
+const COPY_I32_I64: [ValueType; 3] = [I32, I64, I32];
+
+const V128_I32: [ValueType; 2] = [V128, I32];
+const V128_I64: [ValueType; 2] = [V128, I64];
+const V128_F32: [ValueType; 2] = [V128, F32];
+const V128_F64: [ValueType; 2] = [V128, F64];
+
+ghost { from RattleWasm.Numeric use vector-input as vector_input, vector-output as vector_output, vector-right as vector_right, v128 };
+ghost { from RattleWasm.Module use references };
+ghost { from RattleWasm.Typing use Declared };
+
+#[total]
+fn declared_function(module: &Module<'_>, index: usize) -> bool
+    ensures {
+        result ≡ true → Declared (references (map specs.global-of module.now.globals)
+            (map specs.export-of module.now.exports) (map specs.element-of module.now.elements)
+            (map specs.table-of module.now.tables)) index
+    }
+{
+    for x in 0..module.exports.len() {
+        if let crate::Target::Function(f) = module.exports[x].target {
+            if f == index {
+                prove! {
+                    Declared (references (map specs.global-of module.now.globals)
+                        (map specs.export-of module.now.exports) (map specs.element-of module.now.elements)
+                        (map specs.table-of module.now.tables)) index
+                };
+                return true;
+            }
+        }
+    }
+    let encoded = index as u128 + 1;
+    for g in 0..module.globals.len() {
+        let global = module.globals[g];
+        if let FuncRef = global.ty {
+            if global.bits == encoded {
+                prove! {
+                    Declared (references (map specs.global-of module.now.globals)
+                        (map specs.export-of module.now.exports) (map specs.element-of module.now.elements)
+                        (map specs.table-of module.now.tables)) index
+                };
+                return true;
+            }
+        }
+    }
+    for t in 0..module.tables.len() {
+        let table = module.tables[t];
+        if !table.external {
+            if table.initial as u128 == encoded {
+                prove! {
+                    Declared (references (map specs.global-of module.now.globals)
+                        (map specs.export-of module.now.exports) (map specs.element-of module.now.elements)
+                        (map specs.table-of module.now.tables)) index
+                };
+                return true;
+            }
+        }
+    }
+    for e in 0..module.elements.len() {
+        let segment = &module.elements[e];
+        if !segment.external {
+            for j in 0..segment.entries.len() {
+                if segment.entries[j] as u128 == encoded {
+                    prove! {
+                        Declared (references (map specs.global-of module.now.globals)
+                            (map specs.export-of module.now.exports) (map specs.element-of module.now.elements)
+                            (map specs.table-of module.now.tables)) index
+                    };
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn vector_input(code: usize) -> &'static [ValueType]
+    ensures { (s : List Scalar) → specs.stacked result.now s ≡ vector_input code ∷ s }
+{
+    match code {
+        15..=17 => &ONE_I32,
+        18 => &ONE_I64,
+        19 => &ONE_F32,
+        20 => &ONE_F64,
+        _ => &ONE_V128,
+    }
+}
+
+fn vector_output(code: usize) -> &'static [ValueType]
+    ensures { (s : List Scalar) → specs.stacked result.now s ≡ vector_output code ∷ s }
+{
+    if crate::binary::reduces(code) {
+        &ONE_I32
+    } else {
+        &ONE_V128
+    }
+}
+
+fn vector_operands(code: usize) -> &'static [ValueType]
+    ensures { (s : List Scalar) → specs.stacked result.now s ≡ vector_right code ∷ v128 ∷ s }
+{
+    if crate::binary::shifts(code) {
+        &V128_I32
+    } else {
+        &TWO_V128
+    }
+}
+
+ghost { from RattleWasm.Numeric use vmem-lanes as vmem_lanes };
+
+fn vmem_lanes(code: usize) -> u8
+    ensures { result ≡ vmem_lanes code }
+{
+    match code {
+        84 | 88 => 16,
+        85 | 89 => 8,
+        86 | 90 => 4,
+        87 | 91 => 2,
+        _ => 1,
+    }
+}
+
+ghost { from RattleWasm.Numeric use lane-limit as lane_limit, lane-type as lane_type };
+
+fn lane_limit(code: usize) -> u8
+    ensures { result ≡ lane_limit code }
+{
+    if code < 24 {
+        16
+    } else if code < 27 {
+        8
+    } else if code < 29 || code == 31 || code == 32 {
+        4
+    } else {
+        2
+    }
+}
+
+fn lane_output(code: usize) -> &'static [ValueType]
+    ensures { (s : List Scalar) → specs.stacked result.now s ≡ lane_type code ∷ s }
+{
+    match code {
+        29..=30 => &ONE_I64,
+        31..=32 => &ONE_F32,
+        0..=28 => &ONE_I32,
+        _ => &ONE_F64,
+    }
+}
+
+fn lane_operands(code: usize) -> &'static [ValueType]
+    ensures { (s : List Scalar) → specs.stacked result.now s ≡ lane_type code ∷ v128 ∷ s }
+{
+    match code {
+        29..=30 => &V128_I64,
+        31..=32 => &V128_F32,
+        0..=28 => &V128_I32,
+        _ => &V128_F64,
+    }
+}
+
+ghost { from RattleWasm.Lanes use shuffle-word-ok as shuffle_word_ok, shuffle-ok as shuffle_ok };
+
+fn shuffle_word_ok(p: u32) -> bool
+    ensures { result ≡ shuffle_word_ok p }
+{
+    p % 256 < 32 && (p >> 8) % 256 < 32 && (p >> 16) % 256 < 32 && (p >> 24) % 256 < 32
+}
+
+fn shuffle_ok(p: u128) -> bool
+    ensures { result ≡ shuffle_ok p }
+{
+    let base = 1u128 << 32;
+    shuffle_word_ok(((p >> 0) % base) as u32)
+        && shuffle_word_ok(((p >> 32) % base) as u32)
+        && shuffle_word_ok(((p >> 64) % base) as u32)
+        && shuffle_word_ok(((p >> 96) % base) as u32)
+}
 
 fn one(ty: ValueType) -> &'static [ValueType]
     ensures { result.now ≡ [ ty ] }
@@ -35,17 +250,186 @@ fn one(ty: ValueType) -> &'static [ValueType]
         I32 => &ONE_I32,
         I64 => &ONE_I64,
         F32 => &ONE_F32,
+        F64 => &ONE_F64,
+        V128 => &ONE_V128,
+        FuncRef => &ONE_FUNCREF,
+        ExternRef => &ONE_EXTERNREF,
     }
 }
 
-fn addressed(ty: ValueType) -> &'static [ValueType]
-    ensures { result.now ≡ [ types.I32, ty ] }
+fn wrong_kind(value: Option<ValueType>, want_ref: bool) -> bool
+    ensures {
+        result ≡ false → (ty : types.ValueType) → value ≡ Some ty
+            → reference (specs.scalar ty) ≡ want_ref
+    }
 {
+    match value {
+        None => false,
+        Some(FuncRef) | Some(ExternRef) => !want_ref,
+        Some(I32) | Some(I64) | Some(F32) | Some(F64) | Some(V128) => want_ref,
+    }
+}
+
+fn wide_memory(memory: Option<Limits>) -> bool
+    ensures { result ≡ specs.wide-memory memory }
+{
+    match memory {
+        Some(limits) => limits.wide,
+        None => false,
+    }
+}
+
+fn invalid_address(memory: Option<Limits>, offset: u64) -> bool
+    ensures {
+        result ≡ false → (specs.has-memory memory ≡ true)
+            × ((specs.wide-memory memory ≡ true) ⊎ (offset < 4294967296))
+    }
+{
+    match memory {
+        Some(limits) => !limits.wide && offset >= 4294967296,
+        None => true,
+    }
+}
+
+fn address(memory: Option<Limits>) -> &'static [ValueType]
+    ensures { (s : List Scalar) → specs.stacked result.now s ≡ address_type (specs.wide-memory memory) ∷ s }
+{
+    address_operand(wide_memory(memory))
+}
+
+fn address_operand(wide: bool) -> &'static [ValueType]
+    ensures { (s : List Scalar) → specs.stacked result.now s ≡ address_type wide ∷ s }
+{
+    if wide { &ONE_I64 } else { &ONE_I32 }
+}
+
+fn table_element(table: Table) -> ValueType
+    ensures { specs.scalar result ≡ table_type (specs.table-of table) }
+{
+    if table.external { ExternRef } else { FuncRef }
+}
+
+fn table_fill_operands(table: Table) -> &'static [ValueType]
+    ensures {
+        (s : List Scalar) → let a = address_type table.wide in
+            specs.stacked result.now s ≡ a ∷ table_type (specs.table-of table) ∷ a ∷ s
+    }
+{
+    if table.wide {
+        return if table.external {
+            &FILL_EXTERNREF64
+        } else {
+            &FILL_FUNCREF64
+        };
+    }
+    if table.external {
+        &FILL_EXTERNREF32
+    } else {
+        &FILL_FUNCREF32
+    }
+}
+
+fn table_copy_operands(dst: bool, src: bool) -> &'static [ValueType]
+    ensures {
+        (s : List Scalar) → specs.stacked result.now s
+            ≡ address_type (dst && src) ∷ address_type src ∷ address_type dst ∷ s
+    }
+{
+    if dst {
+        return if src { &THREE_I64 } else { &INIT_I64 };
+    }
+    if src { &COPY_I32_I64 } else { &THREE_I32 }
+}
+
+fn table_grow_operands(table: Table) -> &'static [ValueType]
+    ensures {
+        (s : List Scalar) → specs.stacked result.now s
+            ≡ address_type table.wide ∷ table_type (specs.table-of table) ∷ s
+    }
+{
+    if table.wide {
+        return if table.external {
+            &GROW_EXTERNREF64
+        } else {
+            &GROW_FUNCREF64
+        };
+    }
+    if table.external {
+        &GROW_EXTERNREF32
+    } else {
+        &GROW_FUNCREF32
+    }
+}
+
+fn addressed(memory: Option<Limits>, ty: ValueType) -> &'static [ValueType]
+    ensures {
+        (s : List Scalar) → specs.stacked result.now s
+            ≡ specs.scalar ty ∷ address_type (specs.wide-memory memory) ∷ s
+    }
+{
+    store_operands(wide_memory(memory), ty)
+}
+
+fn store_operands(wide: bool, ty: ValueType) -> &'static [ValueType]
+    ensures {
+        (s : List Scalar) → specs.stacked result.now s ≡ specs.scalar ty ∷ address_type wide ∷ s
+    }
+{
+    if wide {
+        return match ty {
+            I32 => &I64_I32,
+            I64 => &TWO_I64,
+            F32 => &I64_F32,
+            F64 => &I64_F64,
+            V128 => &I64_V128,
+            FuncRef => &I64_FUNCREF,
+            ExternRef => &I64_EXTERNREF,
+        };
+    }
     match ty {
         I32 => &TWO_I32,
         I64 => &I32_I64,
         F32 => &I32_F32,
+        F64 => &I32_F64,
+        V128 => &I32_V128,
+        FuncRef => &I32_FUNCREF,
+        ExternRef => &I32_EXTERNREF,
     }
+}
+
+fn copy_operands(memory: Option<Limits>) -> &'static [ValueType]
+    ensures {
+        (s : List Scalar) → let a = address_type (specs.wide-memory memory) in
+            specs.stacked result.now s ≡ a ∷ a ∷ a ∷ s
+    }
+{
+    if wide_memory(memory) {
+        &THREE_I64
+    } else {
+        &THREE_I32
+    }
+}
+
+fn fill_operands(memory: Option<Limits>) -> &'static [ValueType]
+    ensures {
+        (s : List Scalar) → let a = address_type (specs.wide-memory memory) in
+            specs.stacked result.now s ≡ a ∷ i32 ∷ a ∷ s
+    }
+{
+    if wide_memory(memory) {
+        &FILL_I64
+    } else {
+        &THREE_I32
+    }
+}
+
+fn init_operands(wide: bool) -> &'static [ValueType]
+    ensures {
+        (s : List Scalar) → specs.stacked result.now s
+            ≡ i32 ∷ i32 ∷ address_type wide ∷ s
+    }
+{
+    if wide { &INIT_I64 } else { &THREE_I32 }
 }
 
 fn result_types(ty: Option<ValueType>) -> &'static [ValueType]
@@ -57,10 +441,46 @@ fn result_types(ty: Option<ValueType>) -> &'static [ValueType]
     }
 }
 
+fn label<'m>(
+    module: &'m Module<'_>,
+    annotation: Annotation,
+    repeat: bool,
+    offset: usize,
+) -> Result<Label<'m>, Error>
+    ensures {
+        elim result [
+          | Ok l ↦ specs.Resolved (map specs.signature module.now.types) annotation (specs.label-signature l)
+              × (l.repeat ≡ repeat) × (l.outer ≡ false)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    match annotation {
+        Annotation::Inline(ty) => Ok(Label {
+            inputs: &NOTHING,
+            outputs: result_types(ty),
+            repeat,
+            outer: false,
+        }),
+        Annotation::Indexed(index) => {
+            let Some(signature) = module.types.get(index) else {
+                return Err(invalid(offset));
+            };
+            Ok(Label {
+                inputs: signature.parameters.as_slice(),
+                outputs: signature.results.as_slice(),
+                repeat,
+                outer: false,
+            })
+        }
+    }
+}
+
 #[derive(Drop)]
 struct Operands {
     values: Vec<Option<ValueType>>,
     unreachable: bool,
+    reference_bottom: bool,
 }
 
 fn invalid(offset: usize) -> Error {
@@ -71,7 +491,11 @@ fn invalid(offset: usize) -> Error {
 }
 
 impl Operands {
-    fn pop_any<level l>(&mut self, offset: usize) -> Result<Option<ValueType>, Error>
+    fn pop_any<level l>(
+        &mut self,
+        offset: usize,
+        allow_reference: bool,
+    ) -> Result<Option<ValueType>, Error>
     where
         l >= 1,
         logic l
@@ -85,6 +509,12 @@ impl Operands {
             ]
         }
     {
+        if self.reference_bottom && self.values.len() == 1 {
+            if !allow_reference {
+                return Err(invalid(offset));
+            }
+            self.reference_bottom = false;
+        }
         match self.values.pop() {
             Some(value) => Ok(value),
             None => {
@@ -112,7 +542,7 @@ impl Operands {
             ]
         }
     {
-        if let Some(actual) = self.pop_any(offset)? {
+        if let Some(actual) = self.pop_any(offset, !wrong_kind(Some(expected), true))? {
             if actual != expected {
                 return Err(invalid(offset));
             }
@@ -173,22 +603,23 @@ impl Operands {
     {
         self.values.clear();
         self.unreachable = true;
+        self.reference_bottom = false;
     }
 }
 
 #[derive(Drop)]
-struct Checker<'m, 'a> {
+struct Checker<'m, 'a, 'b> {
     module: &'m Module<'a>,
     locals: Vec<ValueType>,
     results: Vec<ValueType>,
-    labels: Vec<Label>,
-    code: Vec<Instruction>,
+    labels: Vec<Label<'m>>,
+    code: Vec<Instruction<'b>>,
     jumps: Vec<Jump>,
     offset: usize,
     height: usize,
 }
 
-impl Checker<'_, '_> {
+impl<'m> Checker<'m, '_, '_> {
     fn error(&self, kind: Kind) -> Error {
         Error {
             kind,
@@ -196,7 +627,7 @@ impl Checker<'_, '_> {
         }
     }
 
-    fn target(&self, depth: usize) -> Result<Label, Error>
+    fn target(&self, depth: usize) -> Result<Label<'m>, Error>
         ensures {
             elim result [
               | Ok label ↦ get_elem? (specs.labels-of self.now.labels self.now.results) depth
@@ -217,27 +648,93 @@ impl Checker<'_, '_> {
         )
     }
 
-    fn closing(&self, label: Label) -> &[ValueType]
+    fn closing(&self, label: Label<'m>) -> &[ValueType]
         ensures { result.now ≡ specs.closing-list self.now.results label }
     {
         if label.outer {
             self.results.as_slice()
         } else {
-            result_types(label.result)
+            label.outputs
         }
     }
 
-    fn branching(&self, label: Label) -> &[ValueType]
+    fn branching(&self, label: Label<'m>) -> &[ValueType]
         ensures { result.now ≡ specs.branch-list self.now.results label }
     {
         if label.repeat {
-            &NOTHING
+            label.inputs
         } else {
             self.closing(label)
         }
     }
 
-    fn arity(&self, op: Op) -> Result<(&[ValueType], &[ValueType]), Error>
+    fn table_types(
+        &self,
+        tail: &[u8],
+        count: usize,
+        default: usize,
+        reference: bool,
+    ) -> Result<(&[ValueType], bool), Error>
+        ensures {
+            elim result [
+              | Ok types ↦ (xs rest : List ℕ) → length xs ≡ count
+                  → TableLabels tail.now xs default rest
+                  → TableTypes (specs.labels-of self.now.labels self.now.results)
+                      (cond types.1 [ bottom ] (map specs.scalar types.0.now)) xs default
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let fallback = self.target(default)?;
+        let types = self.branching(fallback);
+        let mut mixed = false;
+        let mut input = Reader {
+            bytes: tail,
+            end: tail.len(),
+        };
+        for i in 0..count {
+            let depth = input.index()?;
+            let label = self.target(depth)?;
+            let actual = self.branching(label);
+            if actual != types {
+                if types.len() != 1 || actual.len() != 1 {
+                    return Err(self.error(Kind::Invalid));
+                }
+                if reference
+                    && (wrong_kind(Some(actual[0]), true) || wrong_kind(Some(types[0]), true))
+                {
+                    return Err(self.error(Kind::Invalid));
+                }
+                mixed = true;
+            }
+        }
+        Ok((types, mixed))
+    }
+
+    fn memory_width(&self, index: usize) -> Option<bool>
+        ensures {
+            elim result [
+              | Some wide ↦ WidthAt
+                  (specs.checker-context self.now.module.now self.now.locals self.now.results)
+                  index wide
+              | None ↦ ⊤
+            ]
+        }
+    {
+        if index == 0 {
+            if self.module.memory.is_none() {
+                return None;
+            }
+            Some(wide_memory(self.module.memory))
+        } else {
+            let Some(limits) = self.module.extra.get(index - 1) else {
+                return None;
+            };
+            Some(limits.wide)
+        }
+    }
+
+    fn arity(&self, op: Op<'_>) -> Result<(&[ValueType], &[ValueType]), Error>
         ensures {
             elim result [
               | Ok types ↦ (here tail : List ℕ) → specs.Decoded here op tail → (s : List Scalar)
@@ -248,13 +745,6 @@ impl Checker<'_, '_> {
             ]
         }
     {
-        if self.module.memory.is_none()
-            && matches!(op,
-            Op::Load { .. } | Op::Store { .. } | Op::MemorySize | Op::MemoryGrow |
-            Op::MemoryCopy | Op::MemoryFill)
-        {
-            return Err(self.error(Kind::Invalid));
-        }
         match op {
             Op::Call(index) => {
                 let Some(signature) = self.module.signature(index) else {
@@ -298,12 +788,43 @@ impl Checker<'_, '_> {
                 }
                 Ok((one(global.ty), &NOTHING))
             }
-            Op::Load { ty, .. } => Ok((&ONE_I32, one(ty))),
-            Op::Store { ty, .. } => Ok((addressed(ty), &NOTHING)),
-            Op::MemoryCopy => Ok((&THREE_I32, &NOTHING)),
-            Op::MemoryFill => Ok((&THREE_I32, &NOTHING)),
-            Op::MemoryGrow => Ok((&ONE_I32, &ONE_I32)),
-            Op::MemorySize => Ok((&NOTHING, &ONE_I32)),
+            Op::Load { ty, offset, .. } => {
+                if invalid_address(self.module.memory, offset) {
+                    return Err(self.error(Kind::Invalid));
+                }
+                Ok((address(self.module.memory), one(ty)))
+            }
+            Op::Store { ty, offset, .. } => {
+                if invalid_address(self.module.memory, offset) {
+                    return Err(self.error(Kind::Invalid));
+                }
+                Ok((addressed(self.module.memory, ty), &NOTHING))
+            }
+            Op::MemoryCopy => {
+                if self.module.memory.is_none() {
+                    return Err(self.error(Kind::Invalid));
+                }
+                Ok((copy_operands(self.module.memory), &NOTHING))
+            }
+            Op::MemoryFill => {
+                if self.module.memory.is_none() {
+                    return Err(self.error(Kind::Invalid));
+                }
+                Ok((fill_operands(self.module.memory), &NOTHING))
+            }
+            Op::MemoryGrow => {
+                if self.module.memory.is_none() {
+                    return Err(self.error(Kind::Invalid));
+                }
+                let types = address(self.module.memory);
+                Ok((types, types))
+            }
+            Op::MemorySize => {
+                if self.module.memory.is_none() {
+                    return Err(self.error(Kind::Invalid));
+                }
+                Ok((&NOTHING, address(self.module.memory)))
+            }
             Op::I32Const(_) => Ok((&NOTHING, &ONE_I32)),
             Op::I64Const(_) => Ok((&NOTHING, &ONE_I64)),
             Op::I32Eqz => Ok((&ONE_I32, &ONE_I32)),
@@ -351,21 +872,388 @@ impl Checker<'_, '_> {
             Op::I32ReinterpretF32 => Ok((&ONE_F32, &ONE_I32)),
             Op::I64ExtendI32S => Ok((&ONE_I32, &ONE_I64)),
             Op::I64ExtendI32U => Ok((&ONE_I32, &ONE_I64)),
+            Op::Nop => Ok((&NOTHING, &NOTHING)),
+            Op::I32GtS => Ok((&TWO_I32, &ONE_I32)),
+            Op::I32LeS => Ok((&TWO_I32, &ONE_I32)),
+            Op::I32GeS => Ok((&TWO_I32, &ONE_I32)),
+            Op::I64LtS => Ok((&TWO_I64, &ONE_I32)),
+            Op::I64GtS => Ok((&TWO_I64, &ONE_I32)),
+            Op::I64LeS => Ok((&TWO_I64, &ONE_I32)),
+            Op::I64GeS => Ok((&TWO_I64, &ONE_I32)),
+            Op::I32Popcnt => Ok((&ONE_I32, &ONE_I32)),
+            Op::I64Popcnt => Ok((&ONE_I64, &ONE_I64)),
+            Op::I32Extend16S => Ok((&ONE_I32, &ONE_I32)),
+            Op::I64Extend8S => Ok((&ONE_I64, &ONE_I64)),
+            Op::I64Extend16S => Ok((&ONE_I64, &ONE_I64)),
+            Op::I64Extend32S => Ok((&ONE_I64, &ONE_I64)),
+            Op::I32ShrS => Ok((&TWO_I32, &ONE_I32)),
+            Op::I32Rotl => Ok((&TWO_I32, &ONE_I32)),
+            Op::I32Rotr => Ok((&TWO_I32, &ONE_I32)),
+            Op::I64ShrS => Ok((&TWO_I64, &ONE_I64)),
+            Op::I64Rotl => Ok((&TWO_I64, &ONE_I64)),
+            Op::I64Rotr => Ok((&TWO_I64, &ONE_I64)),
+            Op::I32DivS => Ok((&TWO_I32, &ONE_I32)),
+            Op::I32RemS => Ok((&TWO_I32, &ONE_I32)),
+            Op::I64DivS => Ok((&TWO_I64, &ONE_I64)),
+            Op::I64RemS => Ok((&TWO_I64, &ONE_I64)),
+            Op::MemoryInit(index) => {
+                let Some(count) = self.module.declared else {
+                    return Err(self.error(Kind::Malformed));
+                };
+                if index >= count || self.module.memory.is_none() {
+                    return Err(self.error(Kind::Invalid));
+                }
+                Ok((init_operands(wide_memory(self.module.memory)), &NOTHING))
+            }
+            Op::DataDrop(index) => {
+                let Some(count) = self.module.declared else {
+                    return Err(self.error(Kind::Malformed));
+                };
+                if index >= count {
+                    return Err(self.error(Kind::Invalid));
+                }
+                Ok((&NOTHING, &NOTHING))
+            }
+            Op::RefNull(ty) => Ok((&NOTHING, one(ty))),
+            Op::TableGet(index) => {
+                let Some(table) = self.module.tables.get(index) else {
+                    return Err(self.error(Kind::Invalid));
+                };
+                Ok((address_operand(table.wide), one(table_element(*table))))
+            }
+            Op::TableSet(index) => {
+                let Some(table) = self.module.tables.get(index) else {
+                    return Err(self.error(Kind::Invalid));
+                };
+                Ok((store_operands(table.wide, table_element(*table)), &NOTHING))
+            }
+            Op::TableSize(index) => {
+                let Some(table) = self.module.tables.get(index) else {
+                    return Err(self.error(Kind::Invalid));
+                };
+                Ok((&NOTHING, address_operand(table.wide)))
+            }
+            Op::TableFill(index) => {
+                let Some(table) = self.module.tables.get(index) else {
+                    return Err(self.error(Kind::Invalid));
+                };
+                Ok((table_fill_operands(*table), &NOTHING))
+            }
+            Op::TableCopy(dst, src) => {
+                let Some(destination) = self.module.tables.get(dst) else {
+                    return Err(self.error(Kind::Invalid));
+                };
+                let Some(source) = self.module.tables.get(src) else {
+                    return Err(self.error(Kind::Invalid));
+                };
+                if destination.external != source.external {
+                    return Err(self.error(Kind::Invalid));
+                }
+                Ok((table_copy_operands(destination.wide, source.wide), &NOTHING))
+            }
+            Op::TableGrow(index) => {
+                let Some(table) = self.module.tables.get(index) else {
+                    return Err(self.error(Kind::Invalid));
+                };
+                Ok((table_grow_operands(*table), address_operand(table.wide)))
+            }
+            Op::TableInit(elem, dst) => {
+                let Some(table) = self.module.tables.get(dst) else {
+                    return Err(self.error(Kind::Invalid));
+                };
+                let Some(segment) = self.module.elements.get(elem) else {
+                    return Err(self.error(Kind::Invalid));
+                };
+                if table.external != segment.external {
+                    return Err(self.error(Kind::Invalid));
+                }
+                Ok((init_operands(table.wide), &NOTHING))
+            }
+            Op::ElemDrop(elem) => {
+                let Some(segment) = self.module.elements.get(elem) else {
+                    return Err(self.error(Kind::Invalid));
+                };
+                Ok((&NOTHING, &NOTHING))
+            }
+            Op::Select(Some(FuncRef)) => Ok((&SELECT_FUNCREF, &ONE_FUNCREF)),
+            Op::Select(Some(ExternRef)) => Ok((&SELECT_EXTERNREF, &ONE_EXTERNREF)),
+            Op::ExtraLoad {
+                ty,
+                offset,
+                memory,
+                ..
+            } => {
+                let Some(limits) = self.module.extra.get(memory) else {
+                    return Err(self.error(Kind::Invalid));
+                };
+                if invalid_address(Some(*limits), offset) {
+                    return Err(self.error(Kind::Invalid));
+                }
+                Ok((address_operand(limits.wide), one(ty)))
+            }
+            Op::ExtraStore {
+                ty,
+                offset,
+                memory,
+                ..
+            } => {
+                let Some(limits) = self.module.extra.get(memory) else {
+                    return Err(self.error(Kind::Invalid));
+                };
+                if invalid_address(Some(*limits), offset) {
+                    return Err(self.error(Kind::Invalid));
+                }
+                Ok((store_operands(limits.wide, ty), &NOTHING))
+            }
+            Op::ExtraSize(memory) => {
+                let Some(limits) = self.module.extra.get(memory) else {
+                    return Err(self.error(Kind::Invalid));
+                };
+                Ok((&NOTHING, address_operand(limits.wide)))
+            }
+            Op::ExtraGrow(memory) => {
+                let Some(limits) = self.module.extra.get(memory) else {
+                    return Err(self.error(Kind::Invalid));
+                };
+                let pages = address_operand(limits.wide);
+                Ok((pages, pages))
+            }
+            Op::IndexedCopy(dst, src) => {
+                let Some(dw) = self.memory_width(dst) else {
+                    return Err(self.error(Kind::Invalid));
+                };
+                let Some(sw) = self.memory_width(src) else {
+                    return Err(self.error(Kind::Invalid));
+                };
+                Ok((table_copy_operands(dw, sw), &NOTHING))
+            }
+            Op::ExtraFill(memory) => {
+                let Some(limits) = self.module.extra.get(memory) else {
+                    return Err(self.error(Kind::Invalid));
+                };
+                Ok((fill_operands(Some(*limits)), &NOTHING))
+            }
+            Op::ExtraInit(index, memory) => {
+                let Some(count) = self.module.declared else {
+                    return Err(self.error(Kind::Malformed));
+                };
+                let Some(limits) = self.module.extra.get(memory) else {
+                    return Err(self.error(Kind::Invalid));
+                };
+                if index >= count {
+                    return Err(self.error(Kind::Invalid));
+                }
+                Ok((init_operands(limits.wide), &NOTHING))
+            }
+            Op::RefFunc(index) => {
+                if index >= self.module.functions.len() {
+                    return Err(self.error(Kind::Invalid));
+                }
+                if !declared_function(self.module, index) {
+                    return Err(self.error(Kind::Invalid));
+                }
+                Ok((&NOTHING, &ONE_FUNCREF))
+            }
+            _ => self.float_arity(op),
+        }
+    }
+
+    fn float_arity(&self, op: Op<'_>) -> Result<(&[ValueType], &[ValueType]), Error>
+        ensures {
+            elim result [
+              | Ok types ↦ (here tail : List ℕ) → specs.Decoded here op tail → (s : List Scalar)
+                  → Step
+                      (specs.checker-context self.now.module.now self.now.locals self.now.results)
+                      here (specs.stacked types.0.now s) (specs.stacked types.1.now s) tail
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        match op {
+            Op::F32Const(_) => Ok((&NOTHING, &ONE_F32)),
+            Op::F32Eq => Ok((&TWO_F32, &ONE_I32)),
+            Op::F32Ne => Ok((&TWO_F32, &ONE_I32)),
+            Op::F32Lt => Ok((&TWO_F32, &ONE_I32)),
+            Op::F32Gt => Ok((&TWO_F32, &ONE_I32)),
+            Op::F32Le => Ok((&TWO_F32, &ONE_I32)),
+            Op::F32Ge => Ok((&TWO_F32, &ONE_I32)),
+            Op::F32Abs => Ok((&ONE_F32, &ONE_F32)),
+            Op::F32Neg => Ok((&ONE_F32, &ONE_F32)),
+            Op::F32ReinterpretI32 => Ok((&ONE_I32, &ONE_F32)),
+            Op::F32Copysign => Ok((&TWO_F32, &ONE_F32)),
+            Op::F32Ceil => Ok((&ONE_F32, &ONE_F32)),
+            Op::F32Floor => Ok((&ONE_F32, &ONE_F32)),
+            Op::F32Trunc => Ok((&ONE_F32, &ONE_F32)),
+            Op::F32Nearest => Ok((&ONE_F32, &ONE_F32)),
+            Op::F32Sqrt => Ok((&ONE_F32, &ONE_F32)),
+            Op::F32Add => Ok((&TWO_F32, &ONE_F32)),
+            Op::F32Sub => Ok((&TWO_F32, &ONE_F32)),
+            Op::F32Mul => Ok((&TWO_F32, &ONE_F32)),
+            Op::F32Div => Ok((&TWO_F32, &ONE_F32)),
+            Op::F32Min => Ok((&TWO_F32, &ONE_F32)),
+            Op::F32Max => Ok((&TWO_F32, &ONE_F32)),
+            Op::F64Const(_) => Ok((&NOTHING, &ONE_F64)),
+            Op::F64Eq => Ok((&TWO_F64, &ONE_I32)),
+            Op::F64Ne => Ok((&TWO_F64, &ONE_I32)),
+            Op::F64Lt => Ok((&TWO_F64, &ONE_I32)),
+            Op::F64Gt => Ok((&TWO_F64, &ONE_I32)),
+            Op::F64Le => Ok((&TWO_F64, &ONE_I32)),
+            Op::F64Ge => Ok((&TWO_F64, &ONE_I32)),
+            Op::F64Abs => Ok((&ONE_F64, &ONE_F64)),
+            Op::F64Neg => Ok((&ONE_F64, &ONE_F64)),
+            Op::F64Ceil => Ok((&ONE_F64, &ONE_F64)),
+            Op::F64Floor => Ok((&ONE_F64, &ONE_F64)),
+            Op::F64Trunc => Ok((&ONE_F64, &ONE_F64)),
+            Op::F64Nearest => Ok((&ONE_F64, &ONE_F64)),
+            Op::F64Sqrt => Ok((&ONE_F64, &ONE_F64)),
+            Op::F64ReinterpretI64 => Ok((&ONE_I64, &ONE_F64)),
+            Op::I64ReinterpretF64 => Ok((&ONE_F64, &ONE_I64)),
+            Op::F64Copysign => Ok((&TWO_F64, &ONE_F64)),
+            Op::F64Add => Ok((&TWO_F64, &ONE_F64)),
+            Op::F64Sub => Ok((&TWO_F64, &ONE_F64)),
+            Op::F64Mul => Ok((&TWO_F64, &ONE_F64)),
+            Op::F64Div => Ok((&TWO_F64, &ONE_F64)),
+            Op::F64Min => Ok((&TWO_F64, &ONE_F64)),
+            Op::F64Max => Ok((&TWO_F64, &ONE_F64)),
+            Op::F32ConvertI32U => Ok((&ONE_I32, &ONE_F32)),
+            Op::F32ConvertI64S => Ok((&ONE_I64, &ONE_F32)),
+            Op::F32ConvertI64U => Ok((&ONE_I64, &ONE_F32)),
+            Op::F32DemoteF64 => Ok((&ONE_F64, &ONE_F32)),
+            Op::F64ConvertI32S => Ok((&ONE_I32, &ONE_F64)),
+            Op::F64ConvertI32U => Ok((&ONE_I32, &ONE_F64)),
+            Op::F64ConvertI64S => Ok((&ONE_I64, &ONE_F64)),
+            Op::F64ConvertI64U => Ok((&ONE_I64, &ONE_F64)),
+            Op::F64PromoteF32 => Ok((&ONE_F32, &ONE_F64)),
+            Op::Saturate(0) | Op::Truncate(0) => Ok((&ONE_F32, &ONE_I32)),
+            Op::Saturate(1) | Op::Truncate(1) => Ok((&ONE_F32, &ONE_I32)),
+            Op::Saturate(2) | Op::Truncate(2) => Ok((&ONE_F64, &ONE_I32)),
+            Op::Saturate(3) | Op::Truncate(3) => Ok((&ONE_F64, &ONE_I32)),
+            Op::Saturate(4) | Op::Truncate(4) => Ok((&ONE_F32, &ONE_I64)),
+            Op::Saturate(5) | Op::Truncate(5) => Ok((&ONE_F32, &ONE_I64)),
+            Op::Saturate(6) | Op::Truncate(6) => Ok((&ONE_F64, &ONE_I64)),
+            Op::Saturate(7) | Op::Truncate(7) => Ok((&ONE_F64, &ONE_I64)),
+            Op::Select(Some(I32)) => Ok((&THREE_I32, &ONE_I32)),
+            Op::Select(Some(I64)) => Ok((&SELECT_I64, &ONE_I64)),
+            Op::Select(Some(F32)) => Ok((&SELECT_F32, &ONE_F32)),
+            Op::Select(Some(F64)) => Ok((&SELECT_F64, &ONE_F64)),
+            Op::Select(Some(V128)) => Ok((&SELECT_V128, &ONE_V128)),
+            Op::V128Const(_) => Ok((&NOTHING, &ONE_V128)),
+            Op::Vector(code) => {
+                if !crate::binary::vector_op(code) {
+                    return Err(self.error(Kind::Unsupported));
+                }
+                if crate::binary::vector_single(code) {
+                    Ok((vector_input(code), vector_output(code)))
+                } else {
+                    Ok((vector_operands(code), &ONE_V128))
+                }
+            }
+            Op::Lane(code, i) => {
+                if code < 21 || code >= 35 || i >= lane_limit(code) {
+                    return Err(self.error(Kind::Invalid));
+                }
+                if crate::binary::replacing(code) {
+                    Ok((lane_operands(code), &ONE_V128))
+                } else {
+                    Ok((&ONE_V128, lane_output(code)))
+                }
+            }
+            Op::Shuffle(pattern) => {
+                if !shuffle_ok(pattern) {
+                    return Err(self.error(Kind::Invalid));
+                }
+                Ok((&TWO_V128, &ONE_V128))
+            }
+            Op::Bitselect => Ok((&THREE_V128, &ONE_V128)),
+            Op::VectorLoad(_, offset, memory) => {
+                let Some(wide) = self.memory_width(memory) else {
+                    return Err(self.error(Kind::Invalid));
+                };
+                if !wide && offset >= 4294967296 {
+                    return Err(self.error(Kind::Invalid));
+                }
+                Ok((address_operand(wide), &ONE_V128))
+            }
+            Op::VectorLoadLane(code, offset, lane, memory) => {
+                let Some(wide) = self.memory_width(memory) else {
+                    return Err(self.error(Kind::Invalid));
+                };
+                if (!wide && offset >= 4294967296) || lane >= vmem_lanes(code) {
+                    return Err(self.error(Kind::Invalid));
+                }
+                Ok((store_operands(wide, V128), &ONE_V128))
+            }
+            Op::VectorStore(code, offset, lane, memory) => {
+                let Some(wide) = self.memory_width(memory) else {
+                    return Err(self.error(Kind::Invalid));
+                };
+                if (!wide && offset >= 4294967296) || lane >= vmem_lanes(code) {
+                    return Err(self.error(Kind::Invalid));
+                }
+                Ok((store_operands(wide, V128), &NOTHING))
+            }
+            Op::Relaxed(code) => match crate::binary::relaxed_arity(code) {
+                1 => Ok((&ONE_V128, &ONE_V128)),
+                2 => Ok((&TWO_V128, &ONE_V128)),
+                _ => Ok((&THREE_V128, &ONE_V128)),
+            },
             _ => Err(self.error(Kind::Invalid)),
         }
     }
 
-    fn step(&self, op: Op, operands: &mut Operands, offset: usize) -> Result<(), Error>
+    fn indirect_inputs<level l>(
+        &self,
+        type_index: usize,
+        table_index: usize,
+        operands: &mut Operands,
+        offset: usize,
+    ) -> Result<&Signature, Error>
+    where
+        l >= 1,
+        logic l
         ensures {
-            (start here tail : List ℕ)
+            (P : List Scalar → Type 0)
+            → specs.Holds operands.old.unreachable operands.old.values P
+            → elim result [
+              | Ok f ↦ (t : types.Table-Type)
+                  × (get_elem? (map specs.signature self.now.module.now.types) type_index
+                      ≡ Some (specs.signature f.now))
+                  × (get_elem? (map specs.table-of self.now.module.now.tables) table_index
+                      ≡ Some (specs.table-of t))
+                  × (t.external ≡ false)
+                  × specs.Holds operands.new.unreachable operands.new.values
+                      (λ s. P (address_type t.wide ∷ specs.stacked f.now.parameters s))
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let Some(signature) = self.module.types.get(type_index) else {
+            return Err(self.error(Kind::Invalid));
+        };
+        let Some(table) = self.module.tables.get(table_index) else {
+            return Err(self.error(Kind::Invalid));
+        };
+        if table.external {
+            return Err(self.error(Kind::Invalid));
+        }
+        let selector = address_operand(table.wide);
+        operands.pop_all(selector, offset)?;
+        let parameters = signature.parameters.as_slice();
+        operands.pop_all(parameters, offset)?;
+        Ok(signature)
+    }
+
+    fn step(&self, op: Op<'_>, operands: &mut Operands, offset: usize) -> Result<(), Error>
+        ensures {
+            (label : types.validate-Label) (start here tail : List ℕ)
             → specs.Decoded here op tail
             → specs.Holds operands.old.unreachable operands.old.values
                 (specs.Ready self.now.module.now self.now.locals self.now.results self.now.labels
-                    start here)
+                    label start here)
             → elim result [
               | Ok _ ↦ specs.Holds operands.new.unreachable operands.new.values
                   (specs.Ready self.now.module.now self.now.locals self.now.results
-                      self.now.labels start tail)
+                      self.now.labels label start tail)
                   × specs.Plain op
               | Err _ ↦ ⊤
             ]
@@ -394,18 +1282,112 @@ impl Checker<'_, '_> {
                 operands.push_all(types);
                 Ok(())
             }
-            Op::Drop => {
-                operands.pop_any(offset)?;
+            Op::BrTable(tail, count, default) => {
+                let reference = operands.reference_bottom && operands.values.len() == 2;
+                let (types, mixed) = self.table_types(tail, count, default, reference)?;
+                operands.pop(I32, offset)?;
+                if mixed {
+                    let payload = operands.pop_any(offset, true)?;
+                    let concrete = payload.is_some();
+                    if concrete {
+                        return Err(self.error(Kind::Invalid));
+                    }
+                } else {
+                    operands.pop_all(types, offset)?;
+                }
+                operands.stop();
                 Ok(())
             }
-            Op::Select => {
+            Op::ReturnCall(index) => {
+                let Some(signature) = self.module.signature(index) else {
+                    return Err(self.error(Kind::Invalid));
+                };
+                let actual = signature.results.as_slice();
+                let expected = self.results.as_slice();
+                let same = actual == expected;
+                if !same {
+                    return Err(self.error(Kind::Invalid));
+                }
+                let parameters = signature.parameters.as_slice();
+                operands.pop_all(parameters, offset)?;
+                operands.stop();
+                Ok(())
+            }
+            Op::Drop => {
+                operands.pop_any(offset, true)?;
+                Ok(())
+            }
+            Op::Select(None) => {
                 operands.pop(I32, offset)?;
-                let right = operands.pop_any(offset)?;
-                let left = operands.pop_any(offset)?;
+                let right = operands.pop_any(offset, false)?;
+                let left = operands.pop_any(offset, false)?;
                 if left.is_some() && right.is_some() && left != right {
                     return Err(self.error(Kind::Invalid));
                 }
-                operands.values.push(left.or(right));
+                let selected = left.or(right);
+                let bad_select = wrong_kind(selected, false);
+                if bad_select {
+                    return Err(self.error(Kind::Invalid));
+                }
+                operands.values.push(selected);
+                Ok(())
+            }
+            Op::RefIsNull => {
+                let operand = operands.pop_any(offset, true)?;
+                let bad_operand = wrong_kind(operand, true);
+                if bad_operand {
+                    return Err(self.error(Kind::Invalid));
+                }
+                operands.push_all(&ONE_I32);
+                Ok(())
+            }
+            Op::CallIndirect(ty, table) => {
+                let callee = self.indirect_inputs(ty, table, operands, offset)?;
+                let outputs = callee.results.as_slice();
+                operands.push_all(outputs);
+                Ok(())
+            }
+            Op::ReturnCallIndirect(ty, table) => {
+                let tail_callee = self.indirect_inputs(ty, table, operands, offset)?;
+                let returned = tail_callee.results.as_slice();
+                let required = self.results.as_slice();
+                let matches = returned == required;
+                if !matches {
+                    return Err(self.error(Kind::Invalid));
+                }
+                operands.stop();
+                Ok(())
+            }
+            Op::Throw(index) => {
+                let Some(tag) = self.module.tags.get(index) else {
+                    return Err(self.error(Kind::Invalid));
+                };
+                let Some(sig) = self.module.types.get(*tag) else {
+                    return Err(self.error(Kind::Invalid));
+                };
+                if sig.results.len() != 0 {
+                    return Err(self.error(Kind::Invalid));
+                }
+                prove! {
+                    (get_elem? self.now.module.now.tags index ≡ Some tag.now)
+                    × (get_elem? self.now.module.now.types tag.now ≡ Some sig.now)
+                    × (length sig.now.results ≡ 0)
+                };
+                let payload = sig.parameters.as_slice();
+                operands.pop_all(payload, offset)?;
+                operands.stop();
+                Ok(())
+            }
+            Op::RefAsNonNull => {
+                let reference = operands.pop_any(offset, true)?;
+                let bad_reference = wrong_kind(reference, true);
+                if bad_reference {
+                    return Err(self.error(Kind::Invalid));
+                }
+                if reference.is_none() {
+                    operands.reference_bottom = true;
+                }
+                operands.values.push(reference);
                 Ok(())
             }
             _ => {
@@ -420,7 +1402,7 @@ impl Checker<'_, '_> {
     fn close<level l>(
         &self,
         operands: &mut Operands,
-        label: Label,
+        label: Label<'m>,
         offset: usize,
     ) -> Result<(), Error>
     where
@@ -441,12 +1423,14 @@ impl Checker<'_, '_> {
         }
         Ok(())
     }
+}
 
+impl<'m, 'b> Checker<'m, '_, 'b> {
     fn nested(
         &mut self,
-        input: &mut Reader<'_>,
+        input: &mut Reader<'b>,
         operands: &Operands,
-        label: Label,
+        label: Label<'m>,
         arm: bool,
     ) -> Result<bool, Error>
         requires { length self.old.jumps ≡ length self.old.code }
@@ -484,7 +1468,12 @@ impl Checker<'_, '_> {
         Ok(ended)
     }
 
-    fn expression(&mut self, input: &mut Reader<'_>, label: Label, arm: bool) -> Result<bool, Error>
+    fn expression(
+        &mut self,
+        input: &mut Reader<'b>,
+        label: Label<'m>,
+        arm: bool,
+    ) -> Result<bool, Error>
         requires { length self.old.jumps ≡ length self.old.code }
         ensures {
         elim result [
@@ -509,63 +1498,64 @@ impl Checker<'_, '_> {
         let mut operands = Operands {
             values: Vec::new(),
             unreachable: false,
+            reference_bottom: false,
         };
+        operands.push_all(label.inputs);
         'decode: loop {
             let offset = input.offset();
+            input.check_op_heap_index(self.module.types.len())?;
             let op = input.op()?;
             self.offset = offset;
             self.code.push(Instruction { offset, op });
             self.jumps.push(Jump {
                 alternate: None,
                 after: 0,
+                inputs: 0,
+                outputs: 0,
             });
             let opener = self.code.len() - 1;
             match op {
                 Op::Block(result) => {
-                    let inner = Label {
-                        result,
-                        repeat: false,
-                        outer: false,
-                    };
+                    let inner = crate::validate::label(self.module, result, false, offset)?;
+                    operands.pop_all(inner.inputs, offset)?;
                     self.nested(input, &operands, inner, false)?;
                     let after = self.code.len();
-                    self.jumps.get_mut(opener).ok_or(invalid(offset))?.after = after;
-                    if result.is_some() {
-                        operands.values.push(result);
-                    }
+                    let jump = self.jumps.get_mut(opener).ok_or(invalid(offset))?;
+                    jump.after = after;
+                    jump.inputs = inner.inputs.len();
+                    jump.outputs = inner.outputs.len();
+                    operands.push_all(inner.outputs);
                 }
                 Op::Loop(result) => {
-                    let inner = Label {
-                        result,
-                        repeat: true,
-                        outer: false,
-                    };
+                    let inner = crate::validate::label(self.module, result, true, offset)?;
+                    operands.pop_all(inner.inputs, offset)?;
                     self.nested(input, &operands, inner, false)?;
-                    if result.is_some() {
-                        operands.values.push(result);
-                    }
+                    let after = self.code.len();
+                    let jump = self.jumps.get_mut(opener).ok_or(invalid(offset))?;
+                    jump.after = after;
+                    jump.inputs = inner.inputs.len();
+                    jump.outputs = inner.outputs.len();
+                    operands.push_all(inner.outputs);
                 }
                 Op::If(result) => {
                     operands.pop(I32, offset)?;
-                    let inner = Label {
-                        result,
-                        repeat: false,
-                        outer: false,
-                    };
+                    let inner = crate::validate::label(self.module, result, false, offset)?;
+                    operands.pop_all(inner.inputs, offset)?;
                     if self.nested(input, &operands, inner, true)? {
                         let alternate = self.code.len();
                         self.jumps.get_mut(opener).ok_or(invalid(offset))?.alternate = Some(
                             alternate,
                         );
                         self.nested(input, &operands, inner, false)?;
-                    } else if result.is_some() {
+                    } else if !crate::execute::same_types(inner.inputs, inner.outputs) {
                         return Err(self.error(Kind::Invalid));
                     }
                     let after = self.code.len();
-                    self.jumps.get_mut(opener).ok_or(invalid(offset))?.after = after;
-                    if result.is_some() {
-                        operands.values.push(result);
-                    }
+                    let jump = self.jumps.get_mut(opener).ok_or(invalid(offset))?;
+                    jump.after = after;
+                    jump.inputs = inner.inputs.len();
+                    jump.outputs = inner.outputs.len();
+                    operands.push_all(inner.outputs);
                 }
                 Op::Else => {
                     if !arm {
@@ -592,17 +1582,18 @@ impl Checker<'_, '_> {
     }
 }
 
-fn empty_label() -> Label
+fn empty_label() -> Label<'static>
     ensures { result ≡ specs.empty-label }
 {
     Label {
-        result: None,
+        inputs: &NOTHING,
+        outputs: &NOTHING,
         repeat: false,
         outer: false,
     }
 }
 
-fn outer_labels(depth: usize) -> Vec<Label>
+fn outer_labels<'m>(depth: usize) -> Vec<Label<'m>>
     ensures { result ≡ specs.outer-labels depth }
 {
     if depth == 0 {
@@ -658,10 +1649,27 @@ pub fn check_arm<'a>(
     Some(input.bytes)
 }
 
+fn check_local_count(mut input: Reader<'_>, limit: usize) -> Result<(), Error> {
+    let groups = input.count(MAX_ENTRIES)?;
+    let mut remaining = u32::MAX as usize;
+    for _ in 0..groups {
+        let offset = input.offset();
+        let count = input.index()?;
+        input.check_heap_index(limit)?;
+        input.value_type()?;
+        remaining = remaining.checked_sub(count).ok_or(Error {
+            kind: Kind::Malformed,
+            offset,
+        })?;
+    }
+    Ok(())
+}
+
 fn declare(
     input: &mut Reader<'_>,
     locals: &mut Vec<ValueType>,
     max_locals: usize,
+    limit: usize,
 ) -> Result<(), Error>
     ensures {
         elim result [
@@ -675,6 +1683,7 @@ fn declare(
     let groups = input.count(MAX_ENTRIES)?;
     for group in 0..groups {
         let count = input.count(max_locals.saturating_sub(locals.len()))?;
+        input.check_heap_index(limit)?;
         let ty = input.value_type()?;
         for copy in 0..count {
             locals.push(ty);
@@ -699,7 +1708,8 @@ pub(crate) fn body<'a>(
               × (body.locals ≡ s.parameters ++ declared)
               × specs.Ops middle (specs.ops body.code) input.new.bytes.now
               × specs.Checked module.now.types module.now.functions module.now.globals
-                  module.now.memory body.locals s.results middle input.new.bytes.now
+                  module.now.memory module.now.extra module.now.declared module.now.tables module.now.elements module.now.exports
+                  module.now.tags body.locals s.results middle input.new.bytes.now
               × (length body.jumps ≡ length body.code)
               × specs.Jumps (specs.checker-context module.now body.locals s.results) middle
                   body.code body.jumps 0
@@ -719,7 +1729,19 @@ pub(crate) fn body<'a>(
         return Err(input.error(Kind::Limit));
     }
     let mut locals = signature.parameters.as_slice().to_vec();
-    declare(input, &mut locals, max_locals)?;
+    let declarations = Reader {
+        bytes: input.bytes,
+        end: input.end,
+    };
+    let limit = module.types.len();
+    if let Err(error) = declare(input, &mut locals, max_locals, limit) {
+        if error.kind == Kind::Limit {
+            check_local_count(declarations, limit)?;
+        } else if error.kind == Kind::Unsupported {
+            crate::subtyping::check_body(declarations, ty, module)?;
+        }
+        return Err(error);
+    }
     let encoded = input.bytes;
     let offset = input.offset();
     let mut checker = Checker {
@@ -733,12 +1755,18 @@ pub(crate) fn body<'a>(
         height: 0,
     };
     let outer = Label {
-        result: None,
+        inputs: &NOTHING,
+        outputs: &NOTHING,
         repeat: false,
         outer: true,
     };
     checker.labels.push(outer);
-    checker.expression(input, outer, false)?;
+    if let Err(error) = checker.expression(input, outer, false) {
+        if error.kind == Kind::Unsupported {
+            crate::subtyping::check_body(declarations, ty, module)?;
+        }
+        return Err(error);
+    }
     Ok(Body {
         ty,
         locals: checker.locals,

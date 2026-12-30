@@ -3,33 +3,52 @@
 
 from RattleGenerated.Prelude use ThisTarget
 mod Decoding ⦃this_target : ThisTarget⦄ where
-from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.wasm.specs use extra-load, extra-store, memory-exponent, memory-signed
+from Rattle.wasm.types use ExtraLoad, ExtraStore, ExtraSize, ExtraGrow
+from Rattle.wasm.specs use size-extra-decoded, grow-extra-decoded
+from Rattle.wasm.specs use indexed-copy-decoded, extra-fill-decoded, extra-init-decoded
+from Rattle.wasm.types use IndexedCopy, ExtraFill, ExtraInit
+from RattleWasm.Typing use ExtraArg, load-extra, store-extra
 from Rattle.wasm.crate.proofs.Stack use cond-some, plain-byte
 from Rattle.wasm.specs use
-    BlockType, block-scalar, empty-block, kind-i32, kind-i64, valued-block, Decoded, MemArg,
-        MemoryOp, aligned, block-decoded, copy-decoded, fill-decoded, grow-decoded,
-    i32-decoded, i64-decoded, if-decoded, index-code, index-decoded, index-of, index-op, indexed,
+    init-decoded, drop-data-decoded, table-init-decoded, elem-drop-decoded, indirect-decoded, tail-indirect-decoded,
+    table-size-decoded, table-fill-decoded, table-copy-decoded, table-grow-decoded,
+    Kind, kind-func, kind-extern, kind-long-func, kind-long-extern, null-decoded,
+    vmem-decoded, vload, vload-lane, vstore, relaxed-decoded, table-decoded,
+    kind-v128, v128-decoded, vector-decoded, lane-decoded, shuffle-decoded, bitselect-decoded,
+    BlockType, Resolved, block-scalar, empty-block, indexed-block, kind-i32, kind-i64, kind-f32, kind-f64, valued-block, Decoded, MemArg,
+        MemoryOp, aligned, block-decoded, copy-decoded, fill-decoded, sat-decoded, select-decoded, grow-decoded,
+    i32-decoded, i64-decoded, float-decoded, double-decoded, if-decoded, index-code, index-decoded, index-of, index-op, indexed,
     is-memory, load, loop-decoded, memory-decoded, memory-type, opcode, plain-decoded, plain-op,
     scalar, size-decoded, store, has-memory, no-signature, resolve, signature
 from Rattle.wasm.types use
-    Block, Br, BrIf, Call, If, Loop, GlobalGet, GlobalSet, I32Const, I64Const, Load, LocalGet,
+    Annotation, Inline, Indexed, MemoryInit, DataDrop, RefNull, RefIsNull,
+    VectorLoad, VectorLoadLane, VectorStore,
+    V128Const, Vector, Relaxed, BrTable, Lane, Shuffle, Bitselect,
+    Select, Block, Br, BrIf, Call, ReturnCall, RefFunc, Throw, CallIndirect, ReturnCallIndirect, If, Loop, GlobalGet, GlobalSet, TableGet, TableSet, TableSize,
+    TableFill, TableCopy, TableGrow, TableInit, ElemDrop,
+    I32Const, I64Const, F32Const, F64Const, Load, LocalGet,
         LocalSet, LocalTee,
-    MemoryCopy, MemoryFill, MemoryGrow, MemorySize, Op, Store, ValueType, I32, I64, F32, Limits,
+    MemoryCopy, Saturate, Truncate, MemoryFill, MemoryGrow, MemorySize, Op, Store, ValueType, I32, I64, F32, F64, Limits,
     Signature as Signature-Type
-from RattleWasm.Numeric use Scalar, i32, i64
+from RattleWasm.Numeric use trunc168, trunc169, trunc170, trunc171, trunc174, trunc175, trunc176, trunc177
+from RattleWasm.Numeric use TruncOp, Scalar, VectorOp, i32, i64, f32, f64, vload-code, vstore-code
+from RattleWasm.Typing use VArg, address-type, Header, short-header, indexed-header, nullable-header, Written, written-short, written-func, written-extern
 from RattleWasm.Typing use
-    Context, GlobalType, Signature, Step, push, call, const, const64, get, global-get, global-set,
+    Context, GlobalType, Signature, Step, push, call, tail-call, const, const64, float32, float64, get, global-get, global-set,
     memory-copy, memory-fill, memory-grow, memory-size, set, tee, MemArg as ModelMemArg,
     aligned as model-aligned, indexed as model-indexed, memory-type as model-memory-type
-from RattleWasm.Typing use block-type, load as model-load, store as model-store
+from RattleWasm.Typing use NullHeap, load as model-load, store as model-store
 from native.Bool use eqb, ltb
-from RattleWasm.Binary use Unsigned
-from native.List use get_elem?, get_or
+from RattleOwnership.References use RefValue
+from RattleWasm.Binary use TableLabels, Unsigned, Vector128
+from native.List use get_elem?, get_or, length
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], map, reverse, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
-from std.Logic use inl, inr
+from std.Logic use inl, inr, ◌⊎◌
 
 pub index-byte : (byte index : ℕ) (op : Op) → index-op byte index ≡ some op
     → (opcode op ≡ 256) × (byte ≡ index-code op) × (index ≡ index-of op)
@@ -66,8 +85,28 @@ index-byte byte index op found =
       | inl hit ↦
         (grind only (hit.0, hit.1), grind only (hit.0, hit.1), grind only (hit.0, hit.1))
       | inr no-7 ↦
-    grind only (no-7.1)
-    ] ] ] ] ] ] ] ]
+    elim (cond-some (eqb byte 18) (some (ReturnCall index)) _ op no-7.1) [
+      | inl hit ↦
+        (grind only (hit.0, hit.1), grind only (hit.0, hit.1), grind only (hit.0, hit.1))
+      | inr no-8 ↦
+    elim (cond-some (eqb byte 37) (some (TableGet index)) _ op no-8.1) [
+      | inl hit ↦
+        (grind only (hit.0, hit.1), grind only (hit.0, hit.1), grind only (hit.0, hit.1))
+      | inr no-9 ↦
+    elim (cond-some (eqb byte 38) (some (TableSet index)) _ op no-9.1) [
+      | inl hit ↦
+        (grind only (hit.0, hit.1), grind only (hit.0, hit.1), grind only (hit.0, hit.1))
+      | inr no-10 ↦
+    elim (cond-some (eqb byte 210) (some (RefFunc index)) _ op no-10.1) [
+      | inl hit ↦
+        (grind only (hit.0, hit.1), grind only (hit.0, hit.1), grind only (hit.0, hit.1))
+      | inr no-11 ↦
+    elim (cond-some (eqb byte 8) (some (Throw index)) _ op no-11.1) [
+      | inl hit ↦
+        (grind only (hit.0, hit.1), grind only (hit.0, hit.1), grind only (hit.0, hit.1))
+      | inr no-12 ↦
+    grind only (no-12.1)
+    ] ] ] ] ] ] ] ] ] ] ] ] ]
 
 pub no-plain : {byte : ℕ} {op : Op} → plain-op byte ≡ some op → opcode op ≡ 256 → ⊥
 no-plain {byte = byte} {op = op} found code =
@@ -77,17 +116,20 @@ pub no-index : {byte index : ℕ} {op : Op} → index-op byte index ≡ some op 
 no-index {byte = byte} {index = index} {op = op} found code =
     let (_, at, _) = index-byte byte index op found in grind (rw (at, code) at found)
 
-pub cond-scalar : (b : Bool) → scalar (cond b I32 I64) ≡ cond b i32 i64
-cond-scalar true = refl
-cond-scalar false = refl
+pub cond-scalar : (k b d : Bool)
+    → scalar (cond k I32 (cond b F32 (cond d F64 I64))) ≡ cond k i32 (cond b f32 (cond d f64 i64))
+cond-scalar true _ _ = refl
+cond-scalar false true _ = refl
+cond-scalar false false true = refl
+cond-scalar false false false = refl
 
 pub memory-type-of : (op : ℕ) → scalar (memory-type op) ≡ model-memory-type op
-memory-type-of op = cond-scalar _
+memory-type-of op = cond-scalar _ _ _
 
 pub memarg-of : {exponent offset : ℕ} {bytes rest : List ℕ}
     → MemArg exponent bytes offset rest → ModelMemArg exponent bytes offset rest
-memarg-of (aligned a b c d e) = model-aligned a b c d e
-memarg-of (indexed a b c d e f g) = model-indexed a b c d e f g
+memarg-of (aligned a b c d) = model-aligned a b c d
+memarg-of (indexed a b c d e f) = model-indexed a b c d e f
 
 pub plain-at : {here tail : List ℕ} {op : Op} → Decoded here op tail → ltb (opcode op) 256 ≡ true
     → here ≡ opcode op ∷ tail
@@ -100,12 +142,91 @@ plain-at (index-decoded {byte = byte} {index = index} {op = op} found _) bad =
     let (code, _, _) = index-byte byte index op found in grind (code, bad)
 plain-at (memory-decoded _ (load _ _)) bad = grind (bad)
 plain-at (memory-decoded _ (store _ _)) bad = grind (bad)
+plain-at (memory-decoded _ (extra-load _ _)) bad = grind (bad)
+plain-at (memory-decoded _ (extra-store _ _)) bad = grind (bad)
 plain-at (size-decoded _) bad = grind (bad)
 plain-at (grow-decoded _) bad = grind (bad)
+plain-at (size-extra-decoded _) bad = grind (bad)
+plain-at (grow-extra-decoded _) bad = grind (bad)
 plain-at (i32-decoded _) bad = grind (bad)
 plain-at (i64-decoded _) bad = grind (bad)
+plain-at (float-decoded _) bad = grind (bad)
+plain-at (double-decoded _) bad = grind (bad)
+plain-at (v128-decoded _ _) bad = grind (bad)
+plain-at (vector-decoded _ _) bad = grind (bad)
+plain-at (relaxed-decoded _ _ _) bad = grind (bad)
+plain-at (table-decoded _ _ _) bad = grind (bad)
+plain-at (lane-decoded _ _ _ _) bad = grind (bad)
+plain-at (shuffle-decoded _ _) bad = grind (bad)
+plain-at (bitselect-decoded _) bad = grind (bad)
+plain-at (vmem-decoded _ (vload _ _)) bad = grind (bad)
+plain-at (vmem-decoded _ (vload-lane _ _ _)) bad = grind (bad)
+plain-at (vmem-decoded _ (vstore _ _)) bad = grind (bad)
 plain-at (copy-decoded _ _ _) bad = grind (bad)
+plain-at (indexed-copy-decoded _ _ _ _) bad = grind (bad)
+plain-at (extra-fill-decoded _ _) bad = grind (bad)
+plain-at (extra-init-decoded _ _ _) bad = grind (bad)
 plain-at (fill-decoded _ _) bad = grind (bad)
+plain-at (init-decoded _ _ _) bad = grind (bad)
+plain-at (drop-data-decoded _ _) bad = grind (bad)
+plain-at (table-size-decoded _ _) bad = grind (bad)
+plain-at (table-fill-decoded _ _) bad = grind (bad)
+plain-at (table-copy-decoded _ _ _) bad = grind (bad)
+plain-at (table-init-decoded _ _ _) bad = grind (bad)
+plain-at (elem-drop-decoded _ _) bad = grind (bad)
+plain-at (table-grow-decoded _ _) bad = grind (bad)
+plain-at (sat-decoded _ _) bad = grind (bad)
+plain-at (select-decoded _ _) bad = grind (bad)
+plain-at (null-decoded _) bad = grind (bad)
+plain-at (indirect-decoded _ _) bad = grind (bad)
+plain-at (tail-indirect-decoded _ _) bad = grind (bad)
+
+pub indirect-at : {here tail : List ℕ} {idx tab : ℕ}
+    → Decoded here (CallIndirect idx tab) tail
+    → (bytes middle : List ℕ) × (here ≡ 17 ∷ bytes) × Unsigned 5 bytes idx middle × Unsigned 5 middle tab tail
+indirect-at (indirect-decoded u v) = (_, _, refl, u, v)
+indirect-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+indirect-at (index-decoded {byte = b} {index = i} h _) = absurd (no-index {byte = b} {index = i} h refl)
+indirect-at (memory-decoded _ m) = elim m [ ]
+indirect-at (vmem-decoded _ m) = elim m [ ]
+
+pub tail-indirect-at : {here tail : List ℕ} {idx tab : ℕ}
+    → Decoded here (ReturnCallIndirect idx tab) tail
+    → (bytes middle : List ℕ) × (here ≡ 19 ∷ bytes) × Unsigned 5 bytes idx middle × Unsigned 5 middle tab tail
+tail-indirect-at (tail-indirect-decoded u v) = (_, _, refl, u, v)
+tail-indirect-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+tail-indirect-at (index-decoded {byte = b} {index = i} h _) = absurd (no-index {byte = b} {index = i} h refl)
+tail-indirect-at (memory-decoded _ m) = elim m [ ]
+tail-indirect-at (vmem-decoded _ m) = elim m [ ]
+
+pub null-at : {ty : ValueType} {here rest : List ℕ} → Decoded here (RefNull ty) rest
+    → (byte : ℕ) × (here ≡ 208 ∷ byte ∷ rest) × NullHeap byte (scalar ty)
+null-at (null-decoded {byte = b} h) = (b, refl, h)
+null-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+null-at (index-decoded h _) = absurd (grind (h))
+null-at (memory-decoded _ m) = elim m [ ]
+null-at (vmem-decoded _ m) = elim m [ ]
+
+pub is-null-at : {here rest : List ℕ} → Decoded here RefIsNull rest → here ≡ 209 ∷ rest
+is-null-at decoded = plain-at decoded refl
+
+pub ref-func-at : {here tail : List ℕ} {index : ℕ}
+    → Decoded here (RefFunc index) tail
+    → (bytes : List ℕ) × (here ≡ 210 ∷ bytes) × Unsigned 5 bytes index tail
+ref-func-at (index-decoded {byte = byte} {index = at} found u) =
+    let (_, code, same) = index-byte byte at _ found in (_, ap (λ b. b ∷ _) code, rw same at u)
+ref-func-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+ref-func-at (memory-decoded _ m) = elim m [ ]
+ref-func-at (vmem-decoded _ m) = elim m [ ]
+
+pub throw-at : {here tail : List ℕ} {index : ℕ}
+    → Decoded here (Throw index) tail
+    → (bytes : List ℕ) × (here ≡ 8 ∷ bytes) × Unsigned 5 bytes index tail
+throw-at (index-decoded {byte = byte} {index = at} found u) =
+    let (_, code, same) = index-byte byte at _ found in (_, ap (λ b. b ∷ _) code, rw same at u)
+throw-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+throw-at (memory-decoded _ m) = elim m [ ]
+throw-at (vmem-decoded _ m) = elim m [ ]
 
 pub call-step : {c : Context} {index : ℕ} {here tail : List ℕ} {s : List Scalar} {f : Signature}
     → get_elem? c.functions index ≡ some f
@@ -116,6 +237,19 @@ call-step typed (index-decoded {byte = byte} {index = at} found u) =
     rw code (call (rw same at u) typed)
 call-step _ (plain-decoded {byte = byte} found) = absurd (no-plain {byte = byte} found refl)
 call-step _ (memory-decoded _ m) = elim m [ ]
+call-step _ (vmem-decoded _ m) = elim m [ ]
+
+pub tail-call-step : {c : Context} {index : ℕ} {here tail : List ℕ} {s after : List Scalar} {f : Signature}
+    → get_elem? c.functions index ≡ some f
+    → f.results ≡ c.results
+    → Decoded here (ReturnCall index) tail
+    → Step c here (reverse f.parameters ++ s) after tail
+tail-call-step typed results (index-decoded {byte = byte} {index = at} found u) =
+    let (_, code, same) = index-byte byte at _ found in
+    rw code (tail-call (rw same at u) typed results)
+tail-call-step _ _ (plain-decoded {byte = byte} found) = absurd (no-plain {byte = byte} found refl)
+tail-call-step _ _ (memory-decoded _ m) = elim m [ ]
+tail-call-step _ _ (vmem-decoded _ m) = elim m [ ]
 
 pub get-step : {c : Context} {index : ℕ} {here tail : List ℕ} {s : List Scalar} {ty : Scalar}
     → get_elem? c.locals index ≡ some ty
@@ -126,6 +260,7 @@ get-step typed (index-decoded {byte = byte} {index = at} found u) =
     rw code (get (rw same at u) typed)
 get-step _ (plain-decoded {byte = byte} found) = absurd (no-plain {byte = byte} found refl)
 get-step _ (memory-decoded _ m) = elim m [ ]
+get-step _ (vmem-decoded _ m) = elim m [ ]
 
 pub set-step : {c : Context} {index : ℕ} {here tail : List ℕ} {s : List Scalar} {ty : Scalar}
     → get_elem? c.locals index ≡ some ty
@@ -136,6 +271,7 @@ set-step typed (index-decoded {byte = byte} {index = at} found u) =
     rw code (set (rw same at u) typed)
 set-step _ (plain-decoded {byte = byte} found) = absurd (no-plain {byte = byte} found refl)
 set-step _ (memory-decoded _ m) = elim m [ ]
+set-step _ (vmem-decoded _ m) = elim m [ ]
 
 pub tee-step : {c : Context} {index : ℕ} {here tail : List ℕ} {s : List Scalar} {ty : Scalar}
     → get_elem? c.locals index ≡ some ty
@@ -146,6 +282,7 @@ tee-step typed (index-decoded {byte = byte} {index = at} found u) =
     rw code (tee (rw same at u) typed)
 tee-step _ (plain-decoded {byte = byte} found) = absurd (no-plain {byte = byte} found refl)
 tee-step _ (memory-decoded _ m) = elim m [ ]
+tee-step _ (vmem-decoded _ m) = elim m [ ]
 
 pub global-get-step : {c : Context} {index : ℕ} {here tail : List ℕ} {s : List Scalar} {g :
     GlobalType}
@@ -157,6 +294,7 @@ global-get-step typed (index-decoded {byte = byte} {index = at} found u) =
     rw code (global-get (rw same at u) typed)
 global-get-step _ (plain-decoded {byte = byte} found) = absurd (no-plain {byte = byte} found refl)
 global-get-step _ (memory-decoded _ m) = elim m [ ]
+global-get-step _ (vmem-decoded _ m) = elim m [ ]
 
 pub global-set-step : {c : Context} {index : ℕ} {here tail : List ℕ} {s : List Scalar} {g :
     GlobalType}
@@ -169,84 +307,167 @@ global-set-step typed writable (index-decoded {byte = byte} {index = at} found u
     rw code (global-set (rw same at u) typed writable)
 global-set-step _ _ (plain-decoded {byte = byte} found) = absurd (no-plain {byte = byte} found refl)
 global-set-step _ _ (memory-decoded _ m) = elim m [ ]
+global-set-step _ _ (vmem-decoded _ m) = elim m [ ]
 
 pub load-of : {c : Context} {byte : ℕ} {bytes rest : List ℕ} {ty : ValueType} {width : ℕ}
     {signed : Bool} {offset : ℕ} {s : List Scalar}
     → c.memory ≡ true
+    → (c.wide ≡ true) ⊎ (offset < 4294967296)
     → is-memory byte ≡ true
     → MemoryOp byte bytes (Load ty width signed offset) rest
-    → Step c (byte ∷ bytes) (i32 ∷ s) (scalar ty ∷ s) rest
-load-of {byte = byte} has known (load small arg) =
-    rw (memory-type-of byte) (model-load has known small (memarg-of arg))
+    → Step c (byte ∷ bytes) (address-type c.wide ∷ s) (scalar ty ∷ s) rest
+load-of {byte = byte} has bound known (load small arg) =
+    rw (memory-type-of byte) (model-load has known small (memarg-of arg) bound)
 
 pub store-of : {c : Context} {byte : ℕ} {bytes rest : List ℕ} {ty : ValueType} {width offset : ℕ}
     {s : List Scalar}
     → c.memory ≡ true
+    → (c.wide ≡ true) ⊎ (offset < 4294967296)
     → is-memory byte ≡ true
     → MemoryOp byte bytes (Store ty width offset) rest
-    → Step c (byte ∷ bytes) (scalar ty ∷ i32 ∷ s) s rest
-store-of {byte = byte} has known (store large arg) =
-    rw (memory-type-of byte) (model-store has known large (memarg-of arg))
+    → Step c (byte ∷ bytes) (scalar ty ∷ address-type c.wide ∷ s) s rest
+store-of {byte = byte} has bound known (store large arg) =
+    rw (memory-type-of byte) (model-store has known large (memarg-of arg) bound)
 
 pub load-step : {c : Context} {ty : ValueType} {width : ℕ} {signed : Bool} {offset : ℕ}
     {here tail : List ℕ} {s : List Scalar}
     → c.memory ≡ true
+    → (c.wide ≡ true) ⊎ (offset < 4294967296)
     → Decoded here (Load ty width signed offset) tail
-    → Step c here (i32 ∷ s) (scalar ty ∷ s) tail
-load-step has (memory-decoded known access) = load-of has known access
-load-step _ (plain-decoded {byte = byte} found) = absurd (no-plain {byte = byte} found refl)
-load-step _ (index-decoded {byte = byte} {index = at} found _) = absurd (no-index {byte = byte}
+    → Step c here (address-type c.wide ∷ s) (scalar ty ∷ s) tail
+load-step has bound (memory-decoded known access) = load-of has bound known access
+load-step _ _ (vmem-decoded _ m) = elim m [ ]
+load-step _ _ (plain-decoded {byte = byte} found) = absurd (no-plain {byte = byte} found refl)
+load-step _ _ (index-decoded {byte = byte} {index = at} found _) = absurd (no-index {byte = byte}
     {index = at} found refl)
 
 pub store-step : {c : Context} {ty : ValueType} {width offset : ℕ}
     {here tail : List ℕ} {s : List Scalar}
     → c.memory ≡ true
+    → (c.wide ≡ true) ⊎ (offset < 4294967296)
     → Decoded here (Store ty width offset) tail
-    → Step c here (scalar ty ∷ i32 ∷ s) s tail
-store-step has (memory-decoded known access) = store-of has known access
-store-step _ (plain-decoded {byte = byte} found) = absurd (no-plain {byte = byte} found refl)
-store-step _ (index-decoded {byte = byte} {index = at} found _) = absurd (no-index {byte = byte}
+    → Step c here (scalar ty ∷ address-type c.wide ∷ s) s tail
+store-step has bound (memory-decoded known access) = store-of has bound known access
+store-step _ _ (vmem-decoded _ m) = elim m [ ]
+store-step _ _ (plain-decoded {byte = byte} found) = absurd (no-plain {byte = byte} found refl)
+store-step _ _ (index-decoded {byte = byte} {index = at} found _) = absurd (no-index {byte = byte}
     {index = at} found refl)
+
+extra-load-arg : {b width offset i : ℕ} {ty : ValueType} {signed : Bool} {bytes rest : List ℕ}
+    → MemoryOp b bytes (ExtraLoad ty width signed offset i) rest
+    → (b < 54) × ExtraArg (memory-exponent b) bytes i offset rest × (ty ≡ memory-type b)
+      × (width ≡ 2 ^ memory-exponent b) × (signed ≡ memory-signed b)
+extra-load-arg (extra-load small arg) = (small, arg, refl, refl, refl)
+
+extra-store-arg : {b width offset i : ℕ} {ty : ValueType} {bytes rest : List ℕ}
+    → MemoryOp b bytes (ExtraStore ty width offset i) rest
+    → (53 < b) × ExtraArg (memory-exponent b) bytes i offset rest × (ty ≡ memory-type b)
+      × (width ≡ 2 ^ memory-exponent b)
+extra-store-arg (extra-store large arg) = (large, arg, refl, refl)
+
+pub extra-load-at : {ty : ValueType} {width : ℕ} {signed : Bool} {offset i : ℕ} {here rest : List ℕ}
+    → Decoded here (ExtraLoad ty width signed offset i) rest
+    → (b : ℕ) × (bytes : List ℕ) × (here ≡ b ∷ bytes) × (is-memory b ≡ true) × (b < 54)
+      × ExtraArg (memory-exponent b) bytes i offset rest × (ty ≡ memory-type b)
+      × (width ≡ 2 ^ memory-exponent b) × (signed ≡ memory-signed b)
+extra-load-at (memory-decoded h m) =
+    let (a, b, c, d, e) = extra-load-arg m in (_, _, refl, h, a, b, c, d, e)
+extra-load-at (vmem-decoded _ m) = elim m [ ]
+extra-load-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+extra-load-at (index-decoded h _) = absurd (grind (h))
+
+pub extra-store-at : {ty : ValueType} {width offset i : ℕ} {here rest : List ℕ}
+    → Decoded here (ExtraStore ty width offset i) rest
+    → (b : ℕ) × (bytes : List ℕ) × (here ≡ b ∷ bytes) × (is-memory b ≡ true) × (53 < b)
+      × ExtraArg (memory-exponent b) bytes i offset rest × (ty ≡ memory-type b)
+      × (width ≡ 2 ^ memory-exponent b)
+extra-store-at (memory-decoded h m) =
+    let (a, b, c, d) = extra-store-arg m in (_, _, refl, h, a, b, c, d)
+extra-store-at (vmem-decoded _ m) = elim m [ ]
+extra-store-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+extra-store-at (index-decoded h _) = absurd (grind (h))
+
+pub extra-load-step : {c : Context} {ty : ValueType} {width : ℕ} {signed wide : Bool} {offset i : ℕ}
+    {here tail : List ℕ} {s : List Scalar}
+    → get_elem? c.extra i ≡ some wide
+    → (wide ≡ true) ⊎ (offset < 4294967296)
+    → Decoded here (ExtraLoad ty width signed offset i) tail
+    → Step c here (address-type wide ∷ s) (scalar ty ∷ s) tail
+extra-load-step has bound decoded =
+    let (b, _, split, h, small, arg, ty, _, _) = extra-load-at decoded in
+    rw (split, ty, memory-type-of b) (load-extra has h small arg bound)
+
+pub extra-store-step : {c : Context} {ty : ValueType} {width offset i : ℕ} {wide : Bool}
+    {here tail : List ℕ} {s : List Scalar}
+    → get_elem? c.extra i ≡ some wide
+    → (wide ≡ true) ⊎ (offset < 4294967296)
+    → Decoded here (ExtraStore ty width offset i) tail
+    → Step c here (scalar ty ∷ address-type wide ∷ s) s tail
+extra-store-step has bound decoded =
+    let (b, _, split, h, large, arg, ty, _) = extra-store-at decoded in
+    rw (split, ty, memory-type-of b) (store-extra has h large arg bound)
+
+pub size-extra-at : {here tail : List ℕ} {i : ℕ}
+    → Decoded here (ExtraSize i) tail
+    → (bytes : List ℕ) × (here ≡ 63 ∷ bytes) × Unsigned 5 bytes (suc i) tail
+size-extra-at (size-extra-decoded u) = (_, refl, u)
+size-extra-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+size-extra-at (index-decoded {byte = b} {index = n} h _) = absurd (no-index {byte = b} {index = n} h refl)
+size-extra-at (memory-decoded _ m) = elim m [ ]
+size-extra-at (vmem-decoded _ m) = elim m [ ]
+
+pub grow-extra-at : {here tail : List ℕ} {i : ℕ}
+    → Decoded here (ExtraGrow i) tail
+    → (bytes : List ℕ) × (here ≡ 64 ∷ bytes) × Unsigned 5 bytes (suc i) tail
+grow-extra-at (grow-extra-decoded u) = (_, refl, u)
+grow-extra-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+grow-extra-at (index-decoded {byte = b} {index = n} h _) = absurd (no-index {byte = b} {index = n} h refl)
+grow-extra-at (memory-decoded _ m) = elim m [ ]
+grow-extra-at (vmem-decoded _ m) = elim m [ ]
 
 pub size-step : {c : Context} {here tail : List ℕ} {s : List Scalar}
     → c.memory ≡ true
     → Decoded here MemorySize tail
-    → Step c here s (i32 ∷ s) tail
+    → Step c here s (address-type c.wide ∷ s) tail
 size-step has (size-decoded u) = memory-size has u
 size-step _ (plain-decoded {byte = byte} found) = absurd (no-plain {byte = byte} found refl)
 size-step _ (index-decoded {byte = byte} {index = at} found _) = absurd (no-index {byte = byte}
     {index = at} found refl)
 size-step _ (memory-decoded _ m) = elim m [ ]
+size-step _ (vmem-decoded _ m) = elim m [ ]
 
 pub grow-step : {c : Context} {here tail : List ℕ} {s : List Scalar}
     → c.memory ≡ true
     → Decoded here MemoryGrow tail
-    → Step c here (i32 ∷ s) (i32 ∷ s) tail
+    → Step c here (address-type c.wide ∷ s) (address-type c.wide ∷ s) tail
 grow-step has (grow-decoded u) = memory-grow has u
 grow-step _ (plain-decoded {byte = byte} found) = absurd (no-plain {byte = byte} found refl)
 grow-step _ (index-decoded {byte = byte} {index = at} found _) = absurd (no-index {byte = byte}
     {index = at} found refl)
 grow-step _ (memory-decoded _ m) = elim m [ ]
+grow-step _ (vmem-decoded _ m) = elim m [ ]
 
 pub copy-step : {c : Context} {here tail : List ℕ} {s : List Scalar}
     → c.memory ≡ true
     → Decoded here MemoryCopy tail
-    → Step c here (i32 ∷ i32 ∷ i32 ∷ s) s tail
+    → Step c here (address-type c.wide ∷ address-type c.wide ∷ address-type c.wide ∷ s) s tail
 copy-step has (copy-decoded a b d) = memory-copy has a b d
 copy-step _ (plain-decoded {byte = byte} found) = absurd (no-plain {byte = byte} found refl)
 copy-step _ (index-decoded {byte = byte} {index = at} found _) = absurd (no-index {byte = byte}
     {index = at} found refl)
 copy-step _ (memory-decoded _ m) = elim m [ ]
+copy-step _ (vmem-decoded _ m) = elim m [ ]
 
 pub fill-step : {c : Context} {here tail : List ℕ} {s : List Scalar}
     → c.memory ≡ true
     → Decoded here MemoryFill tail
-    → Step c here (i32 ∷ i32 ∷ i32 ∷ s) s tail
+    → Step c here (address-type c.wide ∷ i32 ∷ address-type c.wide ∷ s) s tail
 fill-step has (fill-decoded a b) = memory-fill has a b
 fill-step _ (plain-decoded {byte = byte} found) = absurd (no-plain {byte = byte} found refl)
 fill-step _ (index-decoded {byte = byte} {index = at} found _) = absurd (no-index {byte = byte}
     {index = at} found refl)
 fill-step _ (memory-decoded _ m) = elim m [ ]
+fill-step _ (vmem-decoded _ m) = elim m [ ]
 
 pub const32-step : {c : Context} {value : ℕ} {here tail : List ℕ} {s : List Scalar}
     → Decoded here (I32Const value) tail
@@ -256,6 +477,7 @@ const32-step (plain-decoded {byte = byte} found) = absurd (no-plain {byte = byte
 const32-step (index-decoded {byte = byte} {index = at} found _) = absurd (no-index {byte = byte}
     {index = at} found refl)
 const32-step (memory-decoded _ m) = elim m [ ]
+const32-step (vmem-decoded _ m) = elim m [ ]
 
 pub const64-step : {c : Context} {value : ℕ} {here tail : List ℕ} {s : List Scalar}
     → Decoded here (I64Const value) tail
@@ -265,6 +487,26 @@ const64-step (plain-decoded {byte = byte} found) = absurd (no-plain {byte = byte
 const64-step (index-decoded {byte = byte} {index = at} found _) = absurd (no-index {byte = byte}
     {index = at} found refl)
 const64-step (memory-decoded _ m) = elim m [ ]
+const64-step (vmem-decoded _ m) = elim m [ ]
+
+pub float32-step : {c : Context} {value : ℕ} {here tail : List ℕ} {s : List Scalar}
+    → Decoded here (F32Const value) tail
+    → Step c here s (f32 ∷ s) tail
+float32-step (float-decoded v) = float32 v
+float32-step (plain-decoded {byte = byte} found) = absurd (no-plain {byte = byte} found refl)
+float32-step (index-decoded {byte = byte} {index = at} found _) = absurd (no-index {byte = byte}
+    {index = at} found refl)
+float32-step (memory-decoded _ m) = elim m [ ]
+float32-step (vmem-decoded _ m) = elim m [ ]
+pub float64-step : {c : Context} {value : ℕ} {here tail : List ℕ} {s : List Scalar}
+    → Decoded here (F64Const value) tail
+    → Step c here s (f64 ∷ s) tail
+float64-step (double-decoded v) = float64 v
+float64-step (plain-decoded {byte = byte} found) = absurd (no-plain {byte = byte} found refl)
+float64-step (index-decoded {byte = byte} {index = at} found _) = absurd (no-index {byte = byte}
+    {index = at} found refl)
+float64-step (memory-decoded _ m) = elim m [ ]
+float64-step (vmem-decoded _ m) = elim m [ ]
 
 pub get-map : {A B : Type 0} (f : A → B) (xs : List A) (index : ℕ) (x : A)
     → get_elem? xs index ≡ some x → get_elem? (map f xs) index ≡ some (f x)
@@ -300,6 +542,7 @@ br-at (index-decoded {byte = byte} {index = at} found u) =
     let (_, code, same) = index-byte byte at _ found in (_, ap (λ b. b ∷ _) code, rw same at u)
 br-at (plain-decoded {byte = byte} found) = absurd (no-plain {byte = byte} found refl)
 br-at (memory-decoded _ m) = elim m [ ]
+br-at (vmem-decoded _ m) = elim m [ ]
 
 pub br-if-at : {depth : ℕ} {here tail : List ℕ} → Decoded here (BrIf depth) tail
     → (bytes : List ℕ) × (here ≡ 13 ∷ bytes) × Unsigned 5 bytes depth tail
@@ -307,33 +550,302 @@ br-if-at (index-decoded {byte = byte} {index = at} found u) =
     let (_, code, same) = index-byte byte at _ found in (_, ap (λ b. b ∷ _) code, rw same at u)
 br-if-at (plain-decoded {byte = byte} found) = absurd (no-plain {byte = byte} found refl)
 br-if-at (memory-decoded _ m) = elim m [ ]
+br-if-at (vmem-decoded _ m) = elim m [ ]
 
-pub block-bytes : {bytes rest : List ℕ} {result : Option ValueType}
-    → BlockType bytes result rest → bytes ≡ block-type (block-scalar result) ∷ rest
-block-bytes empty-block = refl
-block-bytes (valued-block kind-i32) = refl
-block-bytes (valued-block kind-i64) = refl
+pub kind-written : {bytes rest : List ℕ} {ty : ValueType}
+    → Kind bytes ty rest → Written bytes (scalar ty) rest
+kind-written kind-i32 = written-short
+kind-written kind-i64 = written-short
+kind-written kind-f32 = written-short
+kind-written kind-f64 = written-short
+kind-written kind-v128 = written-short
+kind-written kind-func = written-short
+kind-written kind-extern = written-short
+kind-written kind-long-func = written-func
+kind-written kind-long-extern = written-extern
 
-pub block-at : {result : Option ValueType} {here rest : List ℕ} → Decoded here (Block result) rest
-    → here ≡ 2 ∷ block-type (block-scalar result) ∷ rest
-block-at (block-decoded found) = ap (λ bytes. 2 ∷ bytes) (block-bytes found)
+pub block-header : {types : List Signature} {bytes rest : List ℕ} {ty : Annotation} {f : Signature}
+    → BlockType bytes ty rest → Resolved types ty f → Header types bytes f rest
+block-header empty-block resolved = rw resolved (short-header {ty = none})
+block-header (valued-block kind) resolved = rw resolved (nullable-header (kind-written kind))
+block-header {ty = Indexed idx} (indexed-block found) resolved = indexed-header found resolved
+
+pub block-at : {result : Annotation} {here rest : List ℕ} → Decoded here (Block result) rest
+    → (bytes : List ℕ) × (here ≡ 2 ∷ bytes) × BlockType bytes result rest
+block-at (block-decoded found) = (_, refl, found)
 block-at (plain-decoded {byte = byte} found) = absurd (no-plain {byte = byte} found refl)
 block-at (index-decoded {byte = byte} {index = at} found _) =
     absurd (no-index {byte = byte} {index = at} found refl)
 block-at (memory-decoded _ m) = elim m [ ]
+block-at (vmem-decoded _ m) = elim m [ ]
 
-pub loop-at : {result : Option ValueType} {here rest : List ℕ} → Decoded here (Loop result) rest
-    → here ≡ 3 ∷ block-type (block-scalar result) ∷ rest
-loop-at (loop-decoded found) = ap (λ bytes. 3 ∷ bytes) (block-bytes found)
+pub loop-at : {result : Annotation} {here rest : List ℕ} → Decoded here (Loop result) rest
+    → (bytes : List ℕ) × (here ≡ 3 ∷ bytes) × BlockType bytes result rest
+loop-at (loop-decoded found) = (_, refl, found)
 loop-at (plain-decoded {byte = byte} found) = absurd (no-plain {byte = byte} found refl)
 loop-at (index-decoded {byte = byte} {index = at} found _) =
     absurd (no-index {byte = byte} {index = at} found refl)
 loop-at (memory-decoded _ m) = elim m [ ]
+loop-at (vmem-decoded _ m) = elim m [ ]
 
-pub if-at : {result : Option ValueType} {here rest : List ℕ} → Decoded here (If result) rest
-    → here ≡ 4 ∷ block-type (block-scalar result) ∷ rest
-if-at (if-decoded found) = ap (λ bytes. 4 ∷ bytes) (block-bytes found)
+pub if-at : {result : Annotation} {here rest : List ℕ} → Decoded here (If result) rest
+    → (bytes : List ℕ) × (here ≡ 4 ∷ bytes) × BlockType bytes result rest
+if-at (if-decoded found) = (_, refl, found)
 if-at (plain-decoded {byte = byte} found) = absurd (no-plain {byte = byte} found refl)
 if-at (index-decoded {byte = byte} {index = at} found _) =
     absurd (no-index {byte = byte} {index = at} found refl)
 if-at (memory-decoded _ m) = elim m [ ]
+if-at (vmem-decoded _ m) = elim m [ ]
+
+pub select-at : {ty : ValueType} {here tail : List ℕ}
+    → Decoded here (Select (some ty)) tail
+    → (bytes more : List ℕ) × (here ≡ 28 ∷ bytes) × Unsigned 5 bytes 1 more × Written more (scalar ty) tail
+select-at (select-decoded u k) = (_, _, refl, u, kind-written k)
+select-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+select-at (index-decoded h _) = absurd (grind (h))
+select-at (memory-decoded _ m) = elim m [ ]
+select-at (vmem-decoded _ m) = elim m [ ]
+
+pub indexed-copy-at : {here tail : List ℕ} {dst src : ℕ}
+    → Decoded here (IndexedCopy dst src) tail
+    → (bytes first second : List ℕ) × (here ≡ 252 ∷ bytes) × Unsigned 5 bytes 10 first
+      × Unsigned 5 first dst second × Unsigned 5 second src tail × ((0 < dst) ⊎ (0 < src))
+indexed-copy-at (indexed-copy-decoded a b c p) = (_, _, _, refl, a, b, c, p)
+indexed-copy-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+indexed-copy-at (index-decoded {byte = b} {index = i} h _) = absurd (no-index {byte = b} {index = i} h refl)
+indexed-copy-at (memory-decoded _ m) = elim m [ ]
+indexed-copy-at (vmem-decoded _ m) = elim m [ ]
+
+pub extra-fill-at : {here tail : List ℕ} {i : ℕ}
+    → Decoded here (ExtraFill i) tail
+    → (bytes first : List ℕ) × (here ≡ 252 ∷ bytes) × Unsigned 5 bytes 11 first
+      × Unsigned 5 first (suc i) tail
+extra-fill-at (extra-fill-decoded a b) = (_, _, refl, a, b)
+extra-fill-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+extra-fill-at (index-decoded {byte = b} {index = i} h _) = absurd (no-index {byte = b} {index = i} h refl)
+extra-fill-at (memory-decoded _ m) = elim m [ ]
+extra-fill-at (vmem-decoded _ m) = elim m [ ]
+
+pub extra-init-at : {here tail : List ℕ} {index i : ℕ}
+    → Decoded here (ExtraInit index i) tail
+    → (bytes first second : List ℕ) × (here ≡ 252 ∷ bytes) × Unsigned 5 bytes 8 first
+      × Unsigned 5 first index second × Unsigned 5 second (suc i) tail
+extra-init-at (extra-init-decoded a b c) = (_, _, _, refl, a, b, c)
+extra-init-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+extra-init-at (index-decoded {byte = b} {index = i} h _) = absurd (no-index {byte = b} {index = i} h refl)
+extra-init-at (memory-decoded _ m) = elim m [ ]
+extra-init-at (vmem-decoded _ m) = elim m [ ]
+
+pub init-at : {here tail : List ℕ} {index : ℕ}
+    → Decoded here (MemoryInit index) tail
+    → (bytes first second : List ℕ) × (here ≡ 252 ∷ bytes) × Unsigned 5 bytes 8 first
+      × Unsigned 5 first index second × Unsigned 5 second 0 tail
+init-at (init-decoded a b c) = (_, _, _, refl, a, b, c)
+init-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+init-at (index-decoded h _) = absurd (grind (h))
+init-at (memory-decoded _ m) = elim m [ ]
+init-at (vmem-decoded _ m) = elim m [ ]
+
+pub drop-data-at : {here tail : List ℕ} {index : ℕ}
+    → Decoded here (DataDrop index) tail
+    → (bytes first : List ℕ) × (here ≡ 252 ∷ bytes) × Unsigned 5 bytes 9 first
+      × Unsigned 5 first index tail
+drop-data-at (drop-data-decoded a b) = (_, _, refl, a, b)
+drop-data-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+drop-data-at (index-decoded h _) = absurd (grind (h))
+drop-data-at (memory-decoded _ m) = elim m [ ]
+drop-data-at (vmem-decoded _ m) = elim m [ ]
+
+pub table-get-at : {here tail : List ℕ} {index : ℕ}
+    → Decoded here (TableGet index) tail
+    → (bytes : List ℕ) × (here ≡ 37 ∷ bytes) × Unsigned 5 bytes index tail
+table-get-at (index-decoded {byte = byte} {index = at} found u) =
+    let (_, code, same) = index-byte byte at _ found in (_, ap (λ b. b ∷ _) code, rw same at u)
+table-get-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+table-get-at (memory-decoded _ m) = elim m [ ]
+table-get-at (vmem-decoded _ m) = elim m [ ]
+
+pub table-set-at : {here tail : List ℕ} {index : ℕ}
+    → Decoded here (TableSet index) tail
+    → (bytes : List ℕ) × (here ≡ 38 ∷ bytes) × Unsigned 5 bytes index tail
+table-set-at (index-decoded {byte = byte} {index = at} found u) =
+    let (_, code, same) = index-byte byte at _ found in (_, ap (λ b. b ∷ _) code, rw same at u)
+table-set-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+table-set-at (memory-decoded _ m) = elim m [ ]
+table-set-at (vmem-decoded _ m) = elim m [ ]
+
+pub table-init-at : {here tail : List ℕ} {idx dst : ℕ}
+    → Decoded here (TableInit idx dst) tail
+    → (bytes first second : List ℕ) × (here ≡ 252 ∷ bytes) × Unsigned 5 bytes 12 first
+      × Unsigned 5 first idx second × Unsigned 5 second dst tail
+table-init-at (table-init-decoded a b c) = (_, _, _, refl, a, b, c)
+table-init-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+table-init-at (index-decoded {byte = b} {index = i} h _) = absurd (no-index {byte = b} {index = i} h refl)
+table-init-at (memory-decoded _ m) = elim m [ ]
+table-init-at (vmem-decoded _ m) = elim m [ ]
+
+pub elem-drop-at : {here tail : List ℕ} {idx : ℕ}
+    → Decoded here (ElemDrop idx) tail
+    → (bytes first : List ℕ) × (here ≡ 252 ∷ bytes) × Unsigned 5 bytes 13 first
+      × Unsigned 5 first idx tail
+elem-drop-at (elem-drop-decoded a b) = (_, _, refl, a, b)
+elem-drop-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+elem-drop-at (index-decoded {byte = b} {index = i} h _) = absurd (no-index {byte = b} {index = i} h refl)
+elem-drop-at (memory-decoded _ m) = elim m [ ]
+elem-drop-at (vmem-decoded _ m) = elim m [ ]
+
+pub table-size-at : {here tail : List ℕ} {index : ℕ}
+    → Decoded here (TableSize index) tail
+    → (bytes first : List ℕ) × (here ≡ 252 ∷ bytes) × Unsigned 5 bytes 16 first
+      × Unsigned 5 first index tail
+table-size-at (table-size-decoded a b) = (_, _, refl, a, b)
+table-size-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+table-size-at (index-decoded {byte = b} {index = i} h _) = absurd (no-index {byte = b} {index = i} h refl)
+table-size-at (memory-decoded _ m) = elim m [ ]
+table-size-at (vmem-decoded _ m) = elim m [ ]
+
+pub table-fill-at : {here tail : List ℕ} {index : ℕ}
+    → Decoded here (TableFill index) tail
+    → (bytes first : List ℕ) × (here ≡ 252 ∷ bytes) × Unsigned 5 bytes 17 first
+      × Unsigned 5 first index tail
+table-fill-at (table-fill-decoded a b) = (_, _, refl, a, b)
+table-fill-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+table-fill-at (index-decoded {byte = b} {index = i} h _) = absurd (no-index {byte = b} {index = i} h refl)
+table-fill-at (memory-decoded _ m) = elim m [ ]
+table-fill-at (vmem-decoded _ m) = elim m [ ]
+
+pub table-copy-at : {here tail : List ℕ} {dst src : ℕ}
+    → Decoded here (TableCopy dst src) tail
+    → (bytes first second : List ℕ) × (here ≡ 252 ∷ bytes) × Unsigned 5 bytes 14 first
+      × Unsigned 5 first dst second × Unsigned 5 second src tail
+table-copy-at (table-copy-decoded a b c) = (_, _, _, refl, a, b, c)
+table-copy-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+table-copy-at (index-decoded {byte = b} {index = i} h _) = absurd (no-index {byte = b} {index = i} h refl)
+table-copy-at (memory-decoded _ m) = elim m [ ]
+table-copy-at (vmem-decoded _ m) = elim m [ ]
+
+pub table-grow-at : {here tail : List ℕ} {index : ℕ}
+    → Decoded here (TableGrow index) tail
+    → (bytes first : List ℕ) × (here ≡ 252 ∷ bytes) × Unsigned 5 bytes 15 first
+      × Unsigned 5 first index tail
+table-grow-at (table-grow-decoded a b) = (_, _, refl, a, b)
+table-grow-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+table-grow-at (index-decoded {byte = b} {index = i} h _) = absurd (no-index {byte = b} {index = i} h refl)
+table-grow-at (memory-decoded _ m) = elim m [ ]
+table-grow-at (vmem-decoded _ m) = elim m [ ]
+
+pub sat-at : {here tail : List ℕ} {code : ℕ}
+    → Decoded here (Saturate code) tail
+    → (bytes : List ℕ) × (here ≡ 252 ∷ bytes) × Unsigned 5 bytes code tail × code < 8
+sat-at (sat-decoded u h) = (_, refl, u, h)
+sat-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+sat-at (index-decoded h _) = absurd (grind (h))
+sat-at (memory-decoded _ m) = elim m [ ]
+sat-at (vmem-decoded _ m) = elim m [ ]
+
+pub v128-at : {here tail : List ℕ} {value : ℕ}
+    → Decoded here (V128Const value) tail
+    → (bytes more : List ℕ) × (here ≡ 253 ∷ bytes) × Unsigned 5 bytes 12 more × Vector128 more value tail
+v128-at (v128-decoded u v) = (_, _, refl, u, v)
+v128-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+v128-at (index-decoded h _) = absurd (grind (h))
+v128-at (memory-decoded _ m) = elim m [ ]
+v128-at (vmem-decoded _ m) = elim m [ ]
+
+pub vector-at : {here tail : List ℕ} {code : ℕ}
+    → Decoded here (Vector code) tail
+    → (bytes : List ℕ) × (here ≡ 253 ∷ bytes) × Unsigned 5 bytes code tail × VectorOp code
+vector-at (vector-decoded u h) = (_, refl, u, h)
+vector-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+vector-at (index-decoded h _) = absurd (grind (h))
+vector-at (memory-decoded _ m) = elim m [ ]
+vector-at (vmem-decoded _ m) = elim m [ ]
+
+pub relaxed-at : {here rest : List ℕ} {k : ℕ}
+    → Decoded here (Relaxed k) rest
+    → (bytes : List ℕ) × (here ≡ 253 ∷ bytes) × Unsigned 5 bytes k rest × (256 ≤ k) × (k < 276)
+relaxed-at (relaxed-decoded u lo hi) = (_, refl, u, lo, hi)
+relaxed-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+relaxed-at (index-decoded h _) = absurd (grind (h))
+relaxed-at (memory-decoded _ m) = elim m [ ]
+relaxed-at (vmem-decoded _ m) = elim m [ ]
+
+pub table-at : {here rest : List ℕ} {tail : RefValue (List ℕ)} {n d : ℕ}
+    → Decoded here (BrTable tail n d) rest
+    → (bytes xs : List ℕ) × (here ≡ 14 ∷ bytes) × Unsigned 5 bytes n tail.now
+      × (length xs ≡ n) × TableLabels tail.now xs d rest
+table-at (table-decoded u count labels) = (_, _, refl, u, count, labels)
+table-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+table-at (index-decoded h _) = absurd (grind (h))
+table-at (memory-decoded _ m) = elim m [ ]
+table-at (vmem-decoded _ m) = elim m [ ]
+
+pub lane-at : {here rest : List ℕ} {k i : ℕ}
+    → Decoded here (Lane k i) rest
+    → (bytes : List ℕ) × (here ≡ 253 ∷ bytes) × Unsigned 5 bytes k (i ∷ rest)
+      × (21 ≤ k) × (k < 35) × (i < 256)
+lane-at (lane-decoded u lo hi bound) = (_, refl, u, lo, hi, bound)
+lane-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+lane-at (index-decoded h _) = absurd (grind (h))
+lane-at (memory-decoded _ m) = elim m [ ]
+lane-at (vmem-decoded _ m) = elim m [ ]
+
+pub vload-at : {here rest : List ℕ} {k offset mem : ℕ}
+    → Decoded here (VectorLoad k offset mem) rest
+    → (bytes more : List ℕ) × (here ≡ 253 ∷ bytes) × Unsigned 5 bytes k more
+      × (vload-code k ≡ true) × VArg k 0 mem offset more rest
+vload-at (vmem-decoded u (vload code arg)) = (_, _, refl, u, code, arg)
+vload-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+vload-at (index-decoded h _) = absurd (grind (h))
+vload-at (memory-decoded _ m) = elim m [ ]
+
+pub vload-lane-at : {here rest : List ℕ} {k offset i mem : ℕ}
+    → Decoded here (VectorLoadLane k offset i mem) rest
+    → (bytes more : List ℕ) × (here ≡ 253 ∷ bytes) × Unsigned 5 bytes k more
+      × (84 ≤ k) × (k < 88) × VArg k i mem offset more rest
+vload-lane-at (vmem-decoded u (vload-lane lo hi arg)) = (_, _, refl, u, lo, hi, arg)
+vload-lane-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+vload-lane-at (index-decoded h _) = absurd (grind (h))
+vload-lane-at (memory-decoded _ m) = elim m [ ]
+
+pub vstore-at : {here rest : List ℕ} {k offset i mem : ℕ}
+    → Decoded here (VectorStore k offset i mem) rest
+    → (bytes more : List ℕ) × (here ≡ 253 ∷ bytes) × Unsigned 5 bytes k more
+      × (vstore-code k ≡ true) × VArg k i mem offset more rest
+vstore-at (vmem-decoded u (vstore code arg)) = (_, _, refl, u, code, arg)
+vstore-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+vstore-at (index-decoded h _) = absurd (grind (h))
+vstore-at (memory-decoded _ m) = elim m [ ]
+
+pub shuffle-at : {here tail : List ℕ} {p : ℕ}
+    → Decoded here (Shuffle p) tail
+    → (bytes more : List ℕ) × (here ≡ 253 ∷ bytes) × Unsigned 5 bytes 13 more × Vector128 more p tail
+shuffle-at (shuffle-decoded u v) = (_, _, refl, u, v)
+shuffle-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+shuffle-at (index-decoded h _) = absurd (grind (h))
+shuffle-at (memory-decoded _ m) = elim m [ ]
+shuffle-at (vmem-decoded _ m) = elim m [ ]
+
+pub bitselect-at : {here tail : List ℕ}
+    → Decoded here Bitselect tail
+    → (bytes : List ℕ) × (here ≡ 253 ∷ bytes) × Unsigned 5 bytes 82 tail
+bitselect-at (bitselect-decoded u) = (_, refl, u)
+bitselect-at (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+bitselect-at (index-decoded h _) = absurd (grind (h))
+bitselect-at (memory-decoded _ m) = elim m [ ]
+bitselect-at (vmem-decoded _ m) = elim m [ ]
+
+pub trunc-at : {here tail : List ℕ} {code : ℕ} → Decoded here (Truncate code) tail
+    → (b : ℕ) × (here ≡ b ∷ tail) × TruncOp b code
+trunc-at {code = zero} d = (168, plain-at d refl, trunc168)
+trunc-at {code = suc (zero)} d = (169, plain-at d refl, trunc169)
+trunc-at {code = suc (suc (zero))} d = (170, plain-at d refl, trunc170)
+trunc-at {code = suc (suc (suc (zero)))} d = (171, plain-at d refl, trunc171)
+trunc-at {code = suc (suc (suc (suc (zero))))} d = (174, plain-at d refl, trunc174)
+trunc-at {code = suc (suc (suc (suc (suc (zero)))))} d = (175, plain-at d refl, trunc175)
+trunc-at {code = suc (suc (suc (suc (suc (suc (zero))))))} d = (176, plain-at d refl, trunc176)
+trunc-at {code = suc (suc (suc (suc (suc (suc (suc (zero)))))))} d = (177, plain-at d refl, trunc177)
+trunc-at {code = suc (suc (suc (suc (suc (suc (suc (suc (_))))))))} (plain-decoded {byte = b} found) = absurd (no-plain {byte = b} found refl)
+trunc-at (index-decoded h _) = absurd (grind (h))
+trunc-at (memory-decoded _ m) = elim m [ ]
+trunc-at (vmem-decoded _ m) = elim m [ ]

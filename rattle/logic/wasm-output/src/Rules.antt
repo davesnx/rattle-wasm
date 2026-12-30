@@ -2624,8 +2624,8 @@ mod _ (program : Program) (platform : Platform) (context : Context) (aimed : Aim
   abbrev pub land : Store → Label → ℕ → List Label → List ℕ → Config
   land st (onward keep tail height) index labels ls =
       active (frame arity tail (unwind keep height []) ls (drop (suc index) labels)) cs st
-  land st (repeat body height) index labels ls =
-      active (frame arity body (unwind 0 height []) ls (drop index labels)) cs st
+  land st (repeat keep body height) index labels ls =
+      active (frame arity body (unwind keep height []) ls (drop index labels)) cs st
 
   pub data Jump (start : Config) (st : Store) : List Bool → List Label → ℕ → List ℕ → Type 0 where
     jump :
@@ -2746,7 +2746,7 @@ mod _ (program : Program) (platform : Platform) (context : Context) (aimed : Aim
   land-shift : (st : Store) (label other : Label) (i : ℕ) (labels : List Label) (ls : List ℕ)
       → land st label (suc i) (other ∷ labels) ls ≡ land st label i labels ls
   land-shift st (onward keep tail height) other i labels ls = refl
-  land-shift st (repeat body height) other i labels ls = refl
+  land-shift st (repeat keep body height) other i labels ls = refl
 
   -- A jump from inside an `if` passes the `if`'s label.
   unhide :
@@ -2900,9 +2900,9 @@ mod _ (program : Program) (platform : Platform) (context : Context) (aimed : Aim
           → Leaves debt
               (stack-pointer st)
               mem'
-              (At st inner ls (repeat inner 0 ∷ labels))
+              (At st inner ls (repeat 0 inner 0 ∷ labels))
               scopes labels flow)
-      → Outcome debt sp mem start (true ∷ scopes) (repeat inner 0 ∷ labels) (12 ∷ 0 ∷ junk) round
+      → Outcome debt sp mem start (true ∷ scopes) (repeat 0 inner 0 ∷ labels) (12 ∷ 0 ∷ junk) round
       → Ends program platform b mem (again (Round body) (after_iteration round)) mem' flow
       → Leaves debt sp mem' start scopes labels flow
   turn {debt = debt} {start = start} {scopes = scopes} {labels = labels} body flow b
@@ -2924,7 +2924,7 @@ mod _ (program : Program) (platform : Platform) (context : Context) (aimed : Aim
       {debt : ℕ} {scopes : List Bool} {labels : List Label} {inner junk : List ℕ} (body : Body)
       (flow : Flow)
       → ((first : Flow)
-          → Next debt (true ∷ scopes) (repeat inner 0 ∷ labels) body inner (12 ∷ 0 ∷ junk) first)
+          → Next debt (true ∷ scopes) (repeat 0 inner 0 ∷ labels) body inner (12 ∷ 0 ∷ junk) first)
       → (fuel i : ℕ) (st : Store) {mem mem' : Memory} (locals : Locals) (ls : List ℕ) → i < fuel
       → i ≤ limit
       → length ls ≡ count
@@ -2934,7 +2934,7 @@ mod _ (program : Program) (platform : Platform) (context : Context) (aimed : Aim
       → Leaves debt
           (stack-pointer st)
           mem'
-          (At st inner ls (repeat inner 0 ∷ labels))
+          (At st inner ls (repeat 0 inner 0 ∷ labels))
           scopes labels flow
   rounds body flow inside zero i st locals ls small under fits agree good ends = absurd omega
   rounds body flow inside (suc fuel) i st {mem' = mem'} locals ls small under fits agree good ends =
@@ -2959,7 +2959,7 @@ mod _ (program : Program) (platform : Platform) (context : Context) (aimed : Aim
       → get_elem? labels index ≡ some label
       → Step m (At st (12 ∷ bytes) ls labels) (land st label index labels ls)
   hop st (onward keep tail height) number at = branch number at
-  hop st (repeat body height) number at = back number at
+  hop st (repeat keep body height) number at = back number at
 
   save :
       {start width : ℕ} {code tail : List ℕ} {labels : List Label} {st : Store}
@@ -4916,7 +4916,15 @@ mod _ (program : Program) (platform : Platform) (context : Context) (aimed : Aim
           let v = aggregate own 0 (to_values vs) in
           let passed =
             pushed-all context aimed {m = m} {stack = []} {labels = []} {cs = cs}
-              {st = record { globals = []; memory = [] }} {r = arity} locals vs agree pushes e in
+              {st = record {
+                globals = [];
+                memory = [];
+                extra = [];
+                dropped = [];
+                tables = [];
+                dropped-elements = [];
+              }}
+              {r = arity} locals vs agree pushes e in
           let ran =
             along (ap (λ z. z >>= Rest) (pure-bind v (finish_with context types locals target)))
               (whole (some own) (some vs) d e) in
@@ -5103,7 +5111,7 @@ mod _ (program : Program) (platform : Platform) (context : Context) (aimed : Aim
       {inner tail junk rest : List ℕ} (flow : Flow)
       → Expression c ([] ∷ ls') 11 inner [] [] tail
       → ((f : Flow)
-          → Next debt (true ∷ scopes) (repeat inner 0 ∷ labels) body inner (12 ∷ 0 ∷ junk) f)
+          → Next debt (true ∷ scopes) (repeat 0 inner 0 ∷ labels) body inner (12 ∷ 0 ∷ junk) f)
       → Next debt scopes labels (loop body ⨾ more) (3 ∷ 64 ∷ inner) rest flow
   loop-case {body = body} {more = more} flow typed inside j st mem mem' locals ls under fits agree
         good ends =

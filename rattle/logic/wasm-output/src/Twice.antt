@@ -20,7 +20,7 @@ from RattleWasm.Machine use Callee, Invocation, Store, callee, here, invocation
 from RattleWasm.Module use
     Decodes, FunctionType, Module, Valid, code-entry, context, decodes, done, function,
     function-export, function-type, index, item, resolved-none, resolved-one, section, typed-none,
-    typed-one, value-type, vector
+    typed-one, uncounted, value-type, vector
 from RattleWasm.Numeric use Scalar, add64, extend-s, ne64, wrap
 from RattleWasm.Typing use
     Body, Context, Expression, Signature, binary-op, call as call-typed, const, end, get, i32, i64,
@@ -64,13 +64,19 @@ twice-module = record {
   types = [ unary, unary ];
   functions = [ 0, 1 ];
   memory = none;
+  extra = [];
+  tables = [];
   globals = [];
   exports = [ record { name = name; target = function 0 } ];
   codes = [
     record { locals = outer-locals; code = outer-code },
     record { locals = inner-locals; code = inner-code },
   ];
+  elements = [];
   segments = [];
+  declared = none;
+  tags = [];
+  initializer = none;
 }
 
 abbrev sections : List ℕ
@@ -110,10 +116,10 @@ twice-decodes =
             (item (code-entry (byte omega) omega declared-inner) done))))
 
 abbrev outside : Context
-outside = context [ unary, unary ] unary outer-locals
+outside = record (context [ unary, unary ] unary outer-locals) { refs = [ [], [ 1 ], [] ] }
 
 abbrev inside : Context
-inside = context [ unary, unary ] unary inner-locals
+inside = record (context [ unary, unary ] unary inner-locals) { refs = [ [], [ 1 ], [] ] }
 
 outer-body : Body outside outer-code
 outer-body = then (get (byte omega) refl) (
@@ -149,13 +155,23 @@ pub twice-valid : Valid twice-module
 twice-valid = record {
   functions = [ unary, unary ];
   resolved = resolved-one refl (resolved-one refl resolved-none);
-  bodies = typed-one outer-body (typed-one inner-body typed-none);
+  bodies = typed-one refl outer-body (typed-one refl inner-body typed-none);
   exported = refl;
   placed = refl;
+  element-bounds = λ _ _ _ _ h _. grind h;
+  starting = λ _ h. grind h;
+  counted = uncounted;
 }
 
 abbrev empty : Store
-empty = record { globals = []; memory = [] }
+empty = record {
+  globals = [];
+  memory = [];
+  extra = [];
+  dropped = [];
+  tables = [];
+  dropped-elements = [];
+}
 
 -- The MIR that the two bodies were emitted from: `bump(bump(x))`, and `x + 1`, faulting on
 -- overflow.

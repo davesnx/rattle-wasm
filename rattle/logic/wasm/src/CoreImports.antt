@@ -1,0 +1,141 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleWasm.CoreValid use
+    CoreDistinctNames, ValidWithNames, absent-at, distinct-index, names-empty, names-next
+from RattleWasm.Machine use
+    Store, memory-at, memory-at-set-same, remap-memory, remap-memory-alias, remap-memory-import,
+    set-memory
+from RattleWasm.Module use
+    Export, Module, extra-memory, function, global, memory, table-extern, tag-extern
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, length
+from std.List use List, List-discrete, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+pub shared-import-write : (slots : List ℕ) (base address : ℕ) (before : Store) (old bytes : List ℕ)
+    → memory-at before address ≡ some old
+    → (index : ℕ) → get_elem? slots index ≡ some address
+    → memory-at (set-memory before address bytes) (remap-memory slots base index) ≡ some bytes
+shared-import-write slots base address before old bytes found index selected =
+    let same = remap-memory-import slots base index address selected in
+    rw same (memory-at-set-same before address old bytes found)
+
+abbrev pub exported-memory-slot : Module → ℕ → Option ℕ
+exported-memory-slot m index = elim (get_elem? m.exports index) [
+  | none ↦ none
+  | some entry ↦ elim entry.target [
+    | function _ ↦ none
+    | table-extern _ ↦ none
+    | memory ↦ some zero
+    | extra-memory i ↦ some (suc i)
+    | global _ ↦ none
+    | tag-extern _ ↦ none
+  ]
+]
+
+pub exported-imports-share-write :
+    (m : Module) (left-name right-name : List ℕ) (left-export right-export left right : ℕ)
+    (slots : List ℕ) (base address : ℕ) (before : Store) (old bytes : List ℕ)
+    → get_elem? m.exports left-export
+      ≡ some (record { name = left-name; target = extra-memory left })
+    → get_elem? m.exports right-export
+      ≡ some (record { name = right-name; target = extra-memory right })
+    → get_elem? slots (suc left) ≡ some address
+    → get_elem? slots (suc right) ≡ some address
+    → memory-at before address ≡ some old
+    → (exported-memory-slot m left-export ≡ some (suc left))
+      × (exported-memory-slot m right-export ≡ some (suc right))
+      × (remap-memory slots base (suc left) ≡ remap-memory slots base (suc right))
+      × (memory-at (set-memory before address bytes) (remap-memory slots base (suc left))
+          ≡ some bytes)
+      × (memory-at (set-memory before address bytes) (remap-memory slots base (suc right))
+          ≡ some bytes)
+exported-imports-share-write m left-name right-name left-export right-export left right slots base
+      address before old bytes exported-left exported-right first second found =
+    (rw exported-left refl, rw exported-right refl,
+      remap-memory-alias slots base (suc left) (suc right) address first second,
+      shared-import-write slots base address before old bytes found (suc left) first,
+      shared-import-write slots base address before old bytes found (suc right) second)
+
+abbrev pub find-export : List Export → List ℕ → Option Export
+find-export [] name = none
+find-export (e ∷ es) name = elim (List-discrete ℕ_discrete e.name name) [
+  | yes _ ↦ some e
+  | no _ ↦ find-export es name
+]
+
+pub find-distinct : {es : List Export} {e : Export}
+    → CoreDistinctNames es
+    → (i : ℕ) → get_elem? es i ≡ some e
+    → find-export es e.name ≡ some e
+find-distinct names-empty i found = absurd (grind found)
+find-distinct {e = e} (names-next {e = a} {es = es} fresh rest) zero found =
+    elim (List-discrete ℕ_discrete a.name e.name)
+      as (λ d. (elim d [ yes _ ↦ some a | no _ ↦ find-export es e.name ]) ≡ some e) [
+        | yes same ↦ cc found
+        | no different ↦ absurd (different (cc found))
+      ]
+find-distinct {e = e} (names-next {e = a} {es = es} fresh rest) (suc i) found =
+    elim (List-discrete ℕ_discrete a.name e.name)
+      as (λ d. (elim d [ yes _ ↦ some a | no _ ↦ find-export es e.name ]) ≡ some e) [
+        | yes same ↦ absurd (absent-at fresh i found same)
+        | no different ↦ find-distinct rest i found
+      ]
+
+pub record NamedMemory (m : Module) (name : List ℕ) (slot : ℕ) : Type 0 where
+  pub validated : ValidWithNames m
+  pub index : ℕ
+  pub entry : Export
+  pub at-index : get_elem? m.exports index ≡ some entry
+  pub named : entry.name ≡ name
+  pub selected : exported-memory-slot m index ≡ some slot
+
+pub named-memory-lookup :
+    {m : Module} {name : List ℕ} {slot : ℕ} (binding : NamedMemory m name slot)
+    → find-export m.exports name ≡ some binding.entry
+named-memory-lookup binding =
+    rw (sym binding.named) (find-distinct binding.validated.distinct binding.index binding.at-index)
+
+pub named-memory-unique :
+    {m : Module} {name : List ℕ} {i j : ℕ} → NamedMemory m name i → NamedMemory m name j → i ≡ j
+named-memory-unique {m} a b =
+    let same =
+      distinct-index a.index b.index a.validated.distinct a.at-index b.at-index
+        (a.named ∙ sym b.named) in
+    cc (a.selected, b.selected, same)
+
+pub data MemoryRoute (origin : ℕ) : List ℕ → ℕ → ℕ → Type 0 where
+  provider : (slots : List ℕ) (base slot : ℕ)
+      → remap-memory slots base slot ≡ origin
+      → MemoryRoute origin slots base slot
+  forward : {slots : List ℕ} {base slot : ℕ} {m : Module} {name : List ℕ}
+      → MemoryRoute origin slots base slot
+      → NamedMemory m name slot
+      → (before after : List ℕ) (next : ℕ)
+      → MemoryRoute origin (before ++ (remap-memory slots base slot ∷ after)) next (length before)
+
+pub route-address : {origin : ℕ} {slots : List ℕ} {base slot : ℕ}
+    → MemoryRoute origin slots base slot
+    → remap-memory slots base slot ≡ origin
+route-address (provider slots base slot same) = same
+route-address (forward {slots} {base} {slot} previous export before after next) =
+    let address = remap-memory slots base slot in
+    remap-memory-import _ next (length before) address (inserted before address after)
+    ∙ route-address previous
+  where
+    inserted : (xs : List ℕ) (a : ℕ) (ys : List ℕ) → get_elem? (xs ++ (a ∷ ys)) (length xs) ≡ some a
+    inserted [] a ys = refl
+    inserted (x ∷ xs) a ys = inserted xs a ys
+
+pub reexports-share-write : {origin : ℕ} {left right : List ℕ} {a b i j : ℕ}
+    → MemoryRoute origin left a i
+    → MemoryRoute origin right b j
+    → (before : Store) (old bytes : List ℕ) → memory-at before origin ≡ some old
+    → memory-at (set-memory before (remap-memory left a i) bytes) (remap-memory right b j)
+      ≡ some bytes
+reexports-share-write {origin} first second before old bytes found =
+    rw (route-address first, route-address second)
+      (memory-at-set-same before origin old bytes found)

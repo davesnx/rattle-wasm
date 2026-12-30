@@ -35,7 +35,7 @@ from RattleLanguage.Value use Callee
 from RattleMemory.Memory use Memory
 from RattleWasm.Execution use zeros
 from RattleWasm.Machine use Callee as Definition, Store, pages
-from RattleWasm.Module use Limits, Module as Model
+from RattleWasm.Module use Limits, Module as Model, wide-memory
 from RattleWasm.Typing use i32, i64
 from RattleWasmOutput.Allocate use
     Element, Ready, codec-site, entry as zeros-entry, signature as zeros-signature,
@@ -606,6 +606,7 @@ Graph m table =
     × Checked runtime table 0 table
     × (l : Limits) × (m.memory ≡ some l)
     × (l.maximum ≡ 8192)
+    × (wide-memory m.memory ≡ false)
 
 checked-at :
     (runtime : Module) (table : List Instance) (start : ℕ) (rest : List Instance) (offset i : ℕ)
@@ -820,6 +821,7 @@ pub zeros-row :
     → length initial.memory ≡ pages initial.memory * 65536
     → m.memory ≡ some l
     → l.maximum ≡ 8192
+    → wide-memory m.memory ≡ false
     → program.functions item.id ≡ some (function_of item.source.now)
     → (((get_elem? (environment item) 0 ≡ some (type_term (int u8))) × (size ≡ 1))
         ⊎ ((get_elem? (environment item) 0 ≡ some (type_term (int u32))) × (size ≡ 4)))
@@ -835,7 +837,7 @@ pub zeros-row :
         index
         [ 1 ]
         2
-zeros-row m table program initial p n q k l index item size checked aimed exact stored max found
+zeros-row m table program initial p n q k l index item size checked aimed exact stored max narrow found
       ty =
     (function_of item.source.now, zeros-signature, zeros-entry size checked.0, [], zeros-widths,
       found, checked.10, refl, refl,
@@ -861,7 +863,7 @@ zeros-row m table program initial p n q k l index item size checked aimed exact 
             sym checked.6)) in
         rw checked.9 (
           zeros-emits {maximum = helper.id} {size = size} {index = checked.0} target element
-            checked.2 call (codec-site {m = m} wasm_js initial p n q k exact stored max)))
+            checked.2 call (codec-site {m = m} wasm_js initial p n q k exact stored max narrow)))
 
 pub minimum-row :
     (m : Model) (ids : Buffers) (program : Program) (platform : Platform)
@@ -1102,7 +1104,7 @@ verified m ids program bound a b built measure ports graph quoted layouts =
         let item = link.0 in
         let found = quoted item i link.1 in
         let ready : Ready m (wasm_js, pages memory) (heap 1280 memory) =
-          (graph.3, graph.4, graph.5, refl, idle.1) in
+          (graph.3, graph.4, graph.5, refl, idle.1, graph.6) in
         let evidence =
           checked-at graph.0 ids.table.now 0 ids.table.now i i item graph.2 link.1 omega in
         rw (link.2, link.3, link.4)

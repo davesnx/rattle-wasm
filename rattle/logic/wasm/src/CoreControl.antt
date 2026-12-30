@@ -1,0 +1,510 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleWasm.Binary use BrTable, Unsigned
+from RattleWasm.Execution use get-local, set-local, tee-local, zeros
+from RattleWasm.Machine use
+    Config, Frame, Label, Run, Step, Store, active, back, branch, branch-if, branch-table, call,
+    callee, end, enter-block, enter-if, enter-loop, exit, faulted, finished, frame, halt, indirect,
+    next, out, repeat, stay, tail-call, tail-indirect, thrown
+from RattleWasm.Module use Code, Module
+from RattleWasm.Typing use Expression, Header, Signature, push
+from native.List use drop, get_elem?, get_or, length, set, take
+from std.List use List, [], reverse, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+pub data CoreStep (m : Module) : Config → Config → Type 0 where
+  local-read :
+      {r index value : ℕ} {bytes rest stack ls : List ℕ} {labels : List Label} {cs : List Frame}
+      {st : Store}
+      → Unsigned 5 bytes index rest
+      → get_elem? ls index ≡ some value
+      → CoreStep m
+          (active (frame r (32 ∷ bytes) stack ls labels) cs st)
+          (active (frame r rest (value ∷ stack) ls labels) cs st)
+  local-write :
+      {r index value : ℕ} {bytes rest stack ls : List ℕ} {labels : List Label} {cs : List Frame}
+      {st : Store}
+      → Unsigned 5 bytes index rest
+      → index < length ls
+      → CoreStep m
+          (active (frame r (33 ∷ bytes) (value ∷ stack) ls labels) cs st)
+          (active (frame r rest stack (set ls index value) labels) cs st)
+  local-tee :
+      {r index value : ℕ} {bytes rest stack ls : List ℕ} {labels : List Label} {cs : List Frame}
+      {st : Store}
+      → Unsigned 5 bytes index rest
+      → index < length ls
+      → CoreStep m
+          (active (frame r (34 ∷ bytes) (value ∷ stack) ls labels) cs st)
+          (active (frame r rest (value ∷ stack) (set ls index value) labels) cs st)
+  block :
+      {c ls' : _} {r : ℕ} {f : Signature} {bytes body tail stack ls : List ℕ} {labels : List Label}
+      {cs : List Frame} {st : Store}
+      → Header m.types bytes f body
+      → Expression c (f.results ∷ ls') 11 body (push f.parameters []) (push f.results []) tail
+      → CoreStep m (active (frame r (2 ∷ bytes) stack ls labels) cs st) (
+          active
+            (frame r body stack ls
+              (exit (length f.results) tail (length stack - length f.parameters) ∷ labels))
+            cs st)
+  loop :
+      {c ls' : _} {r : ℕ} {f : Signature} {bytes body tail stack ls : List ℕ} {labels : List Label}
+      {cs : List Frame} {st : Store}
+      → Header m.types bytes f body
+      → Expression c (f.parameters ∷ ls') 11 body (push f.parameters []) (push f.results []) tail
+      → CoreStep m (active (frame r (3 ∷ bytes) stack ls labels) cs st) (
+          active
+            (frame r body stack ls
+              (repeat (length f.parameters) body (length stack - length f.parameters) ∷ labels))
+            cs st)
+  if-true :
+      {c ls' : _} {r value : ℕ} {f : Signature} {bytes body tail stack ls : List ℕ}
+      {labels : List Label} {cs : List Frame} {st : Store}
+      → Header m.types bytes f body
+      → f.parameters ≡ f.results
+      → Expression c (f.results ∷ ls') 11 body (push f.parameters []) (push f.results []) tail
+      → 0 < value
+      → CoreStep m (active (frame r (4 ∷ bytes) (value ∷ stack) ls labels) cs st) (
+          active
+            (frame r body stack ls
+              (exit (length f.results) tail (length stack - length f.parameters) ∷ labels))
+            cs st)
+  if-false :
+      {c ls' : _} {r : ℕ} {f : Signature} {bytes body tail stack ls : List ℕ} {labels : List Label}
+      {cs : List Frame} {st : Store}
+      → Header m.types bytes f body
+      → f.parameters ≡ f.results
+      → Expression c (f.results ∷ ls') 11 body (push f.parameters []) (push f.results []) tail
+      → CoreStep m
+          (active (frame r (4 ∷ bytes) (0 ∷ stack) ls labels) cs st)
+          (active (frame r tail stack ls labels) cs st)
+  if-then :
+      {c ls' : _} {r value : ℕ} {f : Signature} {bytes body other tail stack ls : List ℕ}
+      {labels : List Label} {cs : List Frame} {st : Store}
+      → Header m.types bytes f body
+      → Expression c (f.results ∷ ls') 5 body (push f.parameters []) (push f.results []) other
+      → Expression c (f.results ∷ ls') 11 other (push f.parameters []) (push f.results []) tail
+      → 0 < value
+      → CoreStep m (active (frame r (4 ∷ bytes) (value ∷ stack) ls labels) cs st) (
+          active
+            (frame r body stack ls
+              (exit (length f.results) tail (length stack - length f.parameters) ∷ labels))
+            cs st)
+  if-else :
+      {c ls' : _} {r : ℕ} {f : Signature} {bytes body other tail stack ls : List ℕ}
+      {labels : List Label} {cs : List Frame} {st : Store}
+      → Header m.types bytes f body
+      → Expression c (f.results ∷ ls') 5 body (push f.parameters []) (push f.results []) other
+      → Expression c (f.results ∷ ls') 11 other (push f.parameters []) (push f.results []) tail
+      → CoreStep m (active (frame r (4 ∷ bytes) (0 ∷ stack) ls labels) cs st) (
+          active
+            (frame r other stack ls
+              (exit (length f.results) tail (length stack - length f.parameters) ∷ labels))
+            cs st)
+  label-else-end :
+      {r keep height : ℕ} {rest tail stack ls : List ℕ} {labels : List Label} {cs : List Frame}
+      {st : Store}
+      → CoreStep m
+          (active (frame r (5 ∷ rest) stack ls (exit keep tail height ∷ labels)) cs st)
+          (active (frame r tail stack ls labels) cs st)
+  label-end :
+      {r : ℕ} {rest stack ls : List ℕ} {label : Label} {labels : List Label} {cs : List Frame}
+      {st : Store}
+      → CoreStep m
+          (active (frame r (11 ∷ rest) stack ls (label ∷ labels)) cs st)
+          (active (frame r rest stack ls labels) cs st)
+  label-exit :
+      {r depth keep height : ℕ} {bytes rest tail stack ls : List ℕ} {labels : List Label}
+      {cs : List Frame} {st : Store}
+      → Unsigned 5 bytes depth rest
+      → get_elem? labels depth ≡ some (exit keep tail height)
+      → CoreStep m (active (frame r (12 ∷ bytes) stack ls labels) cs st) (
+          active
+            (frame r tail
+              (take keep stack ++ drop (length stack - height) stack)
+              ls
+              (drop (suc depth) labels))
+            cs st)
+  label-repeat :
+      {r depth keep height : ℕ} {bytes rest body stack ls : List ℕ} {labels : List Label}
+      {cs : List Frame} {st : Store}
+      → Unsigned 5 bytes depth rest
+      → get_elem? labels depth ≡ some (repeat keep body height)
+      → CoreStep m (active (frame r (12 ∷ bytes) stack ls labels) cs st) (
+          active
+            (frame r body
+              (take keep stack ++ drop (length stack - height) stack)
+              ls
+              (drop depth labels))
+            cs st)
+  branch-false :
+      {r depth : ℕ} {bytes rest stack ls : List ℕ} {labels : List Label} {cs : List Frame}
+      {st : Store}
+      → Unsigned 5 bytes depth rest
+      → CoreStep m
+          (active (frame r (13 ∷ bytes) (0 ∷ stack) ls labels) cs st)
+          (active (frame r rest stack ls labels) cs st)
+  branch-true :
+      {r depth keep height value : ℕ} {bytes rest tail stack ls : List ℕ} {labels : List Label}
+      {cs : List Frame} {st : Store}
+      → Unsigned 5 bytes depth rest
+      → get_elem? labels depth ≡ some (exit keep tail height)
+      → 0 < value
+      → CoreStep m (active (frame r (13 ∷ bytes) (value ∷ stack) ls labels) cs st) (
+          active
+            (frame r tail
+              (take keep stack ++ drop (length stack - height) stack)
+              ls
+              (drop (suc depth) labels))
+            cs st)
+  branch-again :
+      {r depth keep height value : ℕ} {bytes rest body stack ls : List ℕ} {labels : List Label}
+      {cs : List Frame} {st : Store}
+      → Unsigned 5 bytes depth rest
+      → get_elem? labels depth ≡ some (repeat keep body height)
+      → 0 < value
+      → CoreStep m (active (frame r (13 ∷ bytes) (value ∷ stack) ls labels) cs st) (
+          active
+            (frame r body
+              (take keep stack ++ drop (length stack - height) stack)
+              ls
+              (drop depth labels))
+            cs st)
+  table-exit :
+      {r depth keep height value d : ℕ} {bytes xs rest tail stack ls : List ℕ} {labels : List Label}
+      {cs : List Frame} {st : Store}
+      → BrTable bytes xs d rest
+      → get_or xs value d ≡ depth
+      → get_elem? labels depth ≡ some (exit keep tail height)
+      → CoreStep m (active (frame r (14 ∷ bytes) (value ∷ stack) ls labels) cs st) (
+          active
+            (frame r tail
+              (take keep stack ++ drop (length stack - height) stack)
+              ls
+              (drop (suc depth) labels))
+            cs st)
+  table-repeat :
+      {r depth keep height value d : ℕ} {bytes xs rest body stack ls : List ℕ} {labels : List Label}
+      {cs : List Frame} {st : Store}
+      → BrTable bytes xs d rest
+      → get_or xs value d ≡ depth
+      → get_elem? labels depth ≡ some (repeat keep body height)
+      → CoreStep m (active (frame r (14 ∷ bytes) (value ∷ stack) ls labels) cs st) (
+          active
+            (frame r body
+              (take keep stack ++ drop (length stack - height) stack)
+              ls
+              (drop depth labels))
+            cs st)
+  return-caller :
+      {r r' : ℕ} {code stack ls code' stack' ls' : List ℕ} {labels labels' : List Label}
+      {cs : List Frame} {st : Store}
+      → CoreStep m
+          (active (frame r (15 ∷ code) stack ls labels) (frame r' code' stack' ls' labels' ∷ cs) st)
+          (active (frame r' code' (take r stack ++ stack') ls' labels') cs st)
+  return-top : {r : ℕ} {code stack ls : List ℕ} {labels : List Label} {st : Store}
+      → CoreStep m (active (frame r (15 ∷ code) stack ls labels) [] st) (finished (take r stack) st)
+  return-depth-caller :
+      {r r' : ℕ} {bytes rest stack ls code' stack' ls' : List ℕ} {labels labels' : List Label}
+      {cs : List Frame} {st : Store}
+      → Unsigned 5 bytes (length labels) rest
+      → CoreStep m
+          (active
+            (frame r (12 ∷ bytes) stack ls labels)
+            (frame r' code' stack' ls' labels' ∷ cs)
+            st)
+          (active (frame r' code' (take r stack ++ stack') ls' labels') cs st)
+  return-depth-top : {r : ℕ} {bytes rest stack ls : List ℕ} {labels : List Label} {st : Store}
+      → Unsigned 5 bytes (length labels) rest
+      → CoreStep m
+          (active (frame r (12 ∷ bytes) stack ls labels) [] st)
+          (finished (take r stack) st)
+  return-branch-caller :
+      {r r' : ℕ} {bytes rest stack ls code' stack' ls' : List ℕ} {labels labels' : List Label}
+      {cs : List Frame} {st : Store} {value : ℕ}
+      → Unsigned 5 bytes (length labels) rest
+      → 0 < value
+      → CoreStep m
+          (active
+            (frame r (13 ∷ bytes) (value ∷ stack) ls labels)
+            (frame r' code' stack' ls' labels' ∷ cs)
+            st)
+          (active (frame r' code' (take r stack ++ stack') ls' labels') cs st)
+  return-branch-top :
+      {r : ℕ} {bytes rest stack ls : List ℕ} {labels : List Label} {st : Store} {value : ℕ}
+      → Unsigned 5 bytes (length labels) rest
+      → 0 < value
+      → CoreStep m
+          (active (frame r (13 ∷ bytes) (value ∷ stack) ls labels) [] st)
+          (finished (take r stack) st)
+  return-table-caller :
+      {r r' value d : ℕ} {bytes xs rest stack ls code' stack' ls' : List ℕ}
+      {labels labels' : List Label} {cs : List Frame} {st : Store}
+      → BrTable bytes xs d rest
+      → get_or xs value d ≡ length labels
+      → CoreStep m
+          (active
+            (frame r (14 ∷ bytes) (value ∷ stack) ls labels)
+            (frame r' code' stack' ls' labels' ∷ cs)
+            st)
+          (active (frame r' code' (take r stack ++ stack') ls' labels') cs st)
+  return-table-top :
+      {r value d : ℕ} {bytes xs rest stack ls : List ℕ} {labels : List Label} {st : Store}
+      → BrTable bytes xs d rest
+      → get_or xs value d ≡ length labels
+      → CoreStep m
+          (active (frame r (14 ∷ bytes) (value ∷ stack) ls labels) [] st)
+          (finished (take r stack) st)
+  function-end : {r : ℕ} {stack ls : List ℕ} {st : Store}
+      → CoreStep m (active (frame r [ 11 ] stack ls []) [] st) (finished (take r stack) st)
+  function-end-caller :
+      {r r' : ℕ} {stack ls code' stack' ls' : List ℕ} {labels' : List Label} {cs : List Frame}
+      {st : Store}
+      → CoreStep m
+          (active (frame r [ 11 ] stack ls []) (frame r' code' stack' ls' labels' ∷ cs) st)
+          (active (frame r' code' (take r stack ++ stack') ls' labels') cs st)
+  direct-call :
+      {r i : ℕ} {s : Signature} {c : Code} {bytes rest stack ls : List ℕ} {labels : List Label}
+      {cs : List Frame} {st : Store}
+      → Unsigned 5 bytes i rest
+      → (t : ℕ) × (get_elem? m.functions i ≡ some t)
+        × (get_elem? m.types t ≡ some s)
+        × (get_elem? m.codes i ≡ some c)
+      → length s.parameters ≤ length stack
+      → CoreStep m (active (frame r (16 ∷ bytes) stack ls labels) cs st) (
+          active
+            (frame
+              (length s.results)
+              c.code []
+              (reverse (take (length s.parameters) stack) ++ zeros c.locals)
+              [])
+            (frame r rest (drop (length s.parameters) stack) ls labels ∷ cs)
+            st)
+  direct-tail :
+      {r i : ℕ} {s : Signature} {c : Code} {bytes rest stack ls : List ℕ} {labels : List Label}
+      {cs : List Frame} {st : Store}
+      → Unsigned 5 bytes i rest
+      → (t : ℕ) × (get_elem? m.functions i ≡ some t)
+        × (get_elem? m.types t ≡ some s)
+        × (get_elem? m.codes i ≡ some c)
+      → length s.parameters ≤ length stack
+      → CoreStep m (active (frame r (18 ∷ bytes) stack ls labels) cs st) (
+          active
+            (frame
+              (length s.results)
+              c.code []
+              (reverse (take (length s.parameters) stack) ++ zeros c.locals)
+              [])
+            cs st)
+  table-call :
+      {r typeIndex tableIndex addr i : ℕ} {s : Signature} {c : Code}
+      {bytes mid rest cells stack ls : List ℕ} {labels : List Label} {cs : List Frame} {st : Store}
+      → Unsigned 5 bytes typeIndex mid
+      → Unsigned 5 mid tableIndex rest
+      → get_elem? m.types typeIndex ≡ some s
+      → get_elem? st.tables tableIndex ≡ some cells
+      → get_elem? cells addr ≡ some (i + 1)
+      → (t : ℕ) × (get_elem? m.functions i ≡ some t)
+        × (get_elem? m.types t ≡ some s)
+        × (get_elem? m.codes i ≡ some c)
+      → length s.parameters ≤ length stack
+      → CoreStep m (active (frame r (17 ∷ bytes) (addr ∷ stack) ls labels) cs st) (
+          active
+            (frame
+              (length s.results)
+              c.code []
+              (reverse (take (length s.parameters) stack) ++ zeros c.locals)
+              [])
+            (frame r rest (drop (length s.parameters) stack) ls labels ∷ cs)
+            st)
+  table-tail :
+      {r typeIndex tableIndex addr i : ℕ} {s : Signature} {c : Code}
+      {bytes mid rest cells stack ls : List ℕ} {labels : List Label} {cs : List Frame} {st : Store}
+      → Unsigned 5 bytes typeIndex mid
+      → Unsigned 5 mid tableIndex rest
+      → get_elem? m.types typeIndex ≡ some s
+      → get_elem? st.tables tableIndex ≡ some cells
+      → get_elem? cells addr ≡ some (i + 1)
+      → (t : ℕ) × (get_elem? m.functions i ≡ some t)
+        × (get_elem? m.types t ≡ some s)
+        × (get_elem? m.codes i ≡ some c)
+      → length s.parameters ≤ length stack
+      → CoreStep m (active (frame r (19 ∷ bytes) (addr ∷ stack) ls labels) cs st) (
+          active
+            (frame
+              (length s.results)
+              c.code []
+              (reverse (take (length s.parameters) stack) ++ zeros c.locals)
+              [])
+            cs st)
+
+pub control-simulates :
+    {m : Module} {before after : Config} → CoreStep m before after → Step m before after
+control-simulates (local-read decoded found) = RattleWasm.Machine.plain (get-local decoded found)
+control-simulates (local-write decoded fits) = RattleWasm.Machine.plain (set-local decoded fits)
+control-simulates (local-tee decoded fits) = RattleWasm.Machine.plain (tee-local decoded fits)
+control-simulates (block head body) = enter-block head body
+control-simulates (loop head body) = enter-loop head body
+control-simulates (if-true head same body nonzero) = enter-if head same body nonzero
+control-simulates (if-false head same body) = RattleWasm.Machine.skip-if head same body
+control-simulates (if-then head first second nonzero) =
+    RattleWasm.Machine.enter-then head first second nonzero
+control-simulates (if-else head first second) = RattleWasm.Machine.enter-else head first second
+control-simulates label-else-end = RattleWasm.Machine.else-end
+control-simulates label-end = end
+control-simulates (label-exit decoded target) = branch decoded target
+control-simulates (label-repeat decoded target) = RattleWasm.Machine.again decoded target
+control-simulates (branch-false decoded) = stay decoded
+control-simulates (branch-true decoded target nonzero) = branch-if decoded target nonzero
+control-simulates (branch-again decoded target nonzero) =
+    RattleWasm.Machine.again-if decoded target nonzero
+control-simulates (table-exit decoded chosen target) = branch-table decoded chosen target
+control-simulates (table-repeat decoded chosen target) =
+    RattleWasm.Machine.again-table decoded chosen target
+control-simulates return-caller = back RattleWasm.Machine.by-return
+control-simulates return-top = out RattleWasm.Machine.by-return
+control-simulates (return-depth-caller decoded) = back (RattleWasm.Machine.by-branch decoded)
+control-simulates (return-depth-top decoded) = out (RattleWasm.Machine.by-branch decoded)
+control-simulates (return-branch-caller decoded nonzero) =
+    RattleWasm.Machine.back-if decoded nonzero
+control-simulates (return-branch-top decoded nonzero) = RattleWasm.Machine.out-if decoded nonzero
+control-simulates (return-table-caller decoded selected) =
+    RattleWasm.Machine.back-table decoded selected
+control-simulates (return-table-top decoded selected) =
+    RattleWasm.Machine.out-table decoded selected
+control-simulates function-end = out RattleWasm.Machine.by-end
+control-simulates function-end-caller = back RattleWasm.Machine.by-end
+control-simulates (direct-call decoded lookup fits) =
+    call decoded (callee lookup.1 lookup.2 lookup.3) fits
+control-simulates (direct-tail decoded lookup fits) =
+    tail-call decoded (callee lookup.1 lookup.2 lookup.3) fits
+control-simulates (table-call a b ty tab cell lookup fits) =
+    indirect a b ty tab cell (callee lookup.1 lookup.2 lookup.3) fits
+control-simulates (table-tail a b ty tab cell lookup fits) =
+    tail-indirect a b ty tab cell (callee lookup.1 lookup.2 lookup.3) fits
+
+pub control-progress :
+    {m : Module} {before after : Config} → CoreStep m before after → Run m 1 before after
+control-progress step = next (control-simulates step) halt
+
+pub data CoreTrace (m : Module) : ℕ → Config → Config → Type 0 where
+  done : {state : Config} → CoreTrace m zero state state
+  follow : {n : ℕ} {before middle after : Config}
+      → CoreStep m before middle
+      → CoreTrace m n middle after
+      → CoreTrace m (suc n) before after
+
+pub trace-simulates :
+    {m : Module} {n : ℕ} {before after : Config} → CoreTrace m n before after → Run m n before after
+trace-simulates done = halt
+trace-simulates (follow first rest) = next (control-simulates first) (trace-simulates rest)
+
+abbrev pub CleanEnd : Config → Type 0
+CleanEnd (active (frame _ (op ∷ rest) _ _ []) _ _) = op ≡ 11 → rest ≡ []
+CleanEnd _ = Unit {0}
+
+abbrev pub SameControl : Frame → Frame → Type 0
+SameControl (frame r _ _ locals labels) (frame r' _ _ locals' labels') =
+    (r ≡ r') × (locals ≡ locals') × (labels ≡ labels')
+
+pub machine-control : {m : Module} {cs ds : List Frame} {s t : Store} {f g : Frame}
+    → Step m (active f cs s) (active g ds t)
+    → CleanEnd (active f cs s)
+    → ((cs ≡ ds) × SameControl f g) ⊎ CoreStep m (active f cs s) (active g ds t)
+machine-control (RattleWasm.Machine.plain (get-local u hit)) _ = inr (local-read u hit)
+machine-control (RattleWasm.Machine.plain (set-local u fit)) _ = inr (local-write u fit)
+machine-control (RattleWasm.Machine.plain (tee-local u fit)) _ = inr (local-tee u fit)
+machine-control (enter-block h e) _ = inr (block h e)
+machine-control (enter-loop h e) _ = inr (loop h e)
+machine-control (enter-if h eq e nz) _ = inr (if-true h eq e nz)
+machine-control (RattleWasm.Machine.skip-if h eq e) _ = inr (if-false h eq e)
+machine-control (RattleWasm.Machine.enter-then h e f nz) _ = inr (if-then h e f nz)
+machine-control (RattleWasm.Machine.enter-else h e f) _ = inr (if-else h e f)
+machine-control RattleWasm.Machine.else-end _ = inr label-else-end
+machine-control end _ = inr label-end
+machine-control (branch u target) _ = inr (label-exit u target)
+machine-control (RattleWasm.Machine.again u target) _ = inr (label-repeat u target)
+machine-control (branch-if u target nz) _ = inr (branch-true u target nz)
+machine-control (RattleWasm.Machine.again-if u target nz) _ = inr (branch-again u target nz)
+machine-control (stay u) _ = inr (branch-false u)
+machine-control (branch-table u chosen target) _ = inr (table-exit u chosen target)
+machine-control (RattleWasm.Machine.again-table u chosen target) _ =
+    inr (table-repeat u chosen target)
+machine-control (call decoded (callee fn ty code) fits) _ =
+    inr (direct-call decoded (_, fn, ty, code) fits)
+machine-control (tail-call decoded (callee fn ty code) fits) _ =
+    inr (direct-tail decoded (_, fn, ty, code) fits)
+machine-control (indirect a b ty tab cell (callee fn sig code) fits) _ =
+    inr (table-call a b ty tab cell (_, fn, sig, code) fits)
+machine-control (tail-indirect a b ty tab cell (callee fn sig code) fits) _ =
+    inr (table-tail a b ty tab cell (_, fn, sig, code) fits)
+machine-control (back RattleWasm.Machine.by-return) _ = inr return-caller
+machine-control (back RattleWasm.Machine.by-end) clean = inr (rw (clean refl) function-end-caller)
+machine-control (back (RattleWasm.Machine.by-branch decoded)) _ = inr (return-depth-caller decoded)
+machine-control (RattleWasm.Machine.back-if decoded nonzero) _ =
+    inr (return-branch-caller decoded nonzero)
+machine-control (RattleWasm.Machine.back-table decoded selected) _ =
+    inr (return-table-caller decoded selected)
+machine-control _ _ = inl (refl, (refl, refl, refl))
+
+pub finish-simulates : {m : Module} {before : Config} {values : List ℕ} {t : Store}
+    → Step m before (finished values t)
+    → CleanEnd before
+    → CoreStep m before (finished values t)
+finish-simulates (out RattleWasm.Machine.by-return) _ = return-top
+finish-simulates (out RattleWasm.Machine.by-end) clean = rw (clean refl) function-end
+finish-simulates (out (RattleWasm.Machine.by-branch decoded)) _ = return-depth-top decoded
+finish-simulates (RattleWasm.Machine.out-if decoded nonzero) _ = return-branch-top decoded nonzero
+finish-simulates (RattleWasm.Machine.out-table decoded selected) _ =
+    return-table-top decoded selected
+
+pub data ControlRun (m : Module) : ℕ → Config → Config → Type 0 where
+  controlled-end : {n : ℕ} {c : Config} → ControlRun m n c c
+  controlled-step :
+      {n : ℕ} {a b c : Config} → CoreStep m a b → ControlRun m n b c → ControlRun m (suc n) a c
+  unchanged-control : {n : ℕ} {cs : List Frame} {s t : Store} {f g : Frame} {c : Config}
+      → SameControl f g
+      → Step m (active f cs s) (active g cs t)
+      → ControlRun m n (active g cs t) c
+      → ControlRun m (suc n) (active f cs s) c
+  control-fault : {n : ℕ} {a : Config} {st : Store}
+      → Step m a (faulted st)
+      → ControlRun m (suc n) a (faulted st)
+  control-throw : {n tag : ℕ} {a : Config} {st : Store}
+      → Step m a (thrown tag st)
+      → ControlRun m (suc n) a (thrown tag st)
+
+pub control-run-machine : {m : Module} {n : ℕ} {a b : Config} → ControlRun m n a b → Run m n a b
+control-run-machine controlled-end = halt
+control-run-machine (controlled-step step rest) =
+    next (control-simulates step) (control-run-machine rest)
+control-run-machine (unchanged-control _ step rest) = next step (control-run-machine rest)
+control-run-machine (control-fault step) = next step halt
+control-run-machine (control-throw step) = next step halt
+
+pub control-prepend : {m : Module} {n : ℕ} {a b c : Config}
+    → Step m a b
+    → CleanEnd a
+    → ControlRun m n b c
+    → ControlRun m (suc n) a c
+control-prepend {b = finished _ _} st clean rest = controlled-step (finish-simulates st clean) rest
+control-prepend {b = faulted _} st _ controlled-end = control-fault st
+control-prepend {b = thrown _ _} st _ controlled-end = control-throw st
+control-prepend {b = faulted _} _ _ (controlled-step step _) = elim step [ ]
+control-prepend {b = thrown _ _} _ _ (controlled-step step _) = elim step [ ]
+control-prepend {b = faulted _} _ _ (control-fault step) = elim step [ ]
+control-prepend {b = thrown _ _} _ _ (control-fault step) = elim step [ ]
+control-prepend {b = faulted _} _ _ (control-throw step) = elim step [ ]
+control-prepend {b = thrown _ _} _ _ (control-throw step) = elim step [ ]
+control-prepend {a = finished _ _} {b = active _ _ _} st _ _ = elim st [ ]
+control-prepend {a = faulted _} {b = active _ _ _} st _ _ = elim st [ ]
+control-prepend {a = thrown _ _} {b = active _ _ _} st _ _ = elim st [ ]
+control-prepend {a = active _ _ _} {b = active _ _ _} st clean rest =
+    elim (machine-control st clean) [
+      | inl pair ↦ unchanged-control pair.1 (rw (← pair.0) at st) (rw (← pair.0) at rest)
+      | inr step ↦ controlled-step step rest
+    ]

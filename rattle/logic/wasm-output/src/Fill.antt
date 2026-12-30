@@ -17,7 +17,7 @@ from RattleLanguage.Target use Target as Platform
 from RattleLanguage.Types use array_of, scalar
 from RattleLanguage.Value use Value, aggregate, no_provenance, to_values
 from RattleMemory.Memory use Memory
-from RattleWasm.Binary use byte, continued, more, positive, terminal, terminal64
+from RattleWasm.Binary use byte, continued, continued64, more, positive, terminal, terminal64
 from RattleWasm.Execution use copies, declared, group, none-left, zeros
 from RattleWasm.Machine use Invocation, Store, callee, here as exported, invocation
 from RattleWasm.Module use
@@ -26,7 +26,7 @@ from RattleWasm.Module use
     function-type, global-content, global-entry, i32-constant, index, item, known, memory,
     memory-content, memory-export, resolved-none, resolved-one, start, type-content, typed-none,
     typed-one, uncounted, value-type, vector
-from RattleWasm.Numeric use Scalar, add32, ge32, gtu32, lt32, sub32
+from RattleWasm.Numeric use Scalar, add32, concrete as concrete-scalars, ge32, gtu32, lt32, sub32
 from RattleWasm.Typing use
     Body, Context, Expression, Labels, Signature, aligned, binary-op, const, end, get, global-get,
     global-set, i32, i64, if-then, leave, load as load-typed, memory-fill, next as then, set,
@@ -167,19 +167,26 @@ abbrev pub fill-module : Variant → Module
 fill-module v = record {
   types = [ unary ];
   functions = [ 0 ];
-  memory = some (record { minimum = 257; maximum = 8192 });
+  tables = [];
+  memory = some (record { minimum = 257; maximum = 8192; wide = false });
+  extra = [];
   globals = [ record { mutable = true; scalar = i32; value = 16777216 } ];
   exports = [
     record { name = name; target = function 0 },
     record { name = [ 109, 101, 109, 111, 114, 121 ]; target = memory },
   ];
   codes = [ record { locals = fill-locals v; code = fill-code v } ];
+  elements = [];
   segments = [];
+  declared = none;
+  tags = [];
+  initializer = none;
 }
 
 abbrev inside : Variant → Context
 inside v =
-    context-with [ record { mutable = true; scalar = i32 } ] true [ unary ] unary (fill-locals v)
+    record (context-with [ record { mutable = true; scalar = i32 } ] true [ unary ] unary
+      (fill-locals v)) { refs = [ [ 0 ], [ 1, 0 ], [] ] }
 
 overflow : (v : Variant) {ls : Labels} {rest : List ℕ}
     → Expression (inside v) ([] ∷ ls) 11 (0 ∷ 11 ∷ rest) [] [] rest
@@ -255,7 +262,7 @@ fill-emits {sites} four =
                 (positive omega omega λ last. absurd omega) (overflow four)
                 (copied refl (one-get (byte omega) no-gets)) (byte omega) (byte omega) omega omega)
               (copied refl (one-get (byte omega) no-gets))
-              (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega)
+              (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
               (assigns (worded (positive omega omega λ last. absurd omega)) (byte omega) refl omega
                 (loads tt
                   (at-index {scratch = 13} {ls' = [ [ i32 ] ]} tt (fields four)
@@ -264,8 +271,7 @@ fill-emits {sites} four =
                     (positive omega omega λ last. absurd omega) (overflow four)
                     (copied refl (one-get (byte omega) no-gets)) (byte omega) (byte omega) omega
                     omega)
-                  (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega)
-                    omega)
+                  (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
                   (byte omega) refl omega
                   (sets (casts (copied refl (one-get (byte omega) no-gets))) (byte omega) refl omega
                     done)))))))
@@ -292,7 +298,7 @@ fill-emits {sites} nine =
                 (positive omega omega λ last. absurd omega) (overflow nine)
                 (copied refl (one-get (byte omega) no-gets)) (byte omega) (byte omega) omega omega)
               (copied refl (one-get (byte omega) no-gets))
-              (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega)
+              (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
               (assigns (worded (positive omega omega λ last. absurd omega)) (byte omega) refl omega
                 (loads tt
                   (at-index {scratch = 14} {ls' = [ [ i32 ] ]} tt (fields nine)
@@ -301,8 +307,7 @@ fill-emits {sites} nine =
                     (positive omega omega λ last. absurd omega) (overflow nine)
                     (copied refl (one-get (byte omega) no-gets)) (byte omega) (byte omega) omega
                     omega)
-                  (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega)
-                    omega)
+                  (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
                   (byte omega) refl omega
                   (sets (casts (copied refl (one-get (byte omega) no-gets))) (byte omega) refl omega
                     (unwinds (λ e. omega) omega (copied refl (one-get (byte omega) no-gets))
@@ -340,9 +345,9 @@ fill-decodes four =
               (byte omega) omega omega
               (memory-content (
                 bounded-memory (byte omega)
-                  (continued omega omega omega (terminal omega omega λ last. absurd omega))
-                  (continued omega omega omega (terminal omega omega λ last. absurd omega)) omega
-                  omega)))
+                  (continued64 omega omega omega (terminal64 omega omega λ last. absurd omega))
+                  (continued64 omega omega omega (terminal64 omega omega λ last. absurd omega))
+                  omega omega)))
             (byte omega) omega omega
             (global-content (
               vector (byte omega) (
@@ -376,9 +381,9 @@ fill-decodes nine =
               (byte omega) omega omega
               (memory-content (
                 bounded-memory (byte omega)
-                  (continued omega omega omega (terminal omega omega λ last. absurd omega))
-                  (continued omega omega omega (terminal omega omega λ last. absurd omega)) omega
-                  omega)))
+                  (continued64 omega omega omega (terminal64 omega omega λ last. absurd omega))
+                  (continued64 omega omega omega (terminal64 omega omega λ last. absurd omega))
+                  omega omega)))
             (byte omega) omega omega
             (global-content (
               vector (byte omega) (
@@ -438,11 +443,11 @@ fill-body four = then (global-get (byte omega) refl) (
                                                             then (get (byte omega) refl) (
                                                             then (get (byte omega) refl) (
                                                             then
-                                                            (store-typed refl refl omega (
-                                                            aligned (byte omega) omega omega
-                                                            (terminal64 omega omega
-                                                            λ last. absurd omega)
-                                                            omega))
+                                                            (store-typed refl refl omega
+                                                            (aligned (byte omega) omega omega (
+                                                            terminal64 omega omega
+                                                            λ last. absurd omega))
+                                                            (inr omega))
                                                             (then
                                                             (const (
                                                             positive omega omega
@@ -461,11 +466,11 @@ fill-body four = then (global-get (byte omega) refl) (
                                                             then (set (byte omega) refl) (
                                                             then (get (byte omega) refl) (
                                                             then
-                                                            (load-typed refl refl omega (
-                                                            aligned (byte omega) omega omega
-                                                            (terminal64 omega omega
-                                                            λ last. absurd omega)
-                                                            omega))
+                                                            (load-typed refl refl omega
+                                                            (aligned (byte omega) omega omega (
+                                                            terminal64 omega omega
+                                                            λ last. absurd omega))
+                                                            (inr omega))
                                                             (then (set (byte omega) refl) (
                                                             then (get (byte omega) refl) (
                                                             then (set (byte omega) refl) (
@@ -518,11 +523,11 @@ fill-body nine = then (global-get (byte omega) refl) (
                                                             then (get (byte omega) refl) (
                                                             then (get (byte omega) refl) (
                                                             then
-                                                            (store-typed refl refl omega (
-                                                            aligned (byte omega) omega omega
-                                                            (terminal64 omega omega
-                                                            λ last. absurd omega)
-                                                            omega))
+                                                            (store-typed refl refl omega
+                                                            (aligned (byte omega) omega omega (
+                                                            terminal64 omega omega
+                                                            λ last. absurd omega))
+                                                            (inr omega))
                                                             (then
                                                             (const (
                                                             positive omega omega
@@ -541,11 +546,11 @@ fill-body nine = then (global-get (byte omega) refl) (
                                                             then (set (byte omega) refl) (
                                                             then (get (byte omega) refl) (
                                                             then
-                                                            (load-typed refl refl omega (
-                                                            aligned (byte omega) omega omega
-                                                            (terminal64 omega omega
-                                                            λ last. absurd omega)
-                                                            omega))
+                                                            (load-typed refl refl omega
+                                                            (aligned (byte omega) omega omega (
+                                                            terminal64 omega omega
+                                                            λ last. absurd omega))
+                                                            (inr omega))
                                                             (then (set (byte omega) refl) (
                                                             then (get (byte omega) refl) (
                                                             then (set (byte omega) refl) (
@@ -568,13 +573,20 @@ fill-body nine = then (global-get (byte omega) refl) (
                                                             (then trap end))))))))))))))))))))))))))
                                                             ))))))))))))))))))))))))))))))))
 
+fill-concrete : (v : Variant) → concrete-scalars (fill-locals v) ≡ true
+fill-concrete four = refl
+fill-concrete nine = refl
+
 pub fill-valid : (v : Variant) → Valid (fill-module v)
 fill-valid v = record {
   functions = [ unary ];
   resolved = resolved-one refl resolved-none;
-  bodies = typed-one (fill-body v) typed-none;
+  bodies = typed-one (fill-concrete v) (fill-body v) typed-none;
   exported = refl;
   placed = refl;
+  element-bounds = λ _ _ _ _ h _. grind h;
+  starting = λ _ h. grind h;
+  counted = uncounted;
 }
 
 abbrev pub Refines : Variant → List ℕ → Type 1

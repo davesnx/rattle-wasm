@@ -27,7 +27,7 @@ from RattleWasmOutput.Rules use
     loops, moves, no-fetch, no-gets, no-sets, none-pushed, one-get, one-pushed, place-one, returns,
     sets, signed, store-at, through, through-pointer, unchanged, worded
 from native.List use get_elem?
-from std.Bool use true
+from std.Bool use false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr
 from std.Option use none, some
@@ -147,6 +147,14 @@ inside j = record {
   results = [ i32 ];
   globals = [];
   memory = true;
+  wide = false;
+  extra = [];
+  declared = none;
+  tables = [];
+  element-types = [];
+  refs = [];
+  tags = [];
+  types = [];
 }
 
 lookup : (j : ℕ) → get_elem? (inside j).functions j ≡ some signature
@@ -169,8 +177,9 @@ failed-typed = next (get (byte omega) refl) (
       next (binary-op add32) (
         next (const (positive omega omega λ last. absurd omega)) (
           next
-            (put refl refl omega (
-              aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega))
+            (put refl refl omega
+              (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
+              (inr omega))
             (next (const (positive omega omega λ last. absurd omega))
               (next (leave {before = []}) end))))))
 
@@ -181,7 +190,8 @@ chunk-typed j small = next (get (byte omega) refl) (
       next (binary-op add32) (
         next
           (fetch refl refl omega
-            (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega))
+            (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
+            (inr omega))
           (next (set (byte omega) refl) (
             next (get (byte omega) refl) (
               next (const (positive omega omega λ last. absurd omega)) (
@@ -205,11 +215,11 @@ chunk-typed j small = next (get (byte omega) refl) (
                                                 (const (positive omega omega λ last. absurd omega))
                                                 (next (binary-op add32) (
                                                   next
-                                                    (fetch refl refl omega (
-                                                      aligned (byte omega) omega omega
-                                                        (terminal64 omega omega
-                                                          λ last. absurd omega)
-                                                        omega))
+                                                    (fetch refl refl omega
+                                                      (aligned (byte omega) omega omega (
+                                                        terminal64 omega omega
+                                                          λ last. absurd omega))
+                                                      (inr omega))
                                                     (next (set (byte omega) refl) (
                                                       next
                                                         (const (
@@ -235,11 +245,11 @@ chunk-typed j small = next (get (byte omega) refl) (
                                                             λ last. absurd omega))
                                                             (next (binary-op add32) (
                                                             next
-                                                            (fetch refl refl omega (
-                                                            aligned (byte omega) omega omega
-                                                            (terminal64 omega omega
-                                                            λ last. absurd omega)
-                                                            omega))
+                                                            (fetch refl refl omega
+                                                            (aligned (byte omega) omega omega (
+                                                            terminal64 omega omega
+                                                            λ last. absurd omega))
+                                                            (inr omega))
                                                             (next (set (byte omega) refl) (
                                                             next (get (byte omega) refl) (
                                                             next
@@ -248,11 +258,11 @@ chunk-typed j small = next (get (byte omega) refl) (
                                                             λ last. absurd omega))
                                                             (next (binary-op add32) (
                                                             next
-                                                            (fetch refl refl omega (
-                                                            aligned (byte omega) omega omega
-                                                            (terminal64 omega omega
-                                                            λ last. absurd omega)
-                                                            omega))
+                                                            (fetch refl refl omega
+                                                            (aligned (byte omega) omega omega (
+                                                            terminal64 omega omega
+                                                            λ last. absurd omega))
+                                                            (inr omega))
                                                             (next (set (byte omega) refl) (
                                                             next (get (byte omega) refl) (
                                                             next extend-u (
@@ -291,11 +301,11 @@ chunk-typed j small = next (get (byte omega) refl) (
                                                             next (set (byte omega) refl) (
                                                             next (get (byte omega) refl) (
                                                             next
-                                                            (fetch refl refl omega (
-                                                            aligned (byte omega) omega omega
-                                                            (terminal64 omega omega
-                                                            λ last. absurd omega)
-                                                            omega))
+                                                            (fetch refl refl omega
+                                                            (aligned (byte omega) omega omega (
+                                                            terminal64 omega omega
+                                                            λ last. absurd omega))
+                                                            (inr omega))
                                                             (next (set (byte omega) refl) (
                                                             next (get (byte omega) refl) (
                                                             next (set (byte omega) refl) (
@@ -367,11 +377,11 @@ chunk-typed j small = next (get (byte omega) refl) (
                                                             λ last. absurd omega))
                                                             (next (binary-op add32) (
                                                             next
-                                                            (fetch refl refl omega (
-                                                            aligned (byte omega) omega omega
-                                                            (terminal64 omega omega
-                                                            λ last. absurd omega)
-                                                            omega))
+                                                            (fetch refl refl omega
+                                                            (aligned (byte omega) omega omega (
+                                                            terminal64 omega omega
+                                                            λ last. absurd omega))
+                                                            (inr omega))
                                                             (next (set (byte omega) refl) (
                                                             next (get (byte omega) refl) (
                                                             next extend-u (
@@ -395,11 +405,11 @@ chunk-typed j small = next (get (byte omega) refl) (
                                                             (next (binary-op add32) (
                                                             next (get (byte omega) refl) (
                                                             next
-                                                            (put refl refl omega (
-                                                            aligned (byte omega) omega omega
-                                                            (terminal64 omega omega
-                                                            λ last. absurd omega)
-                                                            omega))
+                                                            (put refl refl omega
+                                                            (aligned (byte omega) omega omega (
+                                                            terminal64 omega omega
+                                                            λ last. absurd omega))
+                                                            (inr omega))
                                                             (next (get (byte omega) refl) (
                                                             next extend-u (
                                                             next (get (byte omega) refl) (
@@ -454,9 +464,9 @@ take-emits {sites} {j = j} types read stack fits small len-site min-site =
     let fields = types in
     load-fields {off = 0} {positions = [ 0, 4 ]} stack (fields.0 (copy 0))
       (fetch-field (copied refl (one-get (byte omega) no-gets))
-        (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega)
+        (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
         (fetch-field (copied refl (one-get (byte omega) no-gets))
-          (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega)
+          (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
           no-fetch))
       (place-one (place-one no-sets (byte omega)) (byte omega)) refl omega
       (calls
@@ -468,7 +478,7 @@ take-emits {sites} {j = j} types read stack fits small len-site min-site =
           (load-at {off = 8} stack full numeric (λ _. fields.1 (copy 0))
             (added (copied refl (one-get (byte omega) no-gets))
               (positive omega omega λ last. absurd omega))
-            (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega)
+            (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
             (byte omega) refl omega
             (checks {ls' = [ [ i32 ] ]} subtracted-word (copied refl (one-get (byte omega) no-gets))
               (copied refl (one-get (byte omega) no-gets)) (byte omega) (byte omega) overflow
@@ -480,8 +490,7 @@ take-emits {sites} {j = j} types read stack fits small len-site min-site =
                     (added (copied refl (one-get (byte omega) no-gets))
                       (positive omega omega λ last. absurd omega))
                     (boolean (positive omega omega λ last. absurd omega) omega)
-                    (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega)
-                      omega)
+                    (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
                     (returns (λ e. omega) (worded (positive omega omega λ last. absurd omega))))
                   done
                   (assigns (worded (positive omega omega λ last. absurd omega)) (byte omega) refl
@@ -498,7 +507,7 @@ take-emits {sites} {j = j} types read stack fits small len-site min-site =
                                 (added (copied refl (one-get (byte omega) no-gets))
                                   (positive omega omega λ last. absurd omega))
                                 (aligned (byte omega) omega omega
-                                  (terminal64 omega omega λ last. absurd omega) omega)
+                                  (terminal64 omega omega λ last. absurd omega))
                                 (byte omega) refl omega
                                 (computes masked-word (copied refl (one-get (byte omega) no-gets))
                                   (worded (positive omega omega λ last. absurd omega)) (byte omega)
@@ -522,7 +531,7 @@ take-emits {sites} {j = j} types read stack fits small len-site min-site =
                                           (added (copied refl (one-get (byte omega) no-gets))
                                             (positive omega omega λ last. absurd omega))
                                           (aligned (byte omega) omega omega
-                                            (terminal64 omega omega λ last. absurd omega) omega)
+                                            (terminal64 omega omega λ last. absurd omega))
                                           (byte omega) refl omega
                                           (guarded-compute
                                             (guarded {ls' = [ [ i32 ] ]} (inr refl) (inl refl)
@@ -536,15 +545,14 @@ take-emits {sites} {j = j} types read stack fits small len-site min-site =
                                               (added (copied refl (one-get (byte omega) no-gets))
                                                 (positive omega omega λ last. absurd omega))
                                               (aligned (byte omega) omega omega
-                                                (terminal64 omega omega λ last. absurd omega) omega)
+                                                (terminal64 omega omega λ last. absurd omega))
                                               (byte omega) refl omega
                                               (load-at {off = 0} stack full address-view
                                                 (λ _. fields.3 (copy 0))
                                                 (added (copied refl (one-get (byte omega) no-gets))
                                                   (positive omega omega λ last. absurd omega))
                                                 (aligned (byte omega) omega omega
-                                                  (terminal64 omega omega λ last. absurd omega)
-                                                  omega)
+                                                  (terminal64 omega omega λ last. absurd omega))
                                                 (byte omega) refl omega
                                                 (checks {ls' = [ [ i32 ] ]} subtracted-word
                                                   (copied refl (one-get (byte omega) no-gets))
@@ -567,10 +575,9 @@ take-emits {sites} {j = j} types read stack fits small len-site min-site =
                                                         (through-pointer (
                                                           copied refl
                                                             (one-get (byte omega) no-gets)))
-                                                        (aligned (byte omega) omega omega
-                                                          (terminal64 omega omega
-                                                            λ last. absurd omega)
-                                                          omega)
+                                                        (aligned (byte omega) omega omega (
+                                                          terminal64 omega omega
+                                                            λ last. absurd omega))
                                                         (byte omega) refl omega
                                                         (sets
                                                           (converts to-size
@@ -644,10 +651,9 @@ take-emits {sites} {j = j} types read stack fits small len-site min-site =
                                                             (one-get (byte omega) no-gets))
                                                             (positive omega omega
                                                             λ last. absurd omega))
-                                                            (aligned (byte omega) omega omega
-                                                            (terminal64 omega omega
-                                                            λ last. absurd omega)
-                                                            omega)
+                                                            (aligned (byte omega) omega omega (
+                                                            terminal64 omega omega
+                                                            λ last. absurd omega))
                                                             (byte omega) refl omega
                                                             (checks {ls' = [ [ i32 ] ]} added-word
                                                             (copied refl
@@ -666,10 +672,9 @@ take-emits {sites} {j = j} types read stack fits small len-site min-site =
                                                             λ last. absurd omega))
                                                             (copied refl
                                                             (one-get (byte omega) no-gets))
-                                                            (aligned (byte omega) omega omega
-                                                            (terminal64 omega omega
-                                                            λ last. absurd omega)
-                                                            omega)
+                                                            (aligned (byte omega) omega omega (
+                                                            terminal64 omega omega
+                                                            λ last. absurd omega))
                                                             (checks {ls' = [ [ i32 ] ]} added-word
                                                             (copied refl
                                                             (one-get (byte omega) no-gets))

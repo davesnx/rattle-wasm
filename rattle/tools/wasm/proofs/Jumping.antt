@@ -9,7 +9,7 @@ from Rattle.wasm.specs use
     At, BlockFact, Decoded, IfFact, Jumped, Jumps, LoopFact, Ops, Plain, if-else, if-plain,
         more-ops,
     no-ops, ops
-from Rattle.wasm.types use Instruction, Jump, Op, ValueType
+from Rattle.wasm.types use Annotation, Instruction, Jump, Op, ValueType
 from RattleWasm.Typing use Context
 from Rattle.wasm.crate.proofs.Decoding use get-map
 from Rattle.wasm.crate.proofs.Stack use take-all
@@ -27,12 +27,12 @@ pub at-extend : {start here : List ℕ} {xs ys : List Op} {n : ℕ}
 at-extend {xs = xs} {ys = ys} {n = n} (low, walked) =
     (omega (low, length-append xs ys), rw (take-append_of_le n xs ys low) walked)
 
-if-extend : {c : Context} {start : List ℕ} {xs ys : List Op} {index : ℕ} {ty : Option ValueType}
+if-extend : {c : Context} {start : List ℕ} {xs ys : List Op} {index : ℕ} {ty : Annotation}
     {j : Jump} → IfFact c start xs index ty j → IfFact c start (xs ++ ys) index ty j
-if-extend (if-plain none-type entered left typed) =
-    if-plain none-type (at-extend entered) (at-extend left) typed
-if-extend (if-else entered other left first second) =
-    if-else (at-extend entered) (at-extend other) (at-extend left) first second
+if-extend (if-plain resolved same entered left typed) =
+    if-plain resolved same (at-extend entered) (at-extend left) typed
+if-extend (if-else resolved entered other left first second) =
+    if-else resolved (at-extend entered) (at-extend other) (at-extend left) first second
 
 pub jumped-extend : {c : Context} {start : List ℕ} {xs ys : List Op} {index : ℕ} {op : Op}
     {j : Jump} → Jumped c start xs index op j → Jumped c start (xs ++ ys) index op j
@@ -40,6 +40,7 @@ jumped-extend (blocks, loops, ifs) = (
     λ ty same.
       let fact = blocks ty same in
       record {
+        f = fact.f; resolved = fact.resolved; inputs = fact.inputs; outputs = fact.outputs;
         body = fact.body;
         tail = fact.tail;
         labels = fact.labels;
@@ -50,6 +51,7 @@ jumped-extend (blocks, loops, ifs) = (
     λ ty same.
       let fact = loops ty same in
       record {
+        f = fact.f; resolved = fact.resolved; inputs = fact.inputs; outputs = fact.outputs;
         body = fact.body;
         tail = fact.tail;
         labels = fact.labels;

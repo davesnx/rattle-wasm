@@ -21,8 +21,8 @@ from RattleWasm.Machine use
     Callee, Exported, Invocation, Store, active, by-end, call, callee, frame, global-set,
     here as first, invocation, later, out, plain
 from RattleWasm.Module use
-    Code, Decodes, Export, Extern, Module, Valid, context, function, global,
-    memory as exported-memory
+    Code, Decodes, Export, Extern, Module, Valid, context, extra-memory, function, global,
+    memory as exported-memory, table-extern, tag-extern
 from RattleWasm.Numeric use Scalar
 from RattleWasm.Typing use Expression, Signature, end, i32, i64, next as then, trap
 from RattleWasmOutput.Linking use Table, entered, links, passed-at
@@ -208,7 +208,14 @@ table m program platform id inner st built has form found f position sizes width
           (sym link.2) (stored-emits form))
 
 abbrev heap : ℕ → List ℕ → Store
-heap cursor memory = record { globals = [ 16777216, cursor ]; memory = memory }
+heap cursor memory = record {
+  globals = [ 16777216, cursor ];
+  memory = memory;
+  extra = [];
+  dropped = [];
+  tables = [];
+  dropped-elements = [];
+}
 
 reset : (m : Module) (body inner x cursor : ℕ) (memory : List ℕ)
     → body < 128
@@ -343,7 +350,10 @@ witness (some x) = some (x, refl)
 abbrev export-at : (target : Extern) (rest : List Export)
     → Option ((i : ℕ) × Exported (record { name = name; target = target } ∷ rest) name i)
 export-at (function i) rest = some (i, first)
+export-at (table-extern _) rest = none
+export-at (tag-extern _) rest = none
 export-at exported-memory rest = none
+export-at (extra-memory _) rest = none
 export-at (global _) rest = none
 
 abbrev resolve : (xs : List Export) → Option ((i : ℕ) × Exported xs name i)
@@ -459,14 +469,20 @@ abbrev fixture : Code → Code → Code → Module
 fixture w b a = record {
   types = [ unary ];
   functions = [ 0, 0, 0 ];
-  memory = some (record { minimum = 257; maximum = 8192 });
+  tables = [];
+  memory = some (record { minimum = 257; maximum = 8192; wide = false });
+  extra = [];
   globals = [
     record { mutable = true; scalar = i32; value = 16777216 },
     record { mutable = true; scalar = i32; value = 1280 },
   ];
   exports = [ record { name = name; target = function 2 } ];
   codes = [ a, b, w ];
+  elements = [];
   segments = [];
+  declared = none;
+  tags = [];
+  initializer = none;
 }
 
 abbrev sample : Function → Function → Program
