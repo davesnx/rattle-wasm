@@ -25,6 +25,21 @@ function objects(module) {
     const api = bindObjects(module);
     const a = api.create(3);
     const b = api.create(7);
+    if (api.batch) {
+        const h = api.create(5);
+        rejects(() => api.batch(h, -1, 1), "u32");
+        rejects(() => api.batch(h, 0, 0x100000000), "u32");
+        rejects(() => bindObjects(module).batch(h, 0, 1), "foreign");
+        api.edit(h, n => {
+            rejects(() => api.batch(h, 0, 1), "busy");
+            return n;
+        });
+        if (api.batch(h, 7, 0) !== 5 || api.batch(h, 7, 1024) !== 2560153479 ||
+            api.read(h) !== 2560153479 || api.release(h) !== ((2560153479 ^ 10) >>> 0)) {
+            throw new Error("batch result or retained owner");
+        }
+        rejects(() => api.batch(h, 0, 1), "stale");
+    }
     if (Reflect.ownKeys(a).length || !Object.isFrozen(a)) throw new Error("exposed owner");
     rejects(() => bindObjects(module).read(a), "foreign");
     rejects(() => api.edit({}, 5), "foreign");
@@ -99,6 +114,16 @@ pub fn object_edit(mut tree: Box<Tree>, n: u32) -> Box<Tree> {
 }
 pub fn object_release(tree: Box<Tree>) -> u32 {
     tree.right.value ^ tree.left.value
+}
+pub fn object_batch(mut tree: Box<Tree>, mut seed: u32, mut count: u32) -> (Box<Tree>, u32) {
+    while count != 0 {
+        let next = seed.wrapping_mul(33).wrapping_add(count) | 128;
+        let (edited, value) = object_read(object_edit(tree, next));
+        tree = edited;
+        seed = value;
+        count -= 1;
+    }
+    object_read(tree)
 }
 
 struct Tracked<'a> { trace: &'a mut u32, value: u32 }
@@ -192,6 +217,8 @@ fn main() -> u8 {
     let (tree, n) = object_read(object_edit(object_create(3), 12));
     let (tree, m) = object_read(object_edit(tree, n + 4));
     if m != 16 || object_release(tree) != 26 { return 3; }
+    let (tree, value) = object_batch(object_create(5), 7, 1024);
+    if value != 2560153479 || object_release(tree) != (value ^ 10) { return 4; }
     if boxed(0) != 144 || boxed(1) != 164 || boxed(2) != 174 || number(10) != 15 { return 2; }
     if variant(0) != 6 || variant(1) != 16 || variant(2) != 36 { return 1; }
     (view(1, 3, 1) + view(2, 4, 0) + view(0, 4, 3)) as u8
@@ -235,16 +262,36 @@ pub fn reuse(n: u32) -> u32 {
     const mismatch = build("mismatch.wasm", ...names);
     assert.notEqual(mismatch.status, 0);
     assert.match(mismatch.stderr, /invalid managed object signature for `object_release`/);
+    writeFileSync(app, web.replace("mut count: u32", "mut count: u32, extra: u32"));
+    const invalid = build("invalid.wasm", ...names, "object_batch");
+    assert.notEqual(invalid.status, 0);
+    assert.match(invalid.stderr, /invalid managed object signature for `object_batch`/);
     writeFileSync(app, web);
-    const result = build("module.wasm", "local", "repeated", "view", "variant", "boxed", "number", ...names);
+    const result = build("module.wasm", "local", "repeated", "view", "variant", "boxed", "number", ...names, "object_batch");
     assert.equal(result.status, 0, result.stderr);
     const bytes = readFileSync(join(cwd, "module.wasm"));
     assert(bytes.includes(Buffer.from([0xfb, 8])));
     assert(bytes.includes(Buffer.from([0xfb, 11])));
     const expected = "41,42,43,44,144,164,174,15,6,16,36,43,43,6,42,47,43,3,16,42,26,4294967295,4294967285";
     assert.equal(exercise(bytes), expected);
+    const editor = build("editor.wasm", ...names);
+    assert.equal(editor.status, 0, editor.stderr);
+    const editorBytes = readFileSync(join(cwd, "editor.wasm"));
+    assert.equal(bindObjects(new WebAssembly.Module(editorBytes)).batch, undefined);
+    const alloc = Buffer.from([0xfb, 1]);
+    assert.equal(editorBytes.indexOf(alloc), editorBytes.lastIndexOf(alloc));
+    const direct = new WebAssembly.Instance(new WebAssembly.Module(editorBytes)).exports;
+    const owner = direct.object_create(5);
+    assert.equal(direct.object_edit(owner, 23), owner);
+    const [returned, n] = direct.object_read(owner);
+    assert.equal(returned, owner);
+    assert.equal(n, 23);
+    assert.equal(direct.object_release(returned), 23 ^ 10);
     if (qualification) {
-        qualification.objects = bytes;
+        qualification.objects = editorBytes;
+        const batch = build("batch.wasm", ...names, "object_batch");
+        assert.equal(batch.status, 0, batch.stderr);
+        qualification.batch = readFileSync(join(cwd, "batch.wasm"));
         const linear = spawnSync(compiler, [
             "build", "--unproved", "--target", "wasm-js", "--crate-name", "app",
             "--library-crates", "core,alloc", "--output", "linear.wasm",
@@ -255,6 +302,22 @@ pub fn reuse(n: u32) -> u32 {
         assert.equal(linear.status, 1, linear.stderr);
         qualification.objectDiagnostic = linear.stderr.trim();
     }
+    writeFileSync(app, web.replace("object_edit(tree, next)", "object_edit(tree, seed)"));
+    const trapping = build("trapping.wasm", ...names, "object_batch");
+    assert.equal(trapping.status, 0, trapping.stderr);
+    const trapApi = bindObjects(new WebAssembly.Module(readFileSync(join(cwd, "trapping.wasm"))));
+    const bad = trapApi.create(3), good = trapApi.create(7);
+    assert.throws(() => trapApi.batch(bad, 99, 1), WebAssembly.RuntimeError);
+    assert.throws(() => trapApi.read(bad), /stale/);
+    assert.equal(trapApi.release(good), 7 ^ 10);
+    writeFileSync(app, web.replace("let n = tree.right.value;", "let n = inspect(&tree);")
+        + "\nfn inspect(owner: &Box<Tree>) -> u32 { owner.right.value + 1 }\n");
+    const borrowed = build("borrowed.wasm", ...names);
+    assert.equal(borrowed.status, 0, borrowed.stderr);
+    const api = bindObjects(new WebAssembly.Module(readFileSync(join(cwd, "borrowed.wasm"))));
+    const handle = api.create(5);
+    assert.equal(api.read(handle), 6);
+    assert.equal(api.release(handle), 5 ^ 10);
     browserCheck(t, cwd, bytes, exercise, expected);
 });
 

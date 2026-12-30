@@ -70,8 +70,8 @@ test("the checked tree borrow follows MIR even when both field indices validate"
     check(true);
     check(true, true);
     const wrongReturn = Buffer.from(bytes);
-    assert.deepEqual([...wrongReturn.subarray(387, 390)], [0x20, 1, 0x0f]);
-    wrongReturn[388] = 0;
+    assert.deepEqual([...wrongReturn.subarray(385, 388)], [0x20, 1, 0x0f]);
+    wrongReturn[386] = 0;
     assert.equal(run(wrongReturn)(41), 41);
     writeFileSync(wasm, wrongReturn);
     check(false, true);
