@@ -1,0 +1,191 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleWasm.Binary use byte
+from RattleWasm.CoreLimits use steps, steps-within-budget
+from RattleWasm.CoreValid use
+    ValidWithNames, distinct-lookup, name-absent-empty, names-empty, names-next
+from RattleWasm.Execution use get-local
+from RattleWasm.I31 use
+    Case31, Execution31, Model31, NullTrap31, SelectedRun31, SourceCall31, empty31, end-to-end31,
+    equality31, null-read31, original-module31, original31, outcome31, signed31, target-code31,
+    target31, test31, unsigned31
+from RattleWasm.Machine use
+    Config, Exported, Invocation, Run, Step, Store, active, by-end, faulted, finished, frame, halt,
+    invocation, next as advance, out, plain
+from RattleWasm.Module use Module, mono31
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+pub data Inputs31 : List (Case31 × ℕ) → Type 0 where
+  empty : Inputs31 []
+  next : {c : Case31} {x : ℕ} {rest : List (Case31 × ℕ)}
+      → x < 4294967296
+      → Inputs31 rest
+      → Inputs31 ((c, x) ∷ rest)
+
+pub record Call31 (c : Case31) (x : ℕ) (result : Option ℕ) : Type 0 where
+  pub model : Model31 c (original31 c) (target31 c)
+  pub validated : ValidWithNames (mono31 (target-code31 c))
+  pub resolved : Exported (mono31 (target-code31 c)).exports [ 102 ] 0
+  pub source : SourceCall31 (original-module31 c) x result
+  pub selected : SelectedRun31 c x
+  pub target : Execution31 (target-code31 c) x result
+  pub outcome : result ≡ outcome31 c x
+  pub null-site : result ≡ none → NullTrap31 (target-code31 c) x
+
+pub valid-with-names31 : (c : Case31) → ValidWithNames (mono31 (target-code31 c))
+valid-with-names31 c = record {
+  valid = (end-to-end31 c).target-valid;
+  distinct = names-next name-absent-empty names-empty;
+}
+
+pub call31 : (c : Case31) (x : ℕ) → x < 4294967296 → Call31 c x (outcome31 c x)
+call31 c x bound =
+    let model = end-to-end31 c in
+    let validated = valid-with-names31 c in
+    record {
+      model = model;
+      validated = validated;
+      resolved = distinct-lookup validated.distinct 0 refl;
+      source = model.source-call x bound;
+      selected = model.selected-run x bound;
+      target = model.execution x bound;
+      outcome = refl;
+      null-site = model.null-trap x;
+    }
+
+pub data History31 : List (Case31 × ℕ) → List (Option ℕ) → Store → Store → Type 0 where
+  empty-history : History31 [] [] empty31 empty31
+  next-history :
+      {c : Case31} {x : ℕ} {xs : List (Case31 × ℕ)} {result : Option ℕ} {results : List (Option ℕ)}
+      → Call31 c x result
+      → History31 xs results empty31 empty31
+      → History31 ((c, x) ∷ xs) (result ∷ results) empty31 empty31
+
+abbrev pub Outcomes31 : List (Case31 × ℕ) → List (Option ℕ)
+Outcomes31 [] = []
+Outcomes31 ((c, x) ∷ xs) = outcome31 c x ∷ Outcomes31 xs
+
+pub history31 : (actions : List (Case31 × ℕ))
+    → Inputs31 actions
+    → History31 actions (Outcomes31 actions) empty31 empty31
+history31 [] empty = empty-history
+history31 ((c, x) ∷ xs) (next bound rest) = next-history (call31 c x bound) (history31 xs rest)
+
+pub history-append31 : {xs ys : List (Case31 × ℕ)} {us vs : List (Option ℕ)}
+    → History31 xs us empty31 empty31
+    → History31 ys vs empty31 empty31
+    → History31 (xs ++ ys) (us ++ vs) empty31 empty31
+history-append31 empty-history right = right
+history-append31 (next-history call rest) right = next-history call (history-append31 rest right)
+
+pub history-outcomes31 : {xs : List (Case31 × ℕ)} {us : List (Option ℕ)}
+    → History31 xs us empty31 empty31
+    → us ≡ Outcomes31 xs
+history-outcomes31 empty-history = refl
+history-outcomes31 (next-history call rest) = rw (call.outcome, history-outcomes31 rest) refl
+
+pub data Bounded31 : List ℕ → Type 0 where
+  no-inputs : Bounded31 []
+  more-inputs : {x : ℕ} {xs : List ℕ} → x < 4294967296 → Bounded31 xs → Bounded31 (x ∷ xs)
+
+abbrev pub ActionsFor31 : Case31 → List ℕ → List (Case31 × ℕ)
+ActionsFor31 _ [] = []
+ActionsFor31 c (x ∷ xs) = (c, x) ∷ ActionsFor31 c xs
+
+pub same-instance31 : (c : Case31) (inputs : List ℕ)
+    → Bounded31 inputs
+    → History31 (ActionsFor31 c inputs) (Outcomes31 (ActionsFor31 c inputs)) empty31 empty31
+same-instance31 c [] no-inputs = empty-history
+same-instance31 c (x ∷ xs) (more-inputs bound rest) =
+    next-history (call31 c x bound) (same-instance31 c xs rest)
+
+pub trap-followed-by-other-instance31 :
+    History31 [ (null-read31, 0), (signed31, 1073741824) ] [ none, some 3221225472 ] empty31 empty31
+trap-followed-by-other-instance31 = history31 _ (next omega (next omega empty))
+
+abbrev pub call-budget31 : Case31 → ℕ
+call-budget31 signed31 = 22
+call-budget31 unsigned31 = 22
+call-budget31 test31 = 22
+call-budget31 equality31 = 32
+call-budget31 null-read31 = 6
+
+abbrev pub final31 : Option ℕ → Config
+final31 none = faulted empty31
+final31 (some y) = finished [ y ] empty31
+
+abbrev pub CallRun31 : Case31 → ℕ → Option ℕ → Type 0
+CallRun31 c x result =
+    Run (mono31 (target-code31 c)) (call-budget31 c)
+      (active (frame 1 (target-code31 c) [] [ x, 0, 0, 0 ] []) [] empty31) (final31 result)
+
+last-step31 : {m : Module} {a b d : Config} {n : ℕ} → Run m n a b → Step m b d → Run m (suc n) a d
+last-step31 halt s = advance s halt
+last-step31 (advance t rest) s = advance t (last-step31 rest s)
+
+return31 : {m : Module} {code : List ℕ} {x last y n : ℕ}
+    → Run m n
+        (active (frame 1 code [ x ] [ x, 0, 0, 0 ] []) [] empty31)
+        (active (frame 1 [ 11 ] [ y ] [ x, last, 0, 0 ] []) [] empty31)
+    → Run m
+        (suc (suc n))
+        (active (frame 1 (32 ∷ 0 ∷ code) [] [ x, 0, 0, 0 ] []) [] empty31)
+        (finished [ y ] empty31)
+return31 {x} run =
+    advance (plain (get-local {index = 0} {value = x} (byte omega) refl))
+      (last-step31 run (out by-end))
+
+pub call-run31 : {c : Case31} {x : ℕ} {result : Option ℕ} → Call31 c x result → CallRun31 c x result
+call-run31 {c = signed31} call = rw call.outcome (return31 call.selected.3)
+call-run31 {c = unsigned31} call = rw call.outcome (return31 call.selected.3)
+call-run31 {c = test31} call = rw call.outcome (return31 call.selected.3)
+call-run31 {c = equality31} call = rw call.outcome (return31 call.selected.3)
+call-run31 {c = null-read31} call =
+    let site = call.null-site call.outcome in rw call.outcome (last-step31 site.prefix site.trap)
+
+pub bounded-invocation31 : {c : Case31} {x y : ℕ}
+    → Call31 c x (some y)
+    → Invocation (mono31 (target-code31 c)) [ 102 ] [ x ] (call-budget31 c) empty31 [ y ] empty31
+bounded-invocation31 call = invocation call.resolved call.model.entry refl (call-run31 call)
+
+abbrev pub history-budget31 : List (Case31 × ℕ) → ℕ
+history-budget31 [] = 0
+history-budget31 ((c, x) ∷ xs) = call-budget31 c + history-budget31 xs
+
+pub data Runs31 : List (Case31 × ℕ) → List (Option ℕ) → ℕ → Type 0 where
+  no-runs : Runs31 [] [] 0
+  add-run :
+      {c : Case31} {x n : ℕ} {result : Option ℕ} {xs : List (Case31 × ℕ)} {us : List (Option ℕ)}
+      (run : CallRun31 c x result)
+      → Runs31 xs us n
+      → Runs31 ((c, x) ∷ xs) (result ∷ us) (steps run + n)
+
+pub history-runs31 : {xs : List (Case31 × ℕ)} {us : List (Option ℕ)}
+    → History31 xs us empty31 empty31
+    → (n : ℕ) × Runs31 xs us n × (n ≤ history-budget31 xs)
+history-runs31 empty-history = (0, no-runs, omega)
+history-runs31 (next-history call rest) =
+    let run = call-run31 call in
+    let (n, runs, fits) = history-runs31 rest in
+    (steps run + n, add-run run runs, omega (steps-within-budget run, fits))
+
+pub mixed-runs31 :
+    (n : ℕ) × Runs31
+      [
+        (null-read31, 0),
+        (signed31, 1073741824),
+        (unsigned31, 4294967295),
+        (test31, 0),
+        (equality31, 1),
+      ]
+      [ none, some 3221225472, some 2147483647, some 0, some 0 ]
+      n
+    × (n ≤ 104)
+mixed-runs31 = history-runs31 (
+    history-append31 trap-followed-by-other-instance31 (
+      history31 [ (unsigned31, 4294967295), (test31, 0), (equality31, 1) ]
+        (next omega (next omega (next omega empty)))))

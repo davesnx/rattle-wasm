@@ -1,0 +1,98 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+use Prim.Native.Nat
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleWasm.Binary use Unsigned
+from RattleWasm.Lanes use extract, relaxed-result, swizzle-byte
+from RattleWasm.Machine use Frame, Label, Step, Store, active, frame, relaxed-two
+from RattleWasm.Module use Module
+from native.Bool use ltb
+from std.List use List, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+pub data PermittedByte (source index : ℕ) : ℕ → Type 0 where
+  in-range :
+      {out : ℕ} → index < 16 → out ≡ extract 8 (index * 8) source → PermittedByte source index out
+  negative : 128 ≤ index → index < 256 → PermittedByte source index 0
+  zero-choice : 16 ≤ index → index < 128 → PermittedByte source index 0
+  wrapped-choice : {out : ℕ}
+      → 16 ≤ index
+      → index < 128
+      → out ≡ extract 8 ((index % 16) * 8) source
+      → PermittedByte source index out
+
+pub chosen-byte :
+    (source index : ℕ) → index < 256 → PermittedByte source index (swizzle-byte source index)
+chosen-byte source index bounded = go (ltb index 16) refl
+  where
+    go : (small : std.Bool.Bool)
+        → ltb index 16 ≡ small
+        → PermittedByte source index (swizzle-byte source index)
+    go std.Bool.true eq = rw eq (in-range ((native.Bool.ltb-eq-true_iff index 16).0 eq) refl)
+    go std.Bool.false eq = large (ltb index 128) refl
+      where
+        large : (signed : std.Bool.Bool)
+            → ltb index 128 ≡ signed
+            → PermittedByte source index (swizzle-byte source index)
+        large std.Bool.true bound = rw eq (zero-choice (grind eq) (grind bound))
+        large std.Bool.false bound = rw eq (negative (grind bound) bounded)
+
+abbrev four : ℕ → ℕ → ℕ → ℕ → ℕ
+four a b c d = a + b * 2 ^ 8 + c * 2 ^ 16 + d * 2 ^ 24
+
+abbrev sixteen : ℕ → ℕ → ℕ → ℕ → ℕ
+sixteen a b c d = a + b * 2 ^ 32 + c * 2 ^ 64 + d * 2 ^ 96
+
+pub data PermittedWord (source indices : ℕ) : ℕ → Type 0 where
+  words : {a b c d : ℕ}
+      → PermittedByte source (extract 8 0 indices) a
+      → PermittedByte source (extract 8 8 indices) b
+      → PermittedByte source (extract 8 16 indices) c
+      → PermittedByte source (extract 8 24 indices) d
+      → PermittedWord source indices (four a b c d)
+
+pub data PermittedSwizzle (source indices : ℕ) : ℕ → Type 0 where
+  vectors : {a b c d : ℕ}
+      → PermittedWord source (extract 32 0 indices) a
+      → PermittedWord source (extract 32 32 indices) b
+      → PermittedWord source (extract 32 64 indices) c
+      → PermittedWord source (extract 32 96 indices) d
+      → PermittedSwizzle source indices (sixteen a b c d)
+
+word-pack : (source indices : ℕ)
+    → RattleWasm.Lanes.swizzle-word source indices
+      ≡ four
+          (swizzle-byte source (extract 8 0 indices))
+          (swizzle-byte source (extract 8 8 indices))
+          (swizzle-byte source (extract 8 16 indices))
+          (swizzle-byte source (extract 8 24 indices))
+word-pack source indices = omega
+
+pub chosen-word : (source indices : ℕ)
+    → PermittedWord source indices (RattleWasm.Lanes.swizzle-word source indices)
+chosen-word source indices = rw (word-pack source indices) (
+    words (chosen-byte source (extract 8 0 indices) omega)
+      (chosen-byte source (extract 8 8 indices) omega)
+      (chosen-byte source (extract 8 16 indices) omega)
+      (chosen-byte source (extract 8 24 indices) omega))
+
+pub chosen-relaxed-swizzle :
+    (source indices : ℕ) → PermittedSwizzle source indices (relaxed-result 256 source indices 0)
+chosen-relaxed-swizzle source indices =
+    vectors (chosen-word source (extract 32 0 indices)) (chosen-word source (extract 32 32 indices))
+      (chosen-word source (extract 32 64 indices)) (chosen-word source (extract 32 96 indices))
+
+pub swizzle-step :
+    (m : Module) (r source indices : ℕ) (bytes rest stack ls : List ℕ) (labels : List Label)
+    (cs : List Frame) (st : Store)
+    → Unsigned 5 bytes 256 rest
+    → Step m
+        (active (frame r (253 ∷ bytes) (indices ∷ source ∷ stack) ls labels) cs st)
+        (active (frame r rest (relaxed-result 256 source indices 0 ∷ stack) ls labels) cs st)
+      × PermittedSwizzle source indices (relaxed-result 256 source indices 0)
+swizzle-step m r source indices bytes rest stack ls labels cs st encoded =
+    (relaxed-two encoded omega omega refl, chosen-relaxed-swizzle source indices)
+
+pub choice-witness : PermittedByte 1 16 0 × PermittedByte 1 16 1 × (swizzle-byte 1 16 ≡ 0)
+choice-witness = (zero-choice omega omega, wrapped-choice omega omega refl, refl)

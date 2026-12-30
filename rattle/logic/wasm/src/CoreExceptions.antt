@@ -1,0 +1,301 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim use absurd, ⊥
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌
+from RattleWasm.Binary use Unsigned
+from RattleWasm.CoreState use
+    CoreValue, ValuesRel, cons, empty, f32, f64, function, i32, i64, null as null-value, reference,
+    v128
+from RattleWasm.Machine use
+    Config, Frame, Label, Run, Step, Store, active, frame, halt, next, throw-tag, thrown
+from RattleWasm.Module use Module
+from RattleWasm.Numeric use
+    Scalar, externref, f32 as float32, f64 as float64, funcref, i32 as int32, i64 as int64,
+    v128 as vector128
+from RattleWasm.Typing use
+    Context, Signature, Step as TypedStep, catch-kind, catch-kind-iff, catch-reference,
+    catch-tagged, handles-tag, push, throw-tag as typed-throw
+from native.Decide use ℕ_discrete
+from native.List use
+    drop, drop-append_of_le, drop-length, get_elem?, get_elem?-eq-none, length, length-append,
+    length-reverse, take as prefix, take-append_of_le, take-length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], reverse, reverse-reverse, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub throw-erases-payload :
+    (m : Module) (st : Store) (cs : List Frame) (labels : List Label) (r index x y : ℕ)
+    (bytes rest ls stack : List ℕ)
+    → Unsigned 5 bytes index rest
+    → Run m 1 (active (frame r (8 ∷ bytes) (x ∷ stack) ls labels) cs st) (thrown index st)
+      × Run m 1 (active (frame r (8 ∷ bytes) (y ∷ stack) ls labels) cs st) (thrown index st)
+throw-erases-payload m st cs labels r index x y bytes rest ls stack encoded =
+    (next (throw-tag encoded) halt, next (throw-tag encoded) halt)
+
+pub typed-throw-erases-payload :
+    (c : Context) (index t : ℕ) (f : Signature) (before after : List Scalar) (bytes rest : List ℕ)
+    (m : Module) (st : Store) (cs : List Frame) (labels : List Label) (r x y : ℕ)
+    (ls stack : List ℕ)
+    → Unsigned 5 bytes index rest
+    → c.tags ≡ m.tags
+    → c.types ≡ m.types
+    → get_elem? m.tags index ≡ some t
+    → get_elem? m.types t ≡ some f
+    → f.results ≡ []
+    → TypedStep c (8 ∷ bytes) (push f.parameters before) after rest
+      × Run m 1 (active (frame r (8 ∷ bytes) (x ∷ stack) ls labels) cs st) (thrown index st)
+      × Run m 1 (active (frame r (8 ∷ bytes) (y ∷ stack) ls labels) cs st) (thrown index st)
+typed-throw-erases-payload c index t f before after bytes rest m st cs labels r x y ls stack encoded
+      same-tags same-types tag signature result =
+    let runs = throw-erases-payload m st cs labels r index x y bytes rest ls stack encoded in
+    (typed-throw encoded (ap (λ tags. get_elem? tags index) same-tags ∙ tag)
+        (ap (λ types. get_elem? types t) same-types ∙ signature) result,
+      runs.0, runs.1)
+
+pub no-step-after-throw :
+    {m : Module} {index : ℕ} {st : Store} {out : Config} → Step m (thrown index st) out → ⊥
+no-step-after-throw step = elim step [ ]
+
+pub throw-is-terminal : (m : Module) (budget index : ℕ) (st : Store) (out : Config)
+    → Run m budget (thrown index st) out
+    → out ≡ thrown index st
+throw-is-terminal m budget index st out halt = refl
+throw-is-terminal m budget index st out (next step rest) = absurd (no-step-after-throw step)
+
+pub no-payload-recovery :
+    (m : Module) (st : Store) (cs : List Frame) (labels : List Label) (r index : ℕ)
+    (bytes rest ls stack : List ℕ)
+    → Unsigned 5 bytes index rest
+    → (recover : Config → ℕ)
+    → ((x : ℕ)
+        → Run m 1 (active (frame r (8 ∷ bytes) (x ∷ stack) ls labels) cs st) (thrown index st)
+        → recover (thrown index st) ≡ x)
+    → ⊥
+no-payload-recovery m st cs labels r index bytes rest ls stack encoded recover agrees =
+    distinct
+      (agrees 42 (throw-erases-payload m st cs labels r index 42 43 bytes rest ls stack encoded).0)
+      (agrees 43 (throw-erases-payload m st cs labels r index 42 43 bytes rest ls stack encoded).1)
+  where
+    distinct : recover (thrown index st) ≡ 42 → recover (thrown index st) ≡ 43 → ⊥
+    distinct a b = absurd (omega (a, b))
+
+pub record Exception : Type 0 where
+  pub tag : ℕ
+  pub fields : List ℕ
+
+pub data Dispatch (e : Exception) (address : ℕ) : ℕ → ℕ → Option (List ℕ × Option ℕ) → Type 0 where
+  caught : Dispatch e address 0 e.tag (some (e.fields, none))
+  caught-ref : Dispatch e address 1 e.tag (some (e.fields, some address))
+  caught-all : (tag : ℕ) → Dispatch e address 2 tag (some ([], none))
+  caught-all-ref : (tag : ℕ) → Dispatch e address 3 tag (some ([], some address))
+  skip : {mode tag : ℕ} → mode < 2 → tag ≢ e.tag → Dispatch e address mode tag none
+
+abbrev pub dispatch : Exception → ℕ → ℕ → ℕ → Option (List ℕ × Option ℕ)
+dispatch e a mode tag =
+    cond (handles-tag mode tag e.tag)
+      (some (cond (catch-tagged mode) e.fields [], cond (catch-reference mode) (some a) none)) none
+
+pub dispatch-sound : (e : Exception) (a mode tag : ℕ)
+    → catch-kind mode < 4
+    → Dispatch e a mode tag (dispatch e a mode tag)
+dispatch-sound e a mode tag valid =
+    choose ((catch-kind-iff mode (catch-tagged mode) (catch-reference mode)).0 (valid, refl, refl))
+  where
+    tagged : (m : ℕ)
+        → m < 2
+        → Dispatch e a m e.tag (dispatch e a m e.tag)
+        → Dispatch e a m tag (dispatch e a m tag)
+    tagged m small match = elim (ℕ_discrete tag e.tag) [
+      | yes same ↦ rw same match
+      | no different ↦
+          let missed : handles-tag m tag e.tag ≡ false = grind (small, different) in
+          rw missed (skip small different)
+    ]
+
+    choose : {m : ℕ} {t r : Bool}
+        → RattleWasm.Typing.CatchKind m t r
+        → Dispatch e a m tag (dispatch e a m tag)
+    choose RattleWasm.Typing.catch =
+        let hit : handles-tag 0 e.tag e.tag ≡ true = grind in tagged 0 omega (rw hit caught)
+    choose RattleWasm.Typing.catch-ref =
+        let hit : handles-tag 1 e.tag e.tag ≡ true = grind in tagged 1 omega (rw hit caught-ref)
+    choose RattleWasm.Typing.catch-all = caught-all tag
+    choose RattleWasm.Typing.catch-all-ref = caught-all-ref tag
+
+pub allocation-lookup :
+    (heap : List Exception) (e : Exception) → get_elem? (heap ++ [ e ]) (length heap) ≡ some e
+allocation-lookup [] e = refl
+allocation-lookup (x ∷ xs) e = allocation-lookup xs e
+
+pub earlier-exception : (heap : List Exception) (index : ℕ) (e : Exception)
+    → index < length heap
+    → get_elem? (heap ++ [ e ]) index ≡ get_elem? heap index
+earlier-exception [] i e bound = absurd omega
+earlier-exception (x ∷ xs) zero e bound = refl
+earlier-exception (x ∷ xs) (suc i) e bound = earlier-exception xs i e omega
+
+pub repeated-throw : (heap : List Exception) (e : Exception)
+    → let first = heap ++ [ e ] in
+      let second = first ++ [ e ] in
+      (length heap ≢ length first)
+      × (get_elem? second (length heap) ≡ some e)
+      × (get_elem? second (length first) ≡ some e)
+      × Dispatch e (length heap) 1 e.tag (some (e.fields, some (length heap)))
+      × Dispatch e (length first) 1 e.tag (some (e.fields, some (length first)))
+repeated-throw heap e =
+    let grew : length heap < length (heap ++ [ e ]) = omega (length-append heap [ e ]) in
+    (λ same. absurd (omega (same, grew)),
+      earlier-exception (heap ++ [ e ]) (length heap) e grew ∙ allocation-lookup heap e,
+      allocation-lookup (heap ++ [ e ]) e, caught-ref, caught-ref)
+
+pub record Handler : Type 0 where
+  pub mode : ℕ
+  pub tag : ℕ
+  pub label : ℕ
+  pub valid : catch-kind mode < 4
+
+pub data Outcome : Type 0 where
+  propagate : ℕ → Outcome
+  branch : ℕ → List ℕ → Option ℕ → Outcome
+  null-trap : Outcome
+
+pub data First (e : Exception) (a : ℕ) : List Handler → Outcome → Type 0 where
+  exhausted : First e a [] (propagate a)
+  take : {h : Handler} {hs : List Handler} {fields : List ℕ} {ref : Option ℕ}
+      → Dispatch e a h.mode h.tag (some (fields, ref))
+      → First e a (h ∷ hs) (branch h.label fields ref)
+  pass : {h : Handler} {hs : List Handler} {out : Outcome}
+      → Dispatch e a h.mode h.tag none
+      → First e a hs out
+      → First e a (h ∷ hs) out
+
+pub first-handler : (e : Exception) (a : ℕ) (hs : List Handler) → (out : Outcome) × First e a hs out
+first-handler e a [] = (propagate a, exhausted)
+first-handler e a (h ∷ hs) =
+    select (dispatch e a h.mode h.tag) (dispatch-sound e a h.mode h.tag h.valid)
+      (first-handler e a hs)
+  where
+    select : (choice : Option (List ℕ × Option ℕ))
+        → Dispatch e a h.mode h.tag choice
+        → ((out : Outcome) × First e a hs out)
+        → (out : Outcome) × First e a (h ∷ hs) out
+    select none miss rest = (rest.0, pass miss rest.1)
+    select (some (fields, ref)) hit rest = (branch h.label fields ref, take hit)
+
+pub data ThrowRef (heap : List Exception) (hs : List Handler) : Option ℕ → Outcome → Type 0 where
+  null : ThrowRef heap hs none null-trap
+  raised : {a : ℕ} {e : Exception} {out : Outcome}
+      → get_elem? heap a ≡ some e
+      → First e a hs out
+      → ThrowRef heap hs (some a) out
+
+pub throw-allocated : (heap : List Exception) (e : Exception) (hs : List Handler)
+    → ThrowRef (heap ++ [ e ]) hs (some (length heap)) (first-handler e (length heap) hs).0
+throw-allocated heap e hs = raised (allocation-lookup heap e) (first-handler e (length heap) hs).1
+
+pub rethrow-preserves : (heap : List Exception) (a : ℕ) (e later : Exception) (hs : List Handler)
+    → a < length heap
+    → get_elem? heap a ≡ some e
+    → ThrowRef (heap ++ [ later ]) hs (some a) (first-handler e a hs).0
+      × ThrowRef (heap ++ [ later ]) [] (some a) (propagate a)
+rethrow-preserves heap a e later hs bound found =
+    let retained = earlier-exception heap a later bound ∙ found in
+    (raised retained (first-handler e a hs).1, raised retained exhausted)
+
+pub data Argument : Scalar → CoreValue → Type 0 where
+  arg-i32 : {n : ℕ} → n < 2 ^ 32 → Argument int32 (i32 n)
+  arg-i64 : {n : ℕ} → n < 2 ^ 64 → Argument int64 (i64 n)
+  arg-f32 : {n : ℕ} → n < 2 ^ 32 → Argument float32 (f32 n)
+  arg-f64 : {n : ℕ} → n < 2 ^ 64 → Argument float64 (f64 n)
+  arg-vector : {n : ℕ} → n < 2 ^ 128 → Argument vector128 (v128 n)
+  arg-func : {a : ℕ} → Argument funcref (reference (function a))
+  arg-null-func : Argument funcref (reference null-value)
+  arg-null-extern : Argument externref (reference null-value)
+
+pub data Arguments : List Scalar → List CoreValue → Type 0 where
+  no-args : Arguments [] []
+  more-args : {t : Scalar} {v : CoreValue} {ts : List Scalar} {vs : List CoreValue}
+      → Argument t v
+      → Arguments ts vs
+      → Arguments (t ∷ ts) (v ∷ vs)
+
+argument-count : {ts : List Scalar} {vs : List CoreValue} {raw : List ℕ}
+    → Arguments ts vs
+    → ValuesRel raw vs
+    → length ts ≡ length raw
+argument-count no-args empty = refl
+argument-count (more-args ty ts) (cons value vs) = ap suc (argument-count ts vs)
+
+pub throw-inversion :
+    {m : Module} {r index : ℕ} {bytes stack ls : List ℕ} {labels : List Label} {cs : List Frame}
+    {st final : Store}
+    → Step m (active (frame r (8 ∷ bytes) stack ls labels) cs st) (thrown index final)
+    → (rest : List ℕ) × Unsigned 5 bytes index rest × (st ≡ final)
+throw-inversion (throw-tag {rest} encoded) = (rest, encoded, refl)
+
+pub erase-exception : List Exception → ℕ → Store → Option Config
+erase-exception heap address st = elim (get_elem? heap address) [
+  | none ↦ none
+  | some e ↦ some (thrown e.tag st)
+]
+
+pub stack-exception : ℕ → Signature → List ℕ → Exception
+stack-exception index f stack = record {
+  tag = index;
+  fields = reverse (prefix (length f.parameters) stack);
+}
+
+pub lift-throw-tag :
+    (m : Module) (c : Context) (st final : Store) (cs : List Frame) (labels : List Label)
+    (r index t : ℕ) (f : Signature) (bytes stack ls fields tail : List ℕ)
+    (before after : List Scalar) (values : List CoreValue) (heap : List Exception)
+    → Step m (active (frame r (8 ∷ bytes) stack ls labels) cs st) (thrown index final)
+    → c.tags ≡ m.tags
+    → c.types ≡ m.types
+    → get_elem? m.tags index ≡ some t
+    → get_elem? m.types t ≡ some f
+    → f.results ≡ []
+    → Arguments f.parameters values
+    → ValuesRel fields values
+    → stack ≡ reverse fields ++ tail
+    → let e = stack-exception index f stack in
+      let fresh = length heap in
+      let allocated = heap ++ [ e ] in
+      (rest : List ℕ) × TypedStep c (8 ∷ bytes) (push f.parameters before) after rest
+      × (drop (length f.parameters) stack ≡ tail)
+      × (get_elem? heap fresh ≡ none)
+      × (get_elem? allocated fresh ≡ some (record { tag = index; fields = fields }))
+      × ((i : ℕ) → i < fresh → get_elem? allocated i ≡ get_elem? heap i)
+      × ((hs : List Handler) → ThrowRef allocated hs (some fresh) (first-handler e fresh hs).0)
+      × ((label : ℕ) (hs : List Handler)
+          → ThrowRef allocated
+              (record { mode = 1; tag = index; label = label; valid = omega } ∷ hs)
+              (some fresh)
+              (branch label fields (some fresh)))
+      × ThrowRef allocated [] (some fresh) (propagate fresh)
+      × (erase-exception allocated fresh st ≡ some (thrown index final))
+unfolding stack-exception erase-exception
+lift-throw-tag m c st final cs labels r index t f bytes stack ls fields tail before after values
+      heap step tags types tag signature result typed related split =
+    let decoded = throw-inversion step in
+    let e = stack-exception index f stack in
+    let top = reverse fields in
+    let count : length f.parameters ≡ length top =
+      omega (argument-count typed related, length-reverse fields) in
+    let payload : e.fields ≡ fields =
+      rw (split, count, take-append_of_le (length top) top tail omega, take-length top)
+        (reverse-reverse fields) in
+    let found = allocation-lookup heap e in
+    let exact : get_elem? (heap ++ [ e ]) (length heap)
+        ≡ some (record { tag = index; fields = fields }) =
+      found ∙ ap (λ xs. some (record { tag = index; fields = xs })) payload in
+    (decoded.0,
+      typed-throw decoded.1 (ap (λ xs. get_elem? xs index) tags ∙ tag)
+        (ap (λ xs. get_elem? xs t) types ∙ signature) result,
+      rw (split, count, drop-append_of_le (length top) top tail omega, drop-length top) refl,
+      get_elem?-eq-none heap omega, exact, λ i. earlier-exception heap i e, throw-allocated heap e,
+      λ label hs. raised exact (take caught-ref), raised found exhausted,
+      rw (found, decoded.2) refl)

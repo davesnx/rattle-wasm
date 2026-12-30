@@ -1,0 +1,352 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim use ⊥
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleWasm.Binary use
+    Signed32, Unsigned, bounded, continued, more, negative, positive, signed32-rest, signed32-value,
+    suffix, terminal, unsigned-rest, unsigned-value, width
+from RattleWasm.Module use
+    Content, Decodes, Module, Walk, custom, decoded as complete, empty-content, known, magic, start
+from native.Bool use ltb
+from native.List use drop, length, take, take-length
+from native.Nat use pow-add, pow-le-pow_right
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, ◌⊎◌
+from std.Option use Option
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub data Byte : ℕ → Type 0 where
+  octet : {b : ℕ} → b < 256 → Byte b
+
+pub data CoreU : ℕ → List ℕ → ℕ → List ℕ → Type 0 where
+  final : {bits byte : ℕ} {rest : List ℕ}
+      → Byte byte
+      → byte < 128
+      → byte < 2 ^ bits
+      → CoreU bits (byte ∷ rest) byte rest
+  next : {bits byte high : ℕ} {tail rest : List ℕ}
+      → 7 < bits
+      → Byte byte
+      → 127 < byte
+      → CoreU (bits - 7) tail high rest
+      → CoreU bits (byte ∷ tail) (128 * high + (byte - 128)) rest
+
+swap-weight : (high byte : ℕ) → 128 * high + (byte - 128) ≡ high * 128 + (byte - 128)
+swap-weight high byte = omega
+
+pub core4-model : {input rest : List ℕ} {v : ℕ} → CoreU 4 input v rest → Unsigned 1 input v rest
+core4-model (final _ small cap) = terminal omega small λ _. cap
+core4-model (next room _ _ _) = absurd omega
+
+pub model-core4 : {input rest : List ℕ} {v : ℕ} → Unsigned 1 input v rest → CoreU 4 input v rest
+model-core4 (terminal _ small cap) = final (octet omega) small (cap refl)
+model-core4 (continued room _ _ _) = absurd omega
+
+pub core11-model : {input rest : List ℕ} {v : ℕ} → CoreU 11 input v rest → Unsigned 2 input v rest
+core11-model (final _ small _) = terminal omega small λ h. absurd omega
+core11-model (next {high} _ (octet below) above inner) =
+    rw (swap-weight high _) (continued omega above below (core4-model inner))
+
+pub model-core11 : {input rest : List ℕ} {v : ℕ} → Unsigned 2 input v rest → CoreU 11 input v rest
+model-core11 (terminal _ small _) = final (octet omega) small (omega small)
+model-core11 (continued {high} _ above below inner) =
+    rw (← swap-weight high _) (next omega (octet below) above (model-core4 inner))
+
+pub core18-model : {input rest : List ℕ} {v : ℕ} → CoreU 18 input v rest → Unsigned 3 input v rest
+core18-model (final _ small _) = terminal omega small λ h. absurd omega
+core18-model (next {high} _ (octet below) above inner) =
+    rw (swap-weight high _) (continued omega above below (core11-model inner))
+
+pub model-core18 : {input rest : List ℕ} {v : ℕ} → Unsigned 3 input v rest → CoreU 18 input v rest
+model-core18 (terminal _ small _) = final (octet omega) small (omega small)
+model-core18 (continued {high} _ above below inner) =
+    rw (← swap-weight high _) (next omega (octet below) above (model-core11 inner))
+
+pub core25-model : {input rest : List ℕ} {v : ℕ} → CoreU 25 input v rest → Unsigned 4 input v rest
+core25-model (final _ small _) = terminal omega small λ h. absurd omega
+core25-model (next {high} _ (octet below) above inner) =
+    rw (swap-weight high _) (continued omega above below (core18-model inner))
+
+pub model-core25 : {input rest : List ℕ} {v : ℕ} → Unsigned 4 input v rest → CoreU 25 input v rest
+model-core25 (terminal _ small _) = final (octet omega) small (omega small)
+model-core25 (continued {high} _ above below inner) =
+    rw (← swap-weight high _) (next omega (octet below) above (model-core18 inner))
+
+pub core32-model : {input rest : List ℕ} {v : ℕ} → CoreU 32 input v rest → Unsigned 5 input v rest
+core32-model (final _ small _) = terminal omega small λ h. absurd omega
+core32-model (next {high} _ (octet below) above inner) =
+    rw (swap-weight high _) (continued omega above below (core25-model inner))
+
+pub model-core32 : {input rest : List ℕ} {v : ℕ} → Unsigned 5 input v rest → CoreU 32 input v rest
+model-core32 (terminal _ small _) = final (octet omega) small (omega small)
+model-core32 (continued {high} _ above below inner) =
+    rw (← swap-weight high _) (next omega (octet below) above (model-core25 inner))
+
+pub core32-bounded : {input rest : List ℕ} {v : ℕ} → CoreU 32 input v rest → width input ≤ 5
+core32-bounded proof = bounded (core32-model proof)
+
+pub core32-suffix :
+    {input rest : List ℕ} {v : ℕ} → CoreU 32 input v rest → drop (width input) input ≡ rest
+core32-suffix proof = suffix (core32-model proof)
+
+pub core32-unique :
+    {input r s : List ℕ} {v w : ℕ} → CoreU 32 input v r → CoreU 32 input w s → (v ≡ w) × (r ≡ s)
+core32-unique a b = (unsigned-value (core32-model a) (core32-model b),
+    unsigned-rest (core32-model a) (core32-model b))
+
+pub empty-import-count :
+    {body rest : List ℕ} {old new : Module} {count next-count : Option ℕ} {n : ℕ}
+    → Content 2 body old new count next-count
+    → CoreU 32 body n rest
+    → n ≡ 0
+empty-import-count (empty-content _ empty) encoded = unsigned-value (core32-model encoded) empty
+
+stuck-import :
+    {bytes tail entries rest : List ℕ} {first current : Module} {size n last : ℕ} {count : Option ℕ}
+    → CoreU 32 bytes size tail
+    → CoreU 32 (take size tail) n entries
+    → 0 < n
+    → Walk (2 ∷ bytes) first last count current rest
+    → rest ≡ 2 ∷ bytes
+stuck-import _ _ _ start = refl
+stuck-import encoded imports nonempty (custom walk _ _ _ _) =
+    absurd (grind (stuck-import encoded imports nonempty walk))
+stuck-import {bytes = bytes} encoded imports nonempty
+      (known {id} {size} {rest} {after} walk len _ _ body) =
+    let head = stuck-import encoded imports nonempty walk in
+    let code : id ≡ 2 = grind head in
+    let input : rest ≡ bytes = grind head in
+    let (same, suffix-eq) = core32-unique (model-core32 (rw input at len)) encoded in
+    let zero = empty-import-count (rw (code, same, suffix-eq) at body) imports in absurd omega
+
+pub nonempty-import-excluded : {bytes tail entries : List ℕ} {m : Module} {size n : ℕ}
+    → CoreU 32 bytes size tail
+    → CoreU 32 (take size tail) n entries
+    → 0 < n
+    → Decodes (magic ++ (2 ∷ bytes)) m
+    → ⊥
+nonempty-import-excluded encoded imports nonempty (complete walk _) =
+    absurd (grind (stuck-import encoded imports nonempty walk))
+
+abbrev pub imported-memory : List ℕ
+imported-memory = magic ++ [ 2, 136, 128, 128, 128, 0, 1, 1, 109, 1, 120, 2, 0, 0 ]
+
+pub data MemoryImportModule : List ℕ → ℕ → ℕ → ℕ → ℕ → Type 0 where
+  single-memory-import :
+      {bytes body entries field desc limits : List ℕ} {namespace name flag bits minimum : ℕ}
+      → CoreU 32 bytes (length body) body
+      → CoreU 32 body 1 entries
+      → CoreU 32 entries 1 (namespace ∷ field)
+      → namespace < 128
+      → CoreU 32 field 1 (name ∷ desc)
+      → name < 128
+      → desc ≡ 2 ∷ flag ∷ limits
+      → ((flag ≡ 0) × (bits ≡ 32)) ⊎ ((flag ≡ 4) × (bits ≡ 64))
+      → CoreU 64 limits minimum []
+      → minimum ≤ 2 ^ (bits - 16)
+      → MemoryImportModule (magic ++ (2 ∷ bytes)) namespace name bits minimum
+
+pub single-import-excluded : {bytes : List ℕ} {namespace name bits minimum : ℕ}
+    → MemoryImportModule bytes namespace name bits minimum
+    → (m : Module) → Decodes bytes m
+    → ⊥
+single-import-excluded (single-memory-import {body = body} size count _ _ _ _ _ _ _ _) m =
+    nonempty-import-excluded size (rw (← take-length body) at count) omega
+
+pub imported-memory-valid : MemoryImportModule imported-memory 109 120 32 0
+imported-memory-valid =
+    single-memory-import {body = [ 1, 1, 109, 1, 120, 2, 0, 0 ]}
+      {entries = [ 1, 109, 1, 120, 2, 0, 0 ]} {field = [ 1, 120, 2, 0, 0 ]} {desc = [ 2, 0, 0 ]}
+      {limits = [ 0 ]} {flag = 0}
+      (next {high = 0} omega (octet omega) omega (
+        next {high = 0} omega (octet omega) omega (
+          next {high = 0} omega (octet omega) omega
+            (next {high = 0} omega (octet omega) omega (final (octet omega) omega omega)))))
+      (final (octet omega) omega omega) (final (octet omega) omega omega) omega
+      (final (octet omega) omega omega) omega refl (inl (refl, refl))
+      (final (octet omega) omega omega) omega
+
+pub imported-memory-excluded : (m : Module) → Decodes imported-memory m → ⊥
+imported-memory-excluded = single-import-excluded imported-memory-valid
+
+pub padded-core :
+    (b : ℕ) (rest : List ℕ) → 128 ≤ b → b < 256 → CoreU 32 (b ∷ 0 ∷ rest) (b - 128) rest
+padded-core b rest above below =
+    let e : 0 + (b - 128) ≡ b - 128 = omega in
+    rw (← e) (next omega (octet below) above (final (octet omega) omega omega))
+
+pub padded-model :
+    (b : ℕ) (rest : List ℕ) → 128 ≤ b → b < 256 → Unsigned 5 (b ∷ 0 ∷ rest) (b - 128) rest
+padded-model b rest above below =
+    let e : 0 + (b - 128) ≡ b - 128 = omega in
+    rw (← e) (continued {high = 0} omega above below (terminal omega omega λ _. omega))
+
+pub padded-correspondence : (b : ℕ) (rest : List ℕ)
+    → 128 ≤ b
+    → b < 256
+    → CoreU 32 (b ∷ 0 ∷ rest) (b - 128) rest × Unsigned 5 (b ∷ 0 ∷ rest) (b - 128) rest
+padded-correspondence b rest above below =
+    (padded-core b rest above below, padded-model b rest above below)
+
+pub padded-unique : (b : ℕ) (rest other : List ℕ) (value : ℕ)
+    → 128 ≤ b
+    → b < 256
+    → Unsigned 5 (b ∷ 0 ∷ rest) value other
+    → (value ≡ b - 128) × (other ≡ rest)
+padded-unique b rest other value above below decoded =
+    (unsigned-value decoded (padded-model b rest above below),
+      unsigned-rest decoded (padded-model b rest above below))
+
+pub padded-suffix :
+    (b : ℕ) (rest : List ℕ) → 128 ≤ b → b < 256 → drop (width (b ∷ 0 ∷ rest)) (b ∷ 0 ∷ rest) ≡ rest
+padded-suffix b rest above below = RattleWasm.Binary.suffix (padded-model b rest above below)
+
+pub reject-six : {first a b c d e : ℕ} {rest tail : List ℕ} {value : ℕ}
+    → 127 < first
+    → 127 < a
+    → 127 < b
+    → 127 < c
+    → 127 < d
+    → Unsigned 5 (first ∷ a ∷ b ∷ c ∷ d ∷ e ∷ rest) value tail
+    → ⊥
+unfolding width
+reject-six above aa bb cc dd decoded = absurd (grind (bounded decoded))
+
+pub core-reject-six : {first a b c d e : ℕ} {rest tail : List ℕ} {value : ℕ}
+    → 127 < first
+    → 127 < a
+    → 127 < b
+    → 127 < c
+    → 127 < d
+    → CoreU 32 (first ∷ a ∷ b ∷ c ∷ d ∷ e ∷ rest) value tail
+    → ⊥
+core-reject-six above aa bb cc dd decoded = reject-six above aa bb cc dd (core32-model decoded)
+
+abbrev pub bias : ℕ → ℕ
+bias bits = 2 ^ (bits - 1)
+
+pub data CoreS : ℕ → List ℕ → ℕ → List ℕ → Type 0 where
+  nonnegative : {bits byte : ℕ} {rest : List ℕ}
+      → Byte byte
+      → byte < 64
+      → byte < bias bits
+      → CoreS bits (byte ∷ rest) (bias bits + byte) rest
+  below-zero : {bits byte : ℕ} {rest : List ℕ}
+      → Byte byte
+      → 64 ≤ byte
+      → byte < 128
+      → 128 - bias bits ≤ byte
+      → CoreS bits (byte ∷ rest) (bias bits + byte - 128) rest
+  extend : {bits byte high : ℕ} {tail rest : List ℕ}
+      → 7 < bits
+      → Byte byte
+      → 127 < byte
+      → CoreS (bits - 7) tail high rest
+      → CoreS bits (byte ∷ tail) (128 * high + (byte - 128)) rest
+
+scale-bias : (bits : ℕ) → 7 < bits → bias bits ≡ 128 * bias (bits - 7)
+scale-bias bits room =
+    let e : bits - 1 ≡ 7 + (bits - 7 - 1) = omega in rw e (pow-add 2 7 (bits - 7 - 1))
+
+pub signed-range : {bits v : ℕ} {input rest : List ℕ} → CoreS bits input v rest → v < 2 * bias bits
+signed-range (nonnegative _ _ cap) = omega
+signed-range (below-zero _ _ small cap) = omega
+signed-range (extend {bits} room (octet below) above inner) =
+    omega (scale-bias bits room, signed-range inner)
+
+pub inv-signed32 : ℕ → ℕ → ℕ
+inv-signed32 bits v = cond (ltb v (bias bits)) (4294967296 + v - bias bits) (v - bias bits)
+
+abbrev pub CoreI32 : List ℕ → ℕ → List ℕ → Type 0
+CoreI32 input value rest = (v : ℕ) × CoreS 32 input v rest × (inv-signed32 32 v ≡ value)
+
+pos-word : (bits b : ℕ) → inv-signed32 bits (bias bits + b) ≡ b
+unfolding inv-signed32
+pos-word bits b = grind
+
+neg-word : (bits b : ℕ)
+    → b < 128
+    → 128 - bias bits ≤ b
+    → inv-signed32 bits (bias bits + b - 128) ≡ 4294967168 + b
+unfolding inv-signed32
+neg-word bits b small cap = grind
+
+step-word : (bits high b : ℕ)
+    → 7 < bits
+    → bits ≤ 32
+    → high < 2 * bias (bits - 7)
+    → 127 < b
+    → b < 256
+    → inv-signed32 bits (128 * high + (b - 128))
+      ≡ (inv-signed32 (bits - 7) high * 128 + (b - 128)) % 4294967296
+unfolding inv-signed32
+step-word bits high b room limit cap above below =
+    let scale = scale-bias bits room in
+    let bound : bias bits ≤ 2147483648 =
+      pow-le-pow_right {n = 2} omega {i = bits - 1} {j = 31} omega in
+    grind
+
+last-bias : (bits left : ℕ) → bits + 3 ≡ 7 * left → left ≡ 1 → bias bits ≡ 8
+last-bias bits left size last = let e : bits ≡ 4 = omega in rw e refl
+
+signed-model : {bits left v : ℕ} {input rest : List ℕ}
+    → CoreS bits input v rest
+    → bits + 3 ≡ 7 * left
+    → bits ≤ 32
+    → Signed32 left input (inv-signed32 bits v) rest
+signed-model {bits} {left} (nonnegative _ small cap) size limit =
+    rw (pos-word bits _) (positive omega small λ last. omega (last-bias bits left size last))
+signed-model {bits} {left} (below-zero _ above small cap) size limit =
+    rw (neg-word bits _ small cap)
+      (negative omega above small λ last. omega (last-bias bits left size last))
+signed-model {bits} {left} (extend {high} room (octet below) above inner) size limit =
+    rw (step-word bits high _ room limit (signed-range inner) above below)
+      (more omega above below (signed-model inner omega omega))
+
+pub core-i32-model : {input rest : List ℕ} {v : ℕ} → CoreI32 input v rest → Signed32 5 input v rest
+core-i32-model proof = rw (← proof.2) (signed-model proof.1 refl omega)
+
+terminal-bias : (bits left : ℕ)
+    → bits + 3 ≡ 7 * left
+    → (left ≡ 1 → bias bits ≡ 8) × ((1 < left) → 64 ≤ bias bits)
+terminal-bias bits left size =
+    (last-bias bits left size, λ room. pow-le-pow_right {n = 2} omega {i = 6} {j = bits - 1} omega)
+
+model-signed : {left value : ℕ} {input rest : List ℕ}
+    → Signed32 left input value rest
+    → (bits : ℕ) → bits + 3 ≡ 7 * left
+    → bits ≤ 32
+    → (v : ℕ) × CoreS bits input v rest × (inv-signed32 bits v ≡ value)
+model-signed {left} (positive {byte} room small last) bits size limit =
+    let cap : byte < bias bits =
+      grind ((terminal-bias bits left size).0, (terminal-bias bits left size).1, last) in
+    (bias bits + byte, nonnegative (octet omega) small cap, pos-word bits byte)
+model-signed {left} (negative {byte} room above small last) bits size limit =
+    let cap : 128 - bias bits ≤ byte =
+      grind ((terminal-bias bits left size).0, (terminal-bias bits left size).1, last) in
+    (bias bits + byte - 128, below-zero (octet omega) above small cap, neg-word bits byte small cap)
+model-signed (more {byte} room above below inner) bits size limit =
+    let ih = model-signed inner (bits - 7) omega omega in
+    (128 * ih.0 + (byte - 128), extend omega (octet below) above ih.1,
+      step-word bits ih.0 byte omega limit (signed-range ih.1) above below
+        ∙ ap (λ h. (h * 128 + (byte - 128)) % 4294967296) ih.2)
+
+pub model-core-i32 : {input rest : List ℕ} {v : ℕ} → Signed32 5 input v rest → CoreI32 input v rest
+model-core-i32 proof = model-signed proof 32 refl omega
+
+pub core-i32-unique :
+    {input r s : List ℕ} {v w : ℕ} → CoreI32 input v r → CoreI32 input w s → (v ≡ w) × (r ≡ s)
+core-i32-unique a b = (signed32-value (core-i32-model a) (core-i32-model b),
+    signed32-rest (core-i32-model a) (core-i32-model b))
+
+pub minimum-i32 : (rest : List ℕ) → Signed32 5 (128 ∷ 128 ∷ 128 ∷ 128 ∷ 120 ∷ rest) 2147483648 rest
+unfolding inv-signed32
+minimum-i32 rest = core-i32-model (0,
+    extend {high = 0} omega (octet omega) omega (
+      extend {high = 0} omega (octet omega) omega (
+        extend {high = 0} omega (octet omega) omega (
+          extend {high = 0} omega (octet omega) omega
+            (below-zero (octet omega) omega omega omega)))),
+    refl)

@@ -1,0 +1,214 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleWasm.Binary use Unsigned
+from RattleWasm.Execution use binary-step, zeros
+from RattleWasm.Machine use
+    Callee, Frame, Label, Run, Step as MachineStep, Store, active, branch-if, exit, faulted, frame,
+    halt, indirect as machine-indirect, next, null-fault, plain, ref-as-non-null as machine-nonnull,
+    ref-func as machine-func, ref-is-null as machine-test, ref-null as machine-null, stay, unwind
+from RattleWasm.Module use Code, Module
+from RattleWasm.Numeric use Scalar, eq32, funcref
+from RattleWasm.Typing use
+    AggregateId, Context, Declared, EqRef, EqRep, Signature, Step as TypedStep, Table, UniqueSlots,
+    WordSteps, address-type, heap-func, indirect as typed-indirect, null-family, push,
+    ref-eq-correspondence, ref-eq-result, ref-func as typed-func, ref-null as typed-null,
+    runtime-tag, tag-word, tagged-ref-steps
+from native.Bool use eqb
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], reverse, ◌++◌, ◌∷◌
+from std.Logic use ◌↔◌, ◌⊎◌
+from std.Option use Option, some
+from std.Path use refl, ◌≡◌
+
+pub data CoreRef : Type 0 where
+  core-null : CoreRef
+  core-function : ℕ → CoreRef
+  core-equality : EqRef → CoreRef
+
+pub data RefWord (owner : ℕ → Option AggregateId) (func-at : ℕ → ℕ) : CoreRef → ℕ → Type 0 where
+  null-word : RefWord owner func-at core-null 0
+  function-word : (addr : ℕ) → RefWord owner func-at (core-function addr) (func-at addr + 1)
+  equality-word : {r : EqRef} {w : ℕ} → EqRep owner r w → RefWord owner func-at (core-equality r) w
+
+pub function-address-identity : (func-at : ℕ → ℕ)
+    → ((a b : ℕ) → func-at a ≡ func-at b → a ≡ b)
+    → (a b : ℕ) → (eqb (func-at a + 1) (func-at b + 1) ≡ true) ↔ (a ≡ b)
+function-address-identity func-at injective a b =
+    (λ same. injective a b (grind same), λ same. rw same grind)
+
+pub function-reference-step :
+    {m : Module} {r index addr : ℕ} {bytes rest stack ls : List ℕ} {labels : List Label}
+    {cs : List Frame} {st : Store} {owner : ℕ → Option AggregateId} {func-at : ℕ → ℕ}
+    → Unsigned 5 bytes index rest
+    → func-at addr ≡ index
+    → RefWord owner func-at (core-function addr) (index + 1)
+      × MachineStep m
+          (active (frame r (210 ∷ bytes) stack ls labels) cs st)
+          (active (frame r rest ((index + 1) ∷ stack) ls labels) cs st)
+function-reference-step {addr} encoding location =
+    (rw (← location) (function-word addr), machine-func encoding)
+
+pub null-reference-step :
+    {m : Module} {r : ℕ} {rest stack ls : List ℕ} {labels : List Label} {cs : List Frame}
+    {st : Store} {owner : ℕ → Option AggregateId} {func-at : ℕ → ℕ}
+    → RefWord owner func-at core-null 0
+      × MachineStep m
+          (active (frame r (208 ∷ 112 ∷ rest) stack ls labels) cs st)
+          (active (frame r rest (0 ∷ stack) ls labels) cs st)
+null-reference-step = (null-word, machine-null heap-func)
+
+pub typed-null-reference-step :
+    {m : Module} {c : Context} {r : ℕ} {rest stack ls : List ℕ} {types : List Scalar}
+    {labels : List Label} {cs : List Frame} {st : Store} {owner : ℕ → Option AggregateId}
+    {func-at : ℕ → ℕ}
+    → TypedStep c (208 ∷ 112 ∷ rest) types (funcref ∷ types) rest
+      × RefWord owner func-at core-null 0
+      × MachineStep m
+          (active (frame r (208 ∷ 112 ∷ rest) stack ls labels) cs st)
+          (active (frame r rest (0 ∷ stack) ls labels) cs st)
+typed-null-reference-step = (typed-null heap-func, null-word, machine-null heap-func)
+
+pub declared-function-step :
+    {m : Module} {c : Context} {r index addr : ℕ} {bytes rest stack ls : List ℕ}
+    {types : List Scalar} {labels : List Label} {cs : List Frame} {st : Store}
+    {owner : ℕ → Option AggregateId} {func-at : ℕ → ℕ} (encoding : Unsigned 5 bytes index rest)
+    → index < length c.functions
+    → Declared c.refs index
+    → func-at addr ≡ index
+    → TypedStep c (210 ∷ bytes) types (funcref ∷ types) rest
+      × RefWord owner func-at (core-function addr) (index + 1)
+      × MachineStep m
+          (active (frame r (210 ∷ bytes) stack ls labels) cs st)
+          (active (frame r rest ((index + 1) ∷ stack) ls labels) cs st)
+declared-function-step encoding in-range declared location = (typed-func encoding in-range declared,
+    rw (← location) (function-word _), machine-func encoding)
+
+pub null-test-step :
+    {m : Module} {r : ℕ} {rest stack ls : List ℕ} {labels : List Label} {cs : List Frame}
+    {st : Store}
+    → MachineStep m
+        (active (frame r (209 ∷ rest) (0 ∷ stack) ls labels) cs st)
+        (active (frame r rest (1 ∷ stack) ls labels) cs st)
+null-test-step = machine-test
+
+pub nonnull-test-step :
+    {m : Module} {r x : ℕ} {rest stack ls : List ℕ} {labels : List Label} {cs : List Frame}
+    {st : Store}
+    → 0 < x
+    → MachineStep m
+        (active (frame r (209 ∷ rest) (x ∷ stack) ls labels) cs st)
+        (active (frame r rest (0 ∷ stack) ls labels) cs st)
+nonnull-test-step {m} {r} {x} {rest} {stack} {ls} {labels} {cs} {st} positive =
+    let not-null : eqb x 0 ≡ false = grind positive in
+    let outcome : cond (eqb x 0) (suc zero) zero ≡ zero = rw not-null refl in
+    let step : MachineStep m (active (frame r (209 ∷ rest) (x ∷ stack) ls labels) cs st)
+        (active (frame r rest (cond (eqb x 0) (suc zero) zero ∷ stack) ls labels) cs st) =
+      machine-test in
+    rw outcome at step
+
+pub null-cast-traps :
+    {m : Module} {r : ℕ} {rest stack ls : List ℕ} {labels : List Label} {cs : List Frame}
+    {st : Store}
+    → MachineStep m (active (frame r (212 ∷ rest) (0 ∷ stack) ls labels) cs st) (faulted st)
+null-cast-traps = null-fault
+
+pub nonnull-cast-preserves :
+    {m : Module} {r x : ℕ} {rest stack ls : List ℕ} {labels : List Label} {cs : List Frame}
+    {st : Store}
+    → 0 < x
+    → MachineStep m
+        (active (frame r (212 ∷ rest) (x ∷ stack) ls labels) cs st)
+        (active (frame r rest (x ∷ stack) ls labels) cs st)
+nonnull-cast-preserves positive = machine-nonnull positive
+
+pub null-branch-taken :
+    {m : Module} {r depth keep height : ℕ} {bytes rest tail stack ls : List ℕ} {labels : List Label}
+    {cs : List Frame} {st : Store}
+    → Unsigned 5 bytes depth rest
+    → get_elem? labels depth ≡ some (exit keep tail height)
+    → Run m 2
+        (active (frame r (209 ∷ 13 ∷ bytes) (0 ∷ stack) ls labels) cs st)
+        (active (frame r tail (unwind keep height stack) ls (drop (suc depth) labels)) cs st)
+null-branch-taken encoding found = next machine-test (next (branch-if encoding found omega) halt)
+
+pub nonnull-branch-stays :
+    {m : Module} {r depth x : ℕ} {bytes rest stack ls : List ℕ} {labels : List Label}
+    {cs : List Frame} {st : Store}
+    → Unsigned 5 bytes depth rest
+    → 0 < x
+    → Run m 2
+        (active (frame r (209 ∷ 13 ∷ bytes) (x ∷ stack) ls labels) cs st)
+        (active (frame r rest stack ls labels) cs st)
+nonnull-branch-stays {m} {r} {depth} {x} {bytes} {rest} {stack} {ls} {labels} {cs} {st} encoding
+      positive =
+    next (nonnull-test-step positive) (next (stay encoding) halt)
+
+pub typed-indirect-call :
+    {m : Module} {c : Context} {r typeIndex tableIndex addr index : ℕ} {s : Signature} {code : Code}
+    {table : Table} {bytes middle rest cells stack ls : List ℕ} {tys : List Scalar}
+    {labels : List Label} {cs : List Frame} {st : Store}
+    (type-bytes : Unsigned 5 bytes typeIndex middle)
+    (table-bytes : Unsigned 5 middle tableIndex rest)
+    → get_elem? c.types typeIndex ≡ some s
+    → get_elem? c.tables tableIndex ≡ some table
+    → table.external ≡ false
+    → get_elem? m.types typeIndex ≡ some s
+    → get_elem? st.tables tableIndex ≡ some cells
+    → get_elem? cells addr ≡ some (index + 1)
+    → Callee m index s code
+    → length s.parameters ≤ length stack
+    → TypedStep c
+        (17 ∷ bytes)
+        (address-type table.wide ∷ (reverse s.parameters ++ tys))
+        (push s.results tys)
+        rest
+      × MachineStep m (active (frame r (17 ∷ bytes) (addr ∷ stack) ls labels) cs st) (
+          active
+            (frame
+              (length s.results)
+              code.code []
+              (reverse (take (length s.parameters) stack) ++ zeros code.locals)
+              [])
+            (frame r rest (drop (length s.parameters) stack) ls labels ∷ cs)
+            st)
+typed-indirect-call type-bytes table-bytes source-ty source-table kind target-ty stored cell target
+      enough =
+    (typed-indirect type-bytes table-bytes source-ty source-table kind,
+      machine-indirect type-bytes table-bytes target-ty stored cell target enough)
+
+pub eq-reference-result : {owner : ℕ → Option AggregateId}
+    → UniqueSlots owner
+    → {a b : EqRef} {x y : ℕ} → EqRep owner a x
+    → EqRep owner b y
+    → (a ≡ b ↔ native.Bool.eqb x y ≡ true)
+      × ((a ≡ b) → cond (native.Bool.eqb x y) (suc zero) zero ≡ 1)
+      × ((a ≡ b → ⊥) → cond (native.Bool.eqb x y) (suc zero) zero ≡ 0)
+eq-reference-result unique left right =
+    (let eq = ref-eq-correspondence unique left right in (eq.1, eq.0),
+      (ref-eq-result unique left right).0, (ref-eq-result unique left right).1)
+
+pub equality-machine-step :
+    {m : Module} {r : ℕ} {rest stack ls : List ℕ} {labels : List Label} {cs : List Frame}
+    {st : Store} {owner : ℕ → Option AggregateId}
+    → UniqueSlots owner
+    → {a b : EqRef} {x y : ℕ} → EqRep owner a x
+    → EqRep owner b y
+    → MachineStep m
+        (active (frame r (70 ∷ rest) (y ∷ x ∷ stack) ls labels) cs st)
+        (active (frame r rest (cond (eqb x y) 1 0 ∷ stack) ls labels) cs st)
+      × ((a ≡ b) ↔ (eqb x y ≡ true))
+equality-machine-step unique left right =
+    (plain (binary-step eq32 refl), (eq-reference-result unique left right).0)
+
+pub tagged-cast-step : (payload index tag actual target : ℕ) (nullable : Bool)
+    → payload < 4294967296
+    → index < 4096
+    → runtime-tag tag ≡ true
+    → (actual ≡ tag) ⊎ ((actual ≡ 111) × (tag ≡ 112 → ⊥))
+    → null-family actual ≡ null-family target
+    → WordSteps (tag-word payload index tag) actual false target nullable
+tagged-cast-step payload index tag actual target nullable hp hi valid viewed family =
+    (tagged-ref-steps payload index tag actual target nullable hp hi valid viewed family).1

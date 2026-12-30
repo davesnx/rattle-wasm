@@ -1,0 +1,461 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleWasm.Binary use byte, more, positive
+from RattleWasm.Execution use declared, literal, none-left, tee-local, unary-step
+from RattleWasm.Machine use
+    Callee, Config, Emitted31, Example31, Exported, I31Eval, I31Value, Instantiated, Instr31,
+    Invocation, Result31, Run, SourceEval31, SourceType31, SourceValue31, Stack31, Step, Store,
+    Valid31, active, append31, callee, code31, compare31, const-i32, done31, elements-none,
+    emitted31-code, empty-stack31, empty31 as emitted-empty31, encode31, equal-source31, equal31,
+    erase-eval31, erase-out31, erase-valid31, erase-values31, erase31, example-equal31, example-s31,
+    example-test31, example-trap31, example-u31, exit, faulted, finish-source31, frame,
+    get-source31, get31, halt, here, i31-body, i31-equal-null-invocation, i31-get,
+    i31-is-null-invocation, i31-read-invocation, i31-signature, i31-typed-run, i32-source, if-taken,
+    is_null31, make31, next as advance, no-start, null-fault, null-source31, null31, plain,
+    push-null31, read31, ref-eq, ref-i31, ref-is-null, ref-null, ref-null-i31, ref31, select31,
+    source-equal31, source-extend31, source-read31, source-test31, source-trap31, test-null31,
+    test-source31, trap-source31, trap31, without-memory, word-stack31, word-type31, word32,
+    wrap-source31, wrap31
+from RattleWasm.Module use
+    CodeEntry, Decodes, Module, Section, Valid, binary31, code-entry, context31, decode31, decodes,
+    done, function-export, function-type, index, item, magic, mono31, section, valid31, value-type,
+    vector
+from RattleWasm.Numeric use and32, eq32, eqz32, sar32, shl32, sub32
+from RattleWasm.Typing use
+    Body, Expression, add32, binary-op, const, discard as check-discard, end, get, heap-func, i32,
+    if-then, next, ref-as-non-null as check-non-null, ref-null as check-null, tee, unary-op
+from native.List use drop, length
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub empty31 : Store
+empty31 = record {
+  globals = [];
+  memory = [];
+  extra = [];
+  dropped = [];
+  tables = [];
+  dropped-elements = [];
+}
+
+pub mono31-initialized : (code : List ℕ) → Instantiated (mono31 code) empty31
+mono31-initialized _ = no-start (without-memory refl refl refl elements-none) refl
+
+abbrev suffix31 : List ℕ → Type 0
+suffix31 bytes = Expression context31 [ [ i32 ] ] 11 bytes [ i32 ] [ i32 ] []
+
+wrap-body31 :
+    {tail : List ℕ} → suffix31 tail → Body context31 ([ 32, 0 ] ++ code31 1 [ wrap31 ] tail)
+wrap-body31 rest = next (get (byte omega) refl) (
+    next
+      (const (
+        more omega omega omega (
+          more omega omega omega
+            (more omega omega omega (more omega omega omega (positive omega omega λ _. omega))))))
+      (next (binary-op and32) (next (const (positive omega omega λ _. omega)) (next add32 rest))))
+
+guard31 : {tail : List ℕ}
+    → Expression context31 [ [], [ i32 ] ] 11 (208 ∷ 112 ∷ 212 ∷ 26 ∷ 11 ∷ tail) [] [] tail
+guard31 = next (check-null heap-func) (next (check-non-null refl) (next check-discard end))
+
+read-body31 : {tail : List ℕ} → suffix31 tail → suffix31 (code31 1 [ read31 false ] tail)
+read-body31 rest = next (tee (byte omega) refl) (
+    next (unary-op eqz32) (
+      if-then guard31 (
+        next (get (byte omega) refl)
+          (next (const (positive omega omega λ _. omega)) (next (binary-op sub32) rest)))))
+
+signed-body31 : suffix31 (code31 1 [ read31 true ] [ 11 ])
+signed-body31 = read-body31 {tail = [ 65, 1, 116, 65, 1, 117, 11 ]} (
+    next (const (positive omega omega λ _. omega)) (
+      next (binary-op shl32)
+        (next (const (positive omega omega λ _. omega)) (next (binary-op sar32) end))))
+
+pub valid31-signed : Valid (mono31 ([ 32, 0 ] ++ code31 1 [ wrap31, read31 true ] [ 11 ]))
+valid31-signed = valid31 _ (wrap-body31 signed-body31)
+
+pub valid31-unsigned : Valid (mono31 ([ 32, 0 ] ++ code31 1 [ wrap31, read31 false ] [ 11 ]))
+valid31-unsigned = valid31 _ (wrap-body31 (read-body31 {tail = [ 11 ]} end))
+
+pub valid31-is-null : Valid (mono31 ([ 32, 0 ] ++ code31 1 [ wrap31, is_null31 ] [ 11 ]))
+valid31-is-null = valid31 _ (wrap-body31 (next (unary-op eqz32) end))
+
+pub valid31-equal : Valid (mono31 ([ 32, 0 ] ++ code31 1 [ wrap31, null31, equal31 ] [ 11 ]))
+valid31-equal =
+    valid31 _
+      (wrap-body31 (next (const (positive omega omega λ _. omega)) (next (binary-op eq32) end)))
+
+pub valid31-null-read : Valid (mono31 (code31 1 [ null31, read31 true ] [ 11 ]))
+valid31-null-read = valid31 _ (next (const (positive omega omega λ _. omega)) signed-body31)
+
+pub data Case31 : Type 0 where
+  signed31 : Case31
+  unsigned31 : Case31
+  test31 : Case31
+  equality31 : Case31
+  null-read31 : Case31
+
+abbrev pub instructions31 : Case31 → List Instr31
+instructions31 signed31 = [ ref-i31, i31-get true ]
+instructions31 unsigned31 = [ ref-i31, i31-get false ]
+instructions31 test31 = [ ref-i31, ref-is-null ]
+instructions31 equality31 = [ ref-i31, ref-null-i31, ref-eq ]
+instructions31 null-read31 = [ ref-null-i31, i31-get true ]
+
+abbrev argument31 : {A : Type 0} → Case31 → A → List A
+argument31 null-read31 _ = []
+argument31 _ x = [ x ]
+
+abbrev prefix31 : Case31 → List ℕ
+prefix31 null-read31 = []
+prefix31 _ = [ 32, 0 ]
+
+abbrev pub original-code31 : Case31 → List ℕ
+original-code31 c = prefix31 c ++ (encode31 (instructions31 c) ++ [ 11 ])
+
+abbrev pub original-module31 : Case31 → Module
+original-module31 c = record (mono31 (original-code31 c)) {
+  codes = [ record { locals = []; code = original-code31 c } ];
+}
+
+abbrev original-section31 : Case31 → List ℕ
+original-section31 c =
+    let code = original-code31 c in [ 10, 3 + length code, 1, 1 + length code, 0 ] ++ code
+
+abbrev original-sections31 : Case31 → List ℕ
+original-sections31 c =
+    [ 1, 6, 1, 96, 1, 127, 1, 127, 3, 2, 1, 0, 7, 5, 1, 1, 102, 0, 0 ] ++ original-section31 c
+
+abbrev pub original31 : Case31 → List ℕ
+original31 c = magic ++ original-sections31 c
+
+original-entry31 :
+    (c : Case31) → Section CodeEntry 10 (original-section31 c) (original-module31 c).codes []
+original-entry31 signed31 = section (byte omega) omega (
+    vector (byte omega)
+      (item (code-entry (byte omega) omega (declared (byte omega) none-left)) done))
+original-entry31 unsigned31 = section (byte omega) omega (
+    vector (byte omega)
+      (item (code-entry (byte omega) omega (declared (byte omega) none-left)) done))
+original-entry31 test31 = section (byte omega) omega (
+    vector (byte omega)
+      (item (code-entry (byte omega) omega (declared (byte omega) none-left)) done))
+original-entry31 equality31 = section (byte omega) omega (
+    vector (byte omega)
+      (item (code-entry (byte omega) omega (declared (byte omega) none-left)) done))
+original-entry31 null-read31 = section (byte omega) omega (
+    vector (byte omega)
+      (item (code-entry (byte omega) omega (declared (byte omega) none-left)) done))
+
+pub original-decodes31 : (c : Case31) → Decodes (original31 c) (original-module31 c)
+original-decodes31 c =
+    decodes {s1 = original-sections31 c}
+      (section (byte omega) omega (
+        vector (byte omega) (
+          item
+            (function-type (vector (byte omega) (item (value-type {ty = i32}) done))
+              (vector (byte omega) (item (value-type {ty = i32}) done)))
+            done)))
+      (section (byte omega) omega (vector (byte omega) (item (index (byte omega)) done)))
+      (section (byte omega) omega
+        (vector (byte omega) (item (function-export (byte omega) omega refl (byte omega)) done)))
+      (original-entry31 c)
+
+abbrev pub target-code31 : Case31 → List ℕ
+target-code31 c = prefix31 c ++ code31 1 (select31 (instructions31 c)) [ 11 ]
+
+abbrev pub target31 : Case31 → List ℕ
+target31 c = binary31 (target-code31 c)
+
+abbrev pub outcome31 : Case31 → ℕ → Option ℕ
+outcome31 signed31 x = some (source-extend31 true (x % 2147483648))
+outcome31 unsigned31 x = some (x % 2147483648)
+outcome31 test31 _ = some 0
+outcome31 equality31 _ = some 0
+outcome31 null-read31 _ = none
+
+abbrev source-result31 : Option ℕ → Option (List SourceValue31)
+source-result31 none = none
+source-result31 (some y) = some [ const-i32 y ]
+
+abbrev pub Execution31 : List ℕ → ℕ → Option ℕ → Type 0
+Execution31 code x (some y) = Invocation (mono31 code) [ 102 ] [ x ] 1000000 empty31 [ y ] empty31
+Execution31 code x none =
+    Run (mono31 code) 1000000 (active (frame 1 code [] [ x, 0, 0, 0 ] []) [] empty31)
+      (faulted empty31)
+
+abbrev pub emitted-bytes31 : Case31 → List ℕ
+emitted-bytes31 c = code31 1 (select31 (instructions31 c)) []
+
+emission31 : (c : Case31) → Emitted31 1 (select31 (instructions31 c)) [] (emitted-bytes31 c)
+emission31 signed31 = append31 refl (append31 refl emitted-empty31)
+emission31 unsigned31 = append31 refl (append31 refl emitted-empty31)
+emission31 test31 = append31 refl (append31 refl emitted-empty31)
+emission31 equality31 = append31 refl (append31 refl (append31 refl emitted-empty31))
+emission31 null-read31 = append31 refl (append31 refl emitted-empty31)
+
+input31 : (c : Case31) (x : ℕ)
+    → x < 4294967296
+    → Stack31 (erase31 (argument31 c i32-source)) (erase-values31 (argument31 c (const-i32 x)))
+input31 signed31 x h = word-stack31 h empty-stack31
+input31 unsigned31 x h = word-stack31 h empty-stack31
+input31 test31 x h = word-stack31 h empty-stack31
+input31 equality31 x h = word-stack31 h empty-stack31
+input31 null-read31 x h = empty-stack31
+
+read-unique31 : {s t : List I31Value} {a b : Option (List I31Value)} {signed : Bool}
+    → I31Eval [ read31 signed ] s a
+    → I31Eval [ read31 signed ] t b
+    → s ≡ t
+    → a ≡ b
+read-unique31 (get31 done31) (get31 done31) e = cc
+read-unique31 (get31 done31) trap31 e = cc
+read-unique31 trap31 (get31 done31) e = cc
+read-unique31 trap31 trap31 e = refl
+
+unique31 : (c : Case31) (x : ℕ) {a b : Option (List I31Value)}
+    → I31Eval (select31 (instructions31 c)) (erase-values31 (argument31 c (const-i32 x))) a
+    → I31Eval (select31 (instructions31 c)) (erase-values31 (argument31 c (const-i32 x))) b
+    → a ≡ b
+unique31 signed31 x (make31 p) (make31 q) = read-unique31 p q refl
+unique31 unsigned31 x (make31 p) (make31 q) = read-unique31 p q refl
+unique31 test31 x (make31 (test-null31 done31)) (make31 (test-null31 done31)) = refl
+unique31 equality31 x (make31 (push-null31 (compare31 done31)))
+      (make31 (push-null31 (compare31 done31))) =
+    refl
+unique31 null-read31 x (push-null31 p) (push-null31 q) = read-unique31 p q refl
+
+abbrev selected-end31 : ℕ → ℕ → Option ℕ → Config
+selected-end31 x last none = faulted empty31
+selected-end31 x last (some y) = active (frame 1 [ 11 ] [ y ] [ x, last, 0, 0 ] []) [] empty31
+
+abbrev value-bits31 : I31Value → ℕ
+value-bits31 (word32 n) = n
+value-bits31 (ref31 r) = elim r [ none ↦ 0 | some n ↦ n + 1 ]
+
+input-bits31 : (c : Case31) (x : ℕ)
+    → map value-bits31 (erase-values31 (argument31 c (const-i32 x))) ≡ argument31 c x
+input-bits31 signed31 x = refl
+input-bits31 unsigned31 x = refl
+input-bits31 test31 x = refl
+input-bits31 equality31 x = refl
+input-bits31 null-read31 x = refl
+
+output-bits31 : (x last : ℕ) (result : Option ℕ)
+    → (elim (erase-out31 (source-result31 result)) as (λ _. Config) [
+      | none ↦ faulted empty31
+      | some s ↦ active (frame 1 [ 11 ] (map value-bits31 s) [ x, last, 0, 0 ] []) [] empty31
+    ])
+      ≡ selected-end31 x last result
+output-bits31 x last none = refl
+output-bits31 x last (some y) = refl
+
+abbrev pub SelectedRun31 : Case31 → ℕ → Type 0
+SelectedRun31 c x =
+    Emitted31 1 (select31 (instructions31 c)) [] (emitted-bytes31 c)
+    × Result31 [ word-type31 ] (erase-out31 (source-result31 (outcome31 c x)))
+    × (last : ℕ) × Run (mono31 (target-code31 c)) (10 * length (select31 (instructions31 c)))
+        (active
+          (frame 1 (code31 1 (select31 (instructions31 c)) [ 11 ]) (argument31 c x) [ x, 0, 0, 0 ]
+            [])
+          [] empty31)
+        (selected-end31 x last (outcome31 c x))
+
+selected-run31 : (c : Case31) (x : ℕ)
+    → x < 4294967296
+    → Valid31 (instructions31 c) (argument31 c i32-source) [ i32-source ]
+    → SourceEval31 (instructions31 c) (argument31 c (const-i32 x)) (source-result31 (outcome31 c x))
+    → SelectedRun31 c x
+selected-run31 c x h valid eval =
+    let emitted = emission31 c in
+    let (out, p, ok, last, run) =
+      i31-typed-run {m = mono31 (target-code31 c)} {r = 1} {tail = [ 11 ]} {args = [ x ]}
+        {rest = [ 0, 0 ]} {labels = []} {cs = []} {st = empty31} (erase-valid31 valid)
+        (input31 c x h) emitted omega 0 in
+    let same = unique31 c x p (erase-eval31 eval) in
+    (emitted, rw same at ok, last,
+      rw (emitted31-code emitted omega [ 11 ], same, input-bits31 c x,
+          output-bits31 x last (outcome31 c x))
+        at run)
+
+abbrev pub after-guard31 : List ℕ
+after-guard31 = [ 32, 1, 65, 1, 107, 65, 1, 116, 65, 1, 117, 11 ]
+
+abbrev pub trap-site31 : ℕ → Config
+trap-site31 x =
+    active (frame 1 (212 ∷ 26 ∷ 11 ∷ after-guard31) [ 0 ] [ x, 0, 0, 0 ] [ exit 0 after-guard31 0 ])
+      [] empty31
+
+pub record NullTrap31 (code : List ℕ) (x : ℕ) : Type 0 where
+  pub location : drop 9 code ≡ 212 ∷ 26 ∷ 11 ∷ after-guard31
+  pub binary-location : drop 43 (binary31 code) ≡ 212 ∷ 26 ∷ 11 ∷ after-guard31
+  pub prefix :
+      Run (mono31 code) 5 (active (frame 1 code [] [ x, 0, 0, 0 ] []) [] empty31) (trap-site31 x)
+  pub trap : Step (mono31 code) (trap-site31 x) (faulted empty31)
+
+pub null-trap31 : (x : ℕ) → NullTrap31 (target-code31 null-read31) x
+null-trap31 x = record {
+  location = refl;
+  binary-location = refl;
+  prefix = advance (plain (literal (positive omega omega λ _. omega))) (
+      advance (plain (tee-local (byte omega) omega)) (
+        advance (plain (unary-step eqz32)) (
+          advance (if-taken (guard31 {tail = after-guard31}) omega)
+            (advance (ref-null heap-func) halt))));
+  trap = null-fault;
+}
+
+finish-trap31 : {m : Module} {a b : Config} {k n : ℕ}
+    → Run m k a b
+    → Step m b (faulted empty31)
+    → k < n
+    → Run m n a (faulted empty31)
+finish-trap31 {n = zero} _ _ h = absurd omega
+finish-trap31 {n = suc n} halt trap h = advance trap halt
+finish-trap31 {n = suc n} (advance step rest) trap h = advance step (finish-trap31 rest trap omega)
+
+pub data Argument31 (x : ℕ) : List ℕ → List SourceType31 → List SourceValue31 → Type 0 where
+  unused31 : Argument31 x [] [] []
+  local-zero31 : Argument31 x [ 32, 0 ] [ i32-source ] [ const-i32 x ]
+
+pub data SourceCall31 (m : Module) (x : ℕ) (out : Option ℕ) : Type 0 where
+  call31 : {prefix : List ℕ} {is : List Instr31} {ts : List SourceType31} {s : List SourceValue31}
+      → Exported m.exports [ 102 ] 0
+      → Callee m 0 i31-signature (record { locals = []; code = prefix ++ (encode31 is ++ [ 11 ]) })
+      → Argument31 x prefix ts s
+      → Valid31 is ts [ i32-source ]
+      → SourceEval31 is s (source-result31 out)
+      → SourceCall31 m x out
+
+load-argument31 : (c : Case31) (x : ℕ)
+    → Argument31 x (prefix31 c) (argument31 c i32-source) (argument31 c (const-i32 x))
+load-argument31 signed31 _ = local-zero31
+load-argument31 unsigned31 _ = local-zero31
+load-argument31 test31 _ = local-zero31
+load-argument31 equality31 _ = local-zero31
+load-argument31 null-read31 _ = unused31
+
+pub record Model31 (c : Case31) (original target : List ℕ) : Type 0 where
+  pub source-bytes : original ≡ original31 c
+  pub source-module : Decodes original (original-module31 c)
+  pub source-call : (x : ℕ) → x < 4294967296 → SourceCall31 (original-module31 c) x (outcome31 c x)
+  pub source-typing : Valid31 (instructions31 c) (argument31 c i32-source) [ i32-source ]
+  pub source-eval : (x : ℕ)
+      → SourceEval31
+          (instructions31 c)
+          (argument31 c (const-i32 x))
+          (source-result31 (outcome31 c x))
+  pub source-example : (x : ℕ)
+      → Example31
+          (encode31 (instructions31 c))
+          (select31 (instructions31 c))
+          (erase31 (argument31 c i32-source))
+          (erase-values31 (argument31 c (const-i32 x)))
+          (erase-out31 (source-result31 (outcome31 c x)))
+  pub selected-run : (x : ℕ) → x < 4294967296 → SelectedRun31 c x
+  pub target-bytes : target ≡ target31 c
+  pub target-module : Decodes target (mono31 (target-code31 c))
+  pub target-valid : Valid (mono31 (target-code31 c))
+  pub initialized : Instantiated (mono31 (target-code31 c)) empty31
+  pub exported : Exported (mono31 (target-code31 c)).exports [ 102 ] 0
+  pub entry : Callee (mono31 (target-code31 c)) 0 i31-signature (i31-body (target-code31 c))
+  pub execution : (x : ℕ) → x < 4294967296 → Execution31 (target-code31 c) x (outcome31 c x)
+  pub null-trap : (x : ℕ) → outcome31 c x ≡ none → NullTrap31 (target-code31 c) x
+
+source-valid31 : (c : Case31) → Valid31 (instructions31 c) (argument31 c i32-source) [ i32-source ]
+source-valid31 signed31 = source-read31 true
+source-valid31 unsigned31 = source-read31 false
+source-valid31 test31 = source-test31
+source-valid31 equality31 = source-equal31
+source-valid31 null-read31 = source-trap31
+
+evaluate31 : (c : Case31) (x : ℕ)
+    → SourceEval31 (instructions31 c) (argument31 c (const-i32 x)) (source-result31 (outcome31 c x))
+evaluate31 signed31 x = wrap-source31 (get-source31 {x = x} finish-source31)
+evaluate31 unsigned31 x = wrap-source31 (get-source31 {x = x} finish-source31)
+evaluate31 test31 x = wrap-source31 (test-source31 finish-source31)
+evaluate31 equality31 x = wrap-source31 (null-source31 (equal-source31 finish-source31))
+evaluate31 null-read31 x = null-source31 trap-source31
+
+examples31 : (c : Case31) (x : ℕ)
+    → Example31
+        (encode31 (instructions31 c))
+        (select31 (instructions31 c))
+        (erase31 (argument31 c i32-source))
+        (erase-values31 (argument31 c (const-i32 x)))
+        (erase-out31 (source-result31 (outcome31 c x)))
+examples31 signed31 x = example-s31 x
+examples31 unsigned31 x = example-u31 x
+examples31 test31 x = example-test31 x
+examples31 equality31 x = example-equal31 x
+examples31 null-read31 _ = example-trap31
+
+fits31 : (c : Case31) → length (target-code31 c) ≤ 100
+fits31 signed31 = omega
+fits31 unsigned31 = omega
+fits31 test31 = omega
+fits31 equality31 = omega
+fits31 null-read31 = omega
+
+target-valid31 : (c : Case31) → Valid (mono31 (target-code31 c))
+target-valid31 signed31 = valid31-signed
+target-valid31 unsigned31 = valid31-unsigned
+target-valid31 test31 = valid31-is-null
+target-valid31 equality31 = valid31-equal
+target-valid31 null-read31 = valid31-null-read
+
+callee31 :
+    (c : Case31) → Callee (mono31 (target-code31 c)) 0 i31-signature (i31-body (target-code31 c))
+callee31 _ = callee {t = 0} refl refl refl
+
+execute31 : (c : Case31) (x : ℕ) → x < 4294967296 → Execution31 (target-code31 c) x (outcome31 c x)
+execute31 signed31 x h = i31-read-invocation empty31 x h here true (callee31 signed31)
+execute31 unsigned31 x h = i31-read-invocation empty31 x h here false (callee31 unsigned31)
+execute31 test31 x h = i31-is-null-invocation empty31 x h here (callee31 test31)
+execute31 equality31 x h = i31-equal-null-invocation empty31 x h here (callee31 equality31)
+execute31 null-read31 x h =
+    let evidence = null-trap31 x in finish-trap31 evidence.prefix evidence.trap omega
+
+trap-evidence31 : (c : Case31) (x : ℕ) → outcome31 c x ≡ none → NullTrap31 (target-code31 c) x
+trap-evidence31 signed31 x h = absurd cc
+trap-evidence31 unsigned31 x h = absurd cc
+trap-evidence31 test31 x h = absurd cc
+trap-evidence31 equality31 x h = absurd cc
+trap-evidence31 null-read31 x _ = null-trap31 x
+
+pub end-to-end31 : (c : Case31) → Model31 c (original31 c) (target31 c)
+end-to-end31 c = record {
+  source-bytes = refl;
+  source-module = original-decodes31 c;
+  source-call = λ x _.
+      call31 {prefix = prefix31 c} {is = instructions31 c} here (callee {t = 0} refl refl refl)
+        (load-argument31 c x) (source-valid31 c) (evaluate31 c x);
+  source-typing = source-valid31 c;
+  source-eval = evaluate31 c;
+  source-example = examples31 c;
+  selected-run = λ x h. selected-run31 c x h (source-valid31 c) (evaluate31 c x);
+  target-bytes = refl;
+  target-module = decode31 (target-code31 c) (fits31 c);
+  target-valid = target-valid31 c;
+  initialized = mono31-initialized (target-code31 c);
+  exported = here;
+  entry = callee31 c;
+  execution = execute31 c;
+  null-trap = trap-evidence31 c;
+}
+
+abbrev pub Related31 : List ℕ → List ℕ → Type 0
+Related31 original target = (c : Case31) × Model31 c original target
+
+pub related31 : (c : Case31) → Related31 (original31 c) (target31 c)
+related31 c = (c, end-to-end31 c)
+
+pub sign-bit31 :
+    Execution31 (target-code31 signed31) 1073741824 (some 3221225472)
+    × Execution31 (target-code31 unsigned31) 1073741824 (some 1073741824)
+sign-bit31 = ((end-to-end31 signed31).execution 1073741824 omega,
+    (end-to-end31 unsigned31).execution 1073741824 omega)

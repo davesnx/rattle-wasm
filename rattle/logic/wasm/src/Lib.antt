@@ -11,13 +11,25 @@ pub mod Module
 pub mod Machine
 pub mod Pair
 pub mod Memory
+pub mod I31
+pub mod CoreSyntax
+pub mod CoreText
+pub mod CoreBinary
+pub mod CoreTypes
 pub mod CoreValid
 pub mod CoreState
 pub mod CoreControl
 pub mod CoreStorage
+pub mod CoreScalar
+pub mod CoreVector
+pub mod CoreReferences
+pub mod CoreHeap
+pub mod CoreExceptions
 pub mod CoreImports
+pub mod CoreInstances
 pub mod CoreLimits
 pub mod CoreProgress
+pub mod CorePublic
 from Prim use ⊥
 from Prim.Native.Nat use suc, zero, ℕ
 from RattleWasm.Binary use

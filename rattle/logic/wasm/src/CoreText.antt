@@ -1,0 +1,97 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use ltb
+from native.Decide use dec_lt
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+pub data Decimal : Bool → ℕ → List ℕ → ℕ → Type 0 where
+  end : {n : ℕ} → Decimal true n [] n
+  digit : {ready : Bool} {n value d : ℕ} {tail : List ℕ}
+      → 48 ≤ d
+      → d < 58
+      → Decimal true (10 * n + (d - 48)) tail value
+      → Decimal ready n (d ∷ tail) value
+  separator :
+      {n value : ℕ} {tail : List ℕ} → Decimal false n tail value → Decimal true n (95 ∷ tail) value
+
+unfoldable pub decimal_body : ℕ → Bool → List ℕ → Option ℕ
+decimal_body n true [] = some n
+decimal_body n false [] = none
+decimal_body n ready (d ∷ tail) = cond (ltb d 48) none (
+    cond (ltb d 58) (decimal_body (10 * n + (d - 48)) true tail)
+      (cond (ltb d 95) none (cond (ltb d 96) (cond ready (decimal_body n false tail) none) none)))
+
+pub decimal-sound : {ready : Bool} {n value : ℕ} {input : List ℕ}
+    → Decimal ready n input value
+    → decimal_body n ready input ≡ some value
+unfolding decimal_body
+decimal-sound end = refl
+decimal-sound (digit low high rest) = grind (decimal-sound rest)
+decimal-sound (separator rest) = decimal-sound rest
+
+pub decimal-complete : (input : List ℕ) (ready : Bool) (n value : ℕ)
+    → decimal_body n ready input ≡ some value
+    → Decimal ready n input value
+unfolding decimal_body
+decimal-complete [] true n value ok = let e : value ≡ n = cc ok in rw e end
+decimal-complete [] false n value ok = absurd (cc ok)
+decimal-complete (d ∷ tail) ready n value ok = elim (dec_lt d 58) [
+  | yes upper ↦
+      digit (grind ok) upper (decimal-complete tail true (10 * n + (d - 48)) value (grind ok))
+  | no high ↦
+      let sep : d ≡ 95 = grind ok in
+      let allowed : ready ≡ true = grind ok in
+      rw (sep, allowed) (separator (decimal-complete tail false n value (grind ok)))
+]
+
+abbrev limit_decimal : ℕ → Option ℕ → Option ℕ
+limit_decimal bound none = none
+limit_decimal bound (some value) = cond (ltb value bound) (some value) none
+
+unfoldable pub unsigned_decimal : ℕ → List ℕ → Option ℕ
+unsigned_decimal limit input = limit_decimal limit (decimal_body 0 false input)
+
+pub decimal-bounded : {input : List ℕ} {value limit : ℕ}
+    → Decimal false 0 input value
+    → value < limit
+    → unsigned_decimal limit input ≡ some value
+unfolding unsigned_decimal
+decimal-bounded grammar bound = grind (decimal-sound grammar)
+
+bounded-result : (limit value : ℕ) (parsed : Option ℕ)
+    → limit_decimal limit parsed ≡ some value
+    → (parsed ≡ some value) × (value < limit)
+bounded-result limit value none ok = absurd (cc ok)
+bounded-result limit value (some n) ok = (grind ok, grind ok)
+
+pub bounded-decimal : (input : List ℕ) (value limit : ℕ)
+    → unsigned_decimal limit input ≡ some value
+    → Decimal false 0 input value × (value < limit)
+unfolding unsigned_decimal
+bounded-decimal input value limit ok =
+    let (found, small) = bounded-result limit value (decimal_body 0 false input) ok in
+    (decimal-complete input false 0 value found, small)
+
+pub max-u32-decimal :
+    unsigned_decimal 4294967296 [ 52, 95, 50, 57, 52, 95, 57, 54, 55, 95, 50, 57, 53 ]
+    ≡ some 4294967295
+unfolding unsigned_decimal decimal_body
+max-u32-decimal = refl
+
+pub doubled-separator-refused : unsigned_decimal 4294967296 [ 49, 95, 95, 48 ] ≡ none
+unfolding unsigned_decimal decimal_body
+doubled-separator-refused = refl
+
+pub trailing-separator-refused : unsigned_decimal 4294967296 [ 49, 95 ] ≡ none
+unfolding unsigned_decimal decimal_body
+trailing-separator-refused = refl
+
+pub overflow-u32-refused :
+    unsigned_decimal 4294967296 [ 52, 50, 57, 52, 57, 54, 55, 50, 57, 54 ] ≡ none
+unfolding unsigned_decimal decimal_body
+overflow-u32-refused = refl

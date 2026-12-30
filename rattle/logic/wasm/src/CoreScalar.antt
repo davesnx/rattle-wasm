@@ -1,0 +1,213 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim use ⊥
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌^◌
+from RattleIeee.Round use minus
+from RattleIntegers.Integer use modulo, ℤ, ◌*ℤ◌, ◌-ℤ◌, ◌/ℤ◌
+from RattleWasm.Execution use Transition, binary-step, binary-trap, running, trapped
+from RattleWasm.Numeric use binary-traps, division-value, divs32, divs64, rems32, rems64
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev core-signed : ℕ → ℕ → ℤ
+core-signed width bits = minus bits (cond (ltb bits (2 ^ (width - 1))) 0 (2 ^ width))
+
+abbrev core-signed-value : ℕ → Bool → ℕ → ℕ → ℕ
+core-signed-value width remainder x y =
+    let a = core-signed width x in
+    let b = core-signed width y in modulo (cond remainder (a -ℤ b *ℤ (a /ℤ b)) (a /ℤ b)) (2 ^ width)
+
+pub data CoreDivision : ℕ → ℕ → ℕ → Option ℕ → Type 0 where
+  signed32-div-zero : {x y : ℕ} → y ≡ 0 → CoreDivision 109 x y none
+  signed32-rem-zero : {x y : ℕ} → y ≡ 0 → CoreDivision 111 x y none
+  signed64-div-zero : {x y : ℕ} → y ≡ 0 → CoreDivision 127 x y none
+  signed64-rem-zero : {x y : ℕ} → y ≡ 0 → CoreDivision 129 x y none
+  signed32-overflow : {x y : ℕ} → x ≡ 2 ^ 31 → y ≡ 2 ^ 32 - 1 → CoreDivision 109 x y none
+  signed64-overflow : {x y : ℕ} → x ≡ 2 ^ 63 → y ≡ 2 ^ 64 - 1 → CoreDivision 127 x y none
+  signed32-quot : {x y : ℕ}
+      → 0 < y
+      → x < 2 ^ 32
+      → y < 2 ^ 32
+      → (x ≡ 2 ^ 31 → y ≡ 2 ^ 32 - 1 → ⊥)
+      → CoreDivision 109 x y (some (core-signed-value 32 false x y))
+  signed32-rest : {x y : ℕ}
+      → 0 < y
+      → x < 2 ^ 32
+      → y < 2 ^ 32
+      → CoreDivision 111 x y (some (core-signed-value 32 true x y))
+  signed64-quot : {x y : ℕ}
+      → 0 < y
+      → x < 2 ^ 64
+      → y < 2 ^ 64
+      → (x ≡ 2 ^ 63 → y ≡ 2 ^ 64 - 1 → ⊥)
+      → CoreDivision 127 x y (some (core-signed-value 64 false x y))
+  signed64-rest : {x y : ℕ}
+      → 0 < y
+      → x < 2 ^ 64
+      → y < 2 ^ 64
+      → CoreDivision 129 x y (some (core-signed-value 64 true x y))
+
+pub signed32-div-value : (x y z : ℕ)
+    → x < 2 ^ 32
+    → y < 2 ^ 32
+    → (RattleWasm.Numeric.signed-div 32 false x y ≡ some z)
+    → CoreDivision 109 x y (some z)
+signed32-div-value x y z bx by e =
+    rw (division-value 32 false x y z omega bx by e)
+      (signed32-quot (grind e) bx by λ a b. absurd (grind (e, a, b)))
+
+pub signed32-rem-value : (x y z : ℕ)
+    → x < 2 ^ 32
+    → y < 2 ^ 32
+    → (RattleWasm.Numeric.signed-div 32 true x y ≡ some z)
+    → CoreDivision 111 x y (some z)
+signed32-rem-value x y z bx by e =
+    rw (division-value 32 true x y z omega bx by e) (signed32-rest (grind e) bx by)
+
+pub signed64-div-value : (x y z : ℕ)
+    → x < 2 ^ 64
+    → y < 2 ^ 64
+    → (RattleWasm.Numeric.signed-div 64 false x y ≡ some z)
+    → CoreDivision 127 x y (some z)
+signed64-div-value x y z bx by e =
+    rw (division-value 64 false x y z omega bx by e)
+      (signed64-quot (grind e) bx by λ a b. absurd (grind (e, a, b)))
+
+pub signed64-rem-value : (x y z : ℕ)
+    → x < 2 ^ 64
+    → y < 2 ^ 64
+    → (RattleWasm.Numeric.signed-div 64 true x y ≡ some z)
+    → CoreDivision 129 x y (some z)
+signed64-rem-value x y z bx by e =
+    rw (division-value 64 true x y z omega bx by e) (signed64-rest (grind e) bx by)
+
+pub signed32-div-trap :
+    (x y : ℕ) → RattleWasm.Numeric.signed-div 32 false x y ≡ none → CoreDivision 109 x y none
+signed32-div-trap x y e =
+    let h : (y ≡ 0) ⊎ ((x ≡ 2 ^ 31) × (y ≡ 2 ^ 32 - 1)) = grind ((binary-traps divs32 x y).0 e) in
+    elim h [
+      | inl zero ↦ signed32-div-zero zero
+      | inr overflow ↦ signed32-overflow overflow.0 overflow.1
+    ]
+
+pub signed32-rem-trap :
+    (x y : ℕ) → RattleWasm.Numeric.signed-div 32 true x y ≡ none → CoreDivision 111 x y none
+signed32-rem-trap x y e = signed32-rem-zero (grind ((binary-traps rems32 x y).0 e))
+
+pub signed64-div-trap :
+    (x y : ℕ) → RattleWasm.Numeric.signed-div 64 false x y ≡ none → CoreDivision 127 x y none
+signed64-div-trap x y e =
+    let h : (y ≡ 0) ⊎ ((x ≡ 2 ^ 63) × (y ≡ 2 ^ 64 - 1)) = grind ((binary-traps divs64 x y).0 e) in
+    elim h [
+      | inl zero ↦ signed64-div-zero zero
+      | inr overflow ↦ signed64-overflow overflow.0 overflow.1
+    ]
+
+pub signed64-rem-trap :
+    (x y : ℕ) → RattleWasm.Numeric.signed-div 64 true x y ≡ none → CoreDivision 129 x y none
+signed64-rem-trap x y e = signed64-rem-zero (grind ((binary-traps rems64 x y).0 e))
+
+pub signed32-div-step : {rest stack locals : List ℕ} (x y z : ℕ)
+    → x < 2 ^ 32
+    → y < 2 ^ 32
+    → RattleWasm.Numeric.signed-div 32 false x y ≡ some z
+    → Transition (running (109 ∷ rest) (y ∷ x ∷ stack) locals) (running rest (z ∷ stack) locals)
+      × CoreDivision 109 x y (some z)
+signed32-div-step x y z bx by e = (binary-step divs32 e, signed32-div-value x y z bx by e)
+
+pub signed32-rem-step : {rest stack locals : List ℕ} (x y z : ℕ)
+    → x < 2 ^ 32
+    → y < 2 ^ 32
+    → RattleWasm.Numeric.signed-div 32 true x y ≡ some z
+    → Transition (running (111 ∷ rest) (y ∷ x ∷ stack) locals) (running rest (z ∷ stack) locals)
+      × CoreDivision 111 x y (some z)
+signed32-rem-step x y z bx by e = (binary-step rems32 e, signed32-rem-value x y z bx by e)
+
+pub signed64-div-step : {rest stack locals : List ℕ} (x y z : ℕ)
+    → x < 2 ^ 64
+    → y < 2 ^ 64
+    → RattleWasm.Numeric.signed-div 64 false x y ≡ some z
+    → Transition (running (127 ∷ rest) (y ∷ x ∷ stack) locals) (running rest (z ∷ stack) locals)
+      × CoreDivision 127 x y (some z)
+signed64-div-step x y z bx by e = (binary-step divs64 e, signed64-div-value x y z bx by e)
+
+pub signed64-rem-step : {rest stack locals : List ℕ} (x y z : ℕ)
+    → x < 2 ^ 64
+    → y < 2 ^ 64
+    → RattleWasm.Numeric.signed-div 64 true x y ≡ some z
+    → Transition (running (129 ∷ rest) (y ∷ x ∷ stack) locals) (running rest (z ∷ stack) locals)
+      × CoreDivision 129 x y (some z)
+signed64-rem-step x y z bx by e = (binary-step rems64 e, signed64-rem-value x y z bx by e)
+
+pub signed32-div-fault : {rest stack locals : List ℕ} (x y : ℕ)
+    → RattleWasm.Numeric.signed-div 32 false x y ≡ none
+    → Transition (running (109 ∷ rest) (y ∷ x ∷ stack) locals) trapped × CoreDivision 109 x y none
+signed32-div-fault x y e = (binary-trap divs32 e, signed32-div-trap x y e)
+
+pub signed32-rem-fault : {rest stack locals : List ℕ} (x y : ℕ)
+    → RattleWasm.Numeric.signed-div 32 true x y ≡ none
+    → Transition (running (111 ∷ rest) (y ∷ x ∷ stack) locals) trapped × CoreDivision 111 x y none
+signed32-rem-fault x y e = (binary-trap rems32 e, signed32-rem-trap x y e)
+
+pub signed64-div-fault : {rest stack locals : List ℕ} (x y : ℕ)
+    → RattleWasm.Numeric.signed-div 64 false x y ≡ none
+    → Transition (running (127 ∷ rest) (y ∷ x ∷ stack) locals) trapped × CoreDivision 127 x y none
+signed64-div-fault x y e = (binary-trap divs64 e, signed64-div-trap x y e)
+
+pub signed64-rem-fault : {rest stack locals : List ℕ} (x y : ℕ)
+    → RattleWasm.Numeric.signed-div 64 true x y ≡ none
+    → Transition (running (129 ∷ rest) (y ∷ x ∷ stack) locals) trapped × CoreDivision 129 x y none
+signed64-rem-fault x y e = (binary-trap rems64 e, signed64-rem-trap x y e)
+
+pub signed32-div-total : (x y : ℕ)
+    → x < 2 ^ 32
+    → y < 2 ^ 32
+    → CoreDivision 109 x y (RattleWasm.Numeric.signed-div 32 false x y)
+signed32-div-total x y bx by = go (RattleWasm.Numeric.signed-div 32 false x y) refl
+  where
+    go : (out : Option ℕ)
+        → RattleWasm.Numeric.signed-div 32 false x y ≡ out
+        → CoreDivision 109 x y out
+    go none e = signed32-div-trap x y e
+    go (some z) e = signed32-div-value x y z bx by e
+
+pub signed32-rem-total : (x y : ℕ)
+    → x < 2 ^ 32
+    → y < 2 ^ 32
+    → CoreDivision 111 x y (RattleWasm.Numeric.signed-div 32 true x y)
+signed32-rem-total x y bx by = go (RattleWasm.Numeric.signed-div 32 true x y) refl
+  where
+    go : (out : Option ℕ)
+        → RattleWasm.Numeric.signed-div 32 true x y ≡ out
+        → CoreDivision 111 x y out
+    go none e = signed32-rem-trap x y e
+    go (some z) e = signed32-rem-value x y z bx by e
+
+pub signed64-div-total : (x y : ℕ)
+    → x < 2 ^ 64
+    → y < 2 ^ 64
+    → CoreDivision 127 x y (RattleWasm.Numeric.signed-div 64 false x y)
+signed64-div-total x y bx by = go (RattleWasm.Numeric.signed-div 64 false x y) refl
+  where
+    go : (out : Option ℕ)
+        → RattleWasm.Numeric.signed-div 64 false x y ≡ out
+        → CoreDivision 127 x y out
+    go none e = signed64-div-trap x y e
+    go (some z) e = signed64-div-value x y z bx by e
+
+pub signed64-rem-total : (x y : ℕ)
+    → x < 2 ^ 64
+    → y < 2 ^ 64
+    → CoreDivision 129 x y (RattleWasm.Numeric.signed-div 64 true x y)
+signed64-rem-total x y bx by = go (RattleWasm.Numeric.signed-div 64 true x y) refl
+  where
+    go : (out : Option ℕ)
+        → RattleWasm.Numeric.signed-div 64 true x y ≡ out
+        → CoreDivision 129 x y out
+    go none e = signed64-rem-trap x y e
+    go (some z) e = signed64-rem-value x y z bx by e
