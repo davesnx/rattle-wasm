@@ -291,7 +291,7 @@ pub(super) fn certificate(sources: &[&Source], bytes: &[u8]) -> Result<String, S
     let Some((left, right, field)) = quote(sources, exported(sources, "tree")?) else {
         return Err(String::from("error: unsupported managed tree MIR"));
     };
-    if bytes.len() != 494 {
+    if bytes.len() != 488 {
         return Err(String::from("error: unexpected managed tree module length"));
     }
     let side = if field == 0 { "left" } else { "right" };

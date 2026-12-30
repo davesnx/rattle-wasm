@@ -136,6 +136,10 @@ impl u32 {
         wrapping_mul(self, other)
     }
 
+    pub fn wrapping_add(self, other: u32) -> u32 {
+        wrapping_add(self, other)
+    }
+
     pub fn wrapping_sub(self, other: u32) -> u32 {
         wrapping_sub(self, other)
     }
