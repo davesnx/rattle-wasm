@@ -71,7 +71,7 @@ The managed emitter limits a type to 64 nested levels and 1,024 nodes after expa
 
 For the [tree fixture](../tests/wasm-gc-tree.rt), repeat the one-shot `wasm-gc` build with `--wasm-export tree --wasm-tree-candidate tree.wasm --output tree.cert`. This writes AnTT source. Generating the file does not check the proof. The [qualification test](../tests/wasm-gc-qualification.test.mjs) installs it as `src/Lib.antt` in a temporary project and runs `antt check --no-cache`.
 
-The compiler recognizes the fixture's packed MIR, including both helper calls, and extracts two initial values from 0 through 63 and the borrowed child index. AnTT checks all 494 candidate bytes against the [instruction templates](../compiler/backend/wasm/gc/src/Tree.antt) and proves that the selected live field retains its value under the modeled heap relocation.
+The compiler recognizes the fixture's packed MIR, including both helper calls, and extracts two initial values from 0 through 63 and the borrowed child index. AnTT checks all 488 candidate bytes against the [instruction templates](../compiler/backend/wasm/gc/src/Tree.antt) and proves that the selected live field retains its value under the modeled heap relocation.
 
 The [execution proof](../compiler/backend/wasm/gc/src/Execution.antt) compares the final root, saved copy and outcome with the recognized MIR for every `u32` input. It reads operands at fixed offsets for the two trees, the calls to `edit` and `set`, the field write and the returns. The outcome distinguishes a return from overflow at either addition. The model treats a nonzero high word of the widened sum as overflow.
 
@@ -101,7 +101,9 @@ const value = trees.read(tree);
 const result = trees.release(tree);
 ```
 
-`edit` accepts a `u32` or a synchronous callback returning one. During the callback, reads, edits and releases of the same handle throw `TypeError`. Other handles remain available. If the callback throws or returns an invalid value, the binding skips the edit and unlocks the handle. Any effects of `object_read` remain.
+`edit` accepts a `u32` or a synchronous callback returning one. During the callback, all operations on the same handle throw `TypeError`. Other handles remain available. If the callback throws or returns an invalid value, the binding skips the edit and unlocks the handle. Any effects of `object_read` remain.
+
+To run several edits in one Wasm call, also export `object_batch(Box<Tree>, u32, u32) -> (Box<Tree>, u32)` with `--wasm-export object_batch`. This adds `trees.batch(tree, seed, count)` to the binding. The binding validates both numbers as `u32` before transferring ownership, retains the returned owner and returns the unsigned result. The Rattle function defines the edits, the result and what happens at zero iterations. The call is synchronous. Limit `count` when accepting untrusted inputs.
 
 Call `release` once to run Rattle cleanup. Losing the handle does not run `Drop`. A Wasm trap invalidates the affected handle without retrying cleanup. Released, trapped, forged and foreign handles throw `TypeError` on subsequent access.
 

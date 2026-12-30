@@ -183,6 +183,14 @@ fn emit(
     }
 
     let mut candidates = HashMap::new();
+    let mut projections = HashSet::new();
+    if managed {
+        for (&id, named) in &functions {
+            if !forbidden.contains(&id) && gc::projects_box(named.item().get()) {
+                projections.insert(id);
+            }
+        }
+    }
     let optimize = matches!(args.level(), Level::O3);
     if optimize {
         for (&id, named) in &functions {
@@ -277,6 +285,7 @@ fn emit(
             &mut next,
             optimize && !use_gc,
             &candidates,
+            &projections,
             None,
             use_gc,
             &mut structures,
@@ -991,6 +1000,7 @@ fn encode<'a>(
     next: &mut Reachable,
     optimize: bool,
     candidates: &HashMap<ItemId, (&PackedFunction, usize)>,
+    projections: &HashSet<ItemId>,
     inline: Option<(usize, &mut Vec<u8>, &[ranges::Range])>,
     managed: bool,
     structures: &mut Vec<Vec<u8>>,
@@ -1192,9 +1202,6 @@ fn encode<'a>(
         initialized: Some(initialized),
     };
     variables.extend_from_slice(&[0x7f, 0x7e]);
-    if managed {
-        variables.push(0x6d);
-    }
     let mut out = Vec::new();
     let nested = inline.is_some();
     let mut inputs: &[ranges::Range] = &[];
@@ -1248,6 +1255,12 @@ fn encode<'a>(
         if budget > 0 { Some(&mut calls) } else { None },
     );
     let mut operations = 0usize;
+    let promoted = if managed {
+        gc::local_owner(&types, body.clone(), parameter_count, projections)
+    } else {
+        None
+    };
+    let owner = promoted.map(|(slot, _)| Operand::Copy(slot));
     let mut walk = Walk::new(body);
     let mut destinations = Vec::new();
     let mut depth = 0usize;
@@ -1359,9 +1372,22 @@ fn encode<'a>(
                 String::from("managed references have no byte address"),
             ),
             Statement::WithStorage(local, ty, body) if managed => {
-                gc::allocate(&mut out, &types, ty, structures)?;
-                locals.assign(&mut out, local)?;
+                if owner != Some(Operand::Copy(local)) {
+                    gc::allocate(&mut out, &types, ty, structures)?;
+                    locals.assign(&mut out, local)?;
+                }
                 walk.enter(body, Frame::Storage(0));
+            }
+            Statement::Store(place, value) if owner == Some(place.pointer) => {
+                let Operand::Copy(slot) = place.pointer else {
+                    return Err(String::from("invalid managed owner local"));
+                };
+                operand(&mut out, &locals, value)?;
+                locals.assign(&mut out, slot)?;
+            }
+            Statement::Assign(local, Rvalue::Load(place)) if owner == Some(place.pointer) => {
+                operand(&mut out, &locals, place.pointer)?;
+                locals.assign(&mut out, local)?;
             }
             Statement::Store(place, value) if managed => {
                 gc::access(
@@ -1591,22 +1617,23 @@ fn encode<'a>(
                 locals.assign(&mut out, local)?;
             }
             Statement::Assign(local, Rvalue::Construct(ty, variant, fields)) if managed => {
-                gc::construct(
-                    &mut out,
-                    &types,
-                    &locals,
-                    ty,
-                    variant,
-                    fields,
-                    structures,
-                    scratch.saturating_add(1),
-                )?;
+                gc::construct(&mut out, &types, &locals, ty, variant, fields, structures)?;
                 locals.assign(&mut out, local)?;
             }
             Statement::Assign(local, value) => {
                 expression(
                     &mut out, value, &types, &locals, scratch, managed, structures,
                 )?;
+                locals.assign(&mut out, local)?;
+            }
+            Statement::Call(local, FunctionRef::Function(id, _), mut args)
+                if projections.contains(&id)
+                    && let Some((_, ty)) = promoted => {
+                let arg = args
+                    .next()
+                    .ok_or_else(|| String::from("missing owner borrow"))?;
+                operand(&mut out, &locals, arg)?;
+                gc::cast_owner(&mut out, &types, ty, structures)?;
                 locals.assign(&mut out, local)?;
             }
             Statement::Call(local, FunctionRef::Function(id, terms), arguments) => {
@@ -1647,6 +1674,7 @@ fn encode<'a>(
                             next,
                             optimize,
                             candidates,
+                            projections,
                             Some((offset, &mut variables, facts)),
                             managed,
                             structures,

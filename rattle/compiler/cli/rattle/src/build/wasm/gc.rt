@@ -4,8 +4,135 @@
 use super::{
     ItemId, Locals, Types, constant, get, operand, scalar, signed_leb, unsigned, wasm_type,
 };
-use mir::{Declaration, Operand, Place, Projection, Term, Ty};
+use mir::{
+    Declaration, FunctionRef, GenericArg, Operand, Place, Projection, Rvalue, Statement, Term, Ty,
+};
+use std::collections::HashSet;
 use std::marker::Model;
+
+#[never_panics]
+pub(super) fn projects_box(mut f: mir::Function<'_>) -> bool {
+    let Some(Statement::Assign(1, Rvalue::AddressOf(mut place))) = f.body.next() else {
+        return false;
+    };
+    let Some(Term::Named(id, mut args)) = f.generics.terms.next() else {
+        return false;
+    };
+    matches!(f.entry, mir::Entry::Start)
+        && f.generics.parameter_count == 1
+        && f.parameters.len() == 1
+        && f.parameters.next() == Some(Ty::NonNull)
+        && f.result == Ty::NonNull
+        && id == ItemId::root("alloc").child("boxed").child("Box")
+        && args.len() == 1
+        && args.next() == Some(0)
+        && place.pointer == Operand::Copy(0)
+        && place.ty == Ty::Term(1)
+        && place.projections.len() == 1
+        && place.projections.next() == Some(Projection::Field(0, 0))
+        && matches!(f.body.next(), Some(Statement::Return(Operand::Copy(1))))
+        && f.body.is_empty()
+}
+
+#[never_panics]
+pub(super) fn local_owner(
+    types: &Types<'_>,
+    mut outer: mir::Body<'_>,
+    parameters: usize,
+    projections: &HashSet<ItemId>,
+) -> Option<(u32, Ty)> {
+    let Statement::WithStorage(slot, ty, mut body) = outer.next()? else {
+        return None;
+    };
+    let Ty::Term(index) = ty else {
+        return None;
+    };
+    let Term::Named(_, args) = types.terms.get(index as usize)? else {
+        return None;
+    };
+    if !outer.is_empty() || boxed_type(types, ty).is_none() {
+        return None;
+    }
+    let target = args.clone().next()?;
+    let root = Operand::Copy(slot);
+    let Statement::Store(init, value) = body.next()? else {
+        return None;
+    };
+    if init.pointer != root || init.ty != ty || init.projections.len() != 0 {
+        return None;
+    }
+    let mut refs = HashSet::new();
+    for stmt in mir::AllStatements::new(body.clone()) {
+        if let Statement::Assign(local, Rvalue::AddressOf(p)) = stmt {
+            if p.pointer != root
+                || p.ty != ty
+                || p.projections.len() != 0
+                || local == slot
+                || (local as usize) < parameters
+            {
+                return None;
+            }
+            refs.insert(local);
+        }
+    }
+    let safe = |op| !matches!(op, Operand::Copy(n) if n == slot || refs.contains(&n));
+    if !safe(value) || refs.is_empty() {
+        return None;
+    }
+    for stmt in mir::AllStatements::new(body) {
+        match stmt {
+            Statement::Assign(_, Rvalue::AddressOf(_)) => {}
+            Statement::Call(dst, FunctionRef::Function(id, mut terms), mut args) => {
+                if !safe(Operand::Copy(dst))
+                    || args.len() != 1
+                    || !matches!(args.next()?, Operand::Copy(n) if refs.contains(&n))
+                    || terms.len() != 1
+                    || terms.next()? != GenericArg::Known(target)
+                    || !projections.contains(&id)
+                {
+                    return None;
+                }
+            }
+            Statement::Assign(dst, Rvalue::Load(mut p)) if safe(Operand::Copy(dst)) => {
+                if !(p.pointer == root && p.ty == ty && p.projections.len() == 0
+                    || safe(p.pointer) && p.projections.all(|x| matches!(x, Projection::Field(..))))
+                {
+                    return None;
+                }
+            }
+            Statement::Store(mut p, v) if safe(v) && safe(p.pointer) => {
+                if !p.projections.all(|x| matches!(x, Projection::Field(..))) {
+                    return None;
+                }
+            }
+            Statement::Assign(dst, Rvalue::Construct(_, _, mut fields))
+                if safe(Operand::Copy(dst)) => {
+                if !fields.all(safe) {
+                    return None;
+                }
+            }
+            Statement::Assign(dst, Rvalue::Binary(_, _, a, b))
+                if safe(Operand::Copy(dst)) && safe(a) && safe(b) => {}
+            Statement::Cond(v, ..) | Statement::Return(v) if safe(v) => {}
+            _ => return None,
+        }
+    }
+    Some((slot, ty))
+}
+
+#[never_panics]
+pub(super) fn cast_owner(
+    out: &mut Vec<u8>,
+    types: &Types<'_>,
+    ty: Ty,
+    structures: &mut Vec<Vec<u8>>,
+) -> Result<(), String> {
+    let Shape::Owned(inner) = storage(types, ty)? else {
+        return Err(String::from("invalid managed owner"));
+    };
+    cast(out, inner.define(structures, None)?)?;
+    Ok(())
+}
 
 #[never_panics]
 fn boxed_type(types: &Types<'_>, ty: Ty) -> Option<ItemId> {
@@ -38,13 +165,16 @@ pub(super) fn object_export(
         if params.len() != 1 || params.next() != Some(word) {
             return Err(invalid());
         }
-    } else if matches!(name, "object_read" | "object_edit" | "object_release") {
+    } else if matches!(name, "object_read" | "object_edit" | "object_release" | "object_batch") {
         let id = boxed_type(types, params.next().ok_or_else(invalid)?).ok_or_else(invalid)?;
         if payload.is_some() && *payload != Some(id) {
             return Err(invalid());
         }
         *payload = Some(id);
-        if name == "object_edit" && params.next() != Some(word) || params.len() != 0 {
+        if matches!(name, "object_edit" | "object_batch") && params.next() != Some(word)
+            || name == "object_batch" && params.next() != Some(word)
+            || params.len() != 0
+        {
             return Err(invalid());
         }
         if name == "object_release" {
@@ -56,7 +186,7 @@ pub(super) fn object_export(
     } else {
         return Ok(false);
     }
-    let owner = if name == "object_read" {
+    let owner = if matches!(name, "object_read" | "object_batch") {
         let Ty::Term(index) = result else {
             return Err(invalid());
         };
@@ -251,7 +381,19 @@ impl Shape {
     fn define(
         &self,
         structures: &mut Vec<Vec<u8>>,
+        init: Option<&mut Vec<u8>>,
+    ) -> Result<usize, String> {
+        let mut word = 0usize;
+        self.build(structures, init, None, &mut word)
+    }
+
+    #[never_panics]
+    fn build(
+        &self,
+        structures: &mut Vec<Vec<u8>>,
         mut init: Option<&mut Vec<u8>>,
+        source: Option<(&Locals, Operand)>,
+        word: &mut usize,
     ) -> Result<usize, String> {
         let mut definition = vec![0x5f];
         match self {
@@ -262,14 +404,14 @@ impl Shape {
                 definition = array_type(index)?;
                 if let Some(out) = init.as_deref_mut() {
                     for _ in 0..*n {
-                        child.define(structures, Some(out))?;
+                        child.build(structures, Some(out), source, word)?;
                     }
                 }
             }
             Shape::Record(children) | Shape::Enum(children) => {
                 unsigned(&mut definition, children.len())?;
                 for child in children {
-                    let index = child.define(structures, init.as_deref_mut())?;
+                    let index = child.build(structures, init.as_deref_mut(), source, word)?;
                     definition.push(0x64);
                     signed_leb(&mut definition, checked_index(index)? as i64);
                     definition.push(0);
@@ -278,12 +420,18 @@ impl Shape {
         }
         let index = intern(structures, definition);
         if let Some(out) = init {
+            if let Some((locals, value)) = source
+                && matches!(self, Shape::Cell(_) | Shape::Owned(_))
+            {
+                source_word(out, locals, value, *word)?;
+                *word = word.saturating_add(1);
+            }
             out.extend_from_slice(&[
                 0xfb,
                 match self {
                     Shape::Array(..) => 8,
                     Shape::Record(_) | Shape::Enum(_) => 0,
-                    Shape::Cell(_) | Shape::Owned(_) => 1,
+                    Shape::Cell(_) | Shape::Owned(_) => if source.is_some() { 0 } else { 1 },
                 },
             ]);
             unsigned(out, index)?;
@@ -358,7 +506,6 @@ pub(super) fn construct(
     variant: u32,
     mut fields: mir::List<'_, Operand>,
     structures: &mut Vec<Vec<u8>>,
-    temporary: usize,
 ) -> Result<(), String> {
     let shape = storage(types, ty)?;
     if let Shape::Owned(inner) = &shape {
@@ -368,22 +515,9 @@ pub(super) fn construct(
         let value = fields
             .next()
             .ok_or_else(|| String::from("missing managed box value"))?;
-        let index = inner.define(structures, Some(out))?;
-        out.push(0x22);
-        unsigned(out, temporary)?;
-        let mut path = Vec::new();
-        get(&mut path, temporary)?;
-        cast(&mut path, index)?;
         let mut word = 0usize;
-        return transfer(
-            out,
-            locals,
-            inner,
-            Access::Store(value),
-            structures,
-            &mut path,
-            &mut word,
-        );
+        inner.build(structures, Some(out), Some((locals, value)), &mut word)?;
+        return Ok(());
     }
     let Shape::Enum(children) = &shape else {
         if variant != 0 {
@@ -571,6 +705,9 @@ pub(super) fn access(
     structures: &mut Vec<Vec<u8>>,
 ) -> Result<(), String> {
     let root = storage(types, place.ty)?;
+    if matches!(operation, Access::Borrow) && place.projections.len() == 0 {
+        return operand(out, locals, place.pointer);
+    }
     let mut current = &root;
     let mut path = Vec::new();
     let index = root.define(structures, None)?;
@@ -581,9 +718,6 @@ pub(super) fn access(
                 return Err(String::from("unsupported managed slice projection"));
             }
             return element(out, locals, place.pointer, Some(i), index, structures);
-        }
-        if matches!(operation, Access::Borrow) && place.projections.len() == 0 {
-            return operand(out, locals, place.pointer);
         }
         element(&mut path, locals, place.pointer, None, index, structures)?;
     } else {
@@ -662,6 +796,25 @@ fn tag(
 }
 
 #[never_panics]
+fn source_word(
+    out: &mut Vec<u8>,
+    locals: &Locals,
+    value: Operand,
+    word: usize,
+) -> Result<(), String> {
+    if let Operand::Copy(local) = value {
+        let (start, end) = locals.read(local)?;
+        let slot = start.saturating_add(word);
+        if slot >= end {
+            return Err(String::from("managed store exceeds source"));
+        }
+        get(out, slot)
+    } else {
+        operand(out, locals, value)
+    }
+}
+
+#[never_panics]
 fn transfer(
     out: &mut Vec<u8>,
     locals: &Locals,
@@ -694,16 +847,7 @@ fn transfer(
         Shape::Cell(_) | Shape::Owned(_) => {
             out.extend_from_slice(path);
             if let Access::Store(value) = operation {
-                if let Operand::Copy(local) = value {
-                    let (start, end) = locals.read(local)?;
-                    let slot = start.saturating_add(*word);
-                    if slot >= end {
-                        return Err(String::from("managed store exceeds source"));
-                    }
-                    get(out, slot)?;
-                } else {
-                    operand(out, locals, value)?;
-                }
+                source_word(out, locals, value, *word)?;
                 out.extend_from_slice(&[0xfb, 5]);
                 unsigned(out, index)?;
                 out.push(0);

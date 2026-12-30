@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 export function bindObjects(module) {
-    const { object_create, object_read, object_edit, object_release } =
+    const { object_create, object_read, object_edit, object_release, object_batch } =
         new WebAssembly.Instance(module).exports;
     if (![object_create, object_read, object_edit, object_release].every(fn => typeof fn === "function")) {
         throw new TypeError("missing managed object exports");
@@ -29,15 +29,22 @@ export function bindObjects(module) {
         }
     }
 
-    function read(entry) {
+    function take(entry) {
         const owner = entry.owner;
         entry.owner = null;
-        const result = object_read(owner);
+        return owner;
+    }
+
+    function restore(entry, result) {
         entry.owner = result[0];
         return result[1] >>> 0;
     }
 
-    return Object.freeze({
+    function read(entry) {
+        return restore(entry, object_read(take(entry)));
+    }
+
+    const api = {
         create(value) {
             const handle = Object.freeze(Object.create(null));
             owners.set(handle, { owner: object_create(word(value)), busy: false });
@@ -49,17 +56,19 @@ export function bindObjects(module) {
         edit(handle, value) {
             exclusive(handle, entry => {
                 const next = word(typeof value === "function" ? value(read(entry)) : value);
-                const owner = entry.owner;
-                entry.owner = null;
-                entry.owner = object_edit(owner, next);
+                entry.owner = object_edit(take(entry), next);
             });
         },
         release(handle) {
-            return exclusive(handle, entry => {
-                const owner = entry.owner;
-                entry.owner = null;
-                return object_release(owner) >>> 0;
-            });
+            return exclusive(handle, entry => object_release(take(entry)) >>> 0);
         },
-    });
+    };
+    if (typeof object_batch === "function") {
+        api.batch = (handle, seed, count) => exclusive(handle, entry => {
+            word(seed);
+            word(count);
+            return restore(entry, object_batch(take(entry), seed, count));
+        });
+    }
+    return Object.freeze(api);
 }
