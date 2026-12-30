@@ -837,15 +837,9 @@ impl<'a> Reader<'a> {
         let bytes = self.bytes;
         match self.byte()? {
             0x40 => Ok(Annotation::Inline(None)),
-            0x7b..=0x7f | 0x70 | 0x6f | 0x63 => {
+            0x63 | 0x64 | 0x69..=0x74 | 0x7b..=0x7f => {
                 self.bytes = bytes;
-                let Ok(ty) = self.value_type() else {
-                    return Err(Error {
-                        kind: Kind::Malformed,
-                        offset,
-                    });
-                };
-                Ok(Annotation::Inline(Some(ty)))
+                Ok(Annotation::Inline(Some(self.value_type()?)))
             }
             _ => {
                 self.bytes = bytes;

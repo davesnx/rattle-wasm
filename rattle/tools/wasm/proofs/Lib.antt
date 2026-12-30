@@ -230,7 +230,7 @@ from Rattle.wasm.crate.needs use
     binary-impl-Reader-a-memory_op-returns-then-opcode-ge54-clause-complete-goal,
     binary-impl-Reader-a-memory_op-returns-clause-complete-goal,
     binary-impl-Reader-a-block_type-returns-goal,
-    binary-impl-Reader-a-block_type-returns-else-value_type-clause-complete-goal,
+    binary-impl-Reader-a-block_type-returns-in_err-value_type-clause-complete-goal,
     binary-impl-Reader-a-block_type-returns-clause-complete-goal,
     binary-impl-Reader-a-raw32-returns-goal,
     binary-impl-Reader-a-raw64-returns-goal,
@@ -1385,7 +1385,7 @@ binary-impl-Reader-a-block_type-returns known =
     elim known.after-if-byte-eq64.branch [
       | inl way ↦ rw (way.value-is, way.end-self, split, way.if-byte-eq64.is) empty-block
       | inr (inl way) ↦
-          let (_, ty) = rw way.in-Ok.is at way.value_type-ty.ensures.value in
+          let (_, ty) = rw way.in_ok-value_type.is at way.value_type.ensures.value in
           rw way.value-is (valued-block (kind-of ty))
       | inr (inr way) ↦
           let idx = way.in-Some.field-0 in
@@ -1409,14 +1409,14 @@ binary-impl-Reader-a-block_type-returns-clause-complete known _ _ h =
           (rw (way.value-is, same) refl, tail)
     ]
 
-pub binary-impl-Reader-a-block_type-returns-else-value_type-clause-complete {𝓁} :
-    binary-impl-Reader-a-block_type-returns-else-value_type-clause-complete-goal {𝓁}
-binary-impl-Reader-a-block_type-returns-else-value_type-clause-complete known _ rest h =
+pub binary-impl-Reader-a-block_type-returns-in_err-value_type-clause-complete {𝓁} :
+    binary-impl-Reader-a-block_type-returns-in_err-value_type-clause-complete-goal {𝓁}
+binary-impl-Reader-a-block_type-returns-in_err-value_type-clause-complete known _ rest h =
     let (split, _) = rw known.in_ok-byte.is at known.byte.ensures.value in
-    let complete = known.value_type-ty.ensures.complete rest in
+    let complete = known.value_type.ensures.complete rest in
     let (_, k) = inline-kind (rw split at h) known.if-byte-eq64.is
-        (grind only known.after-if-byte-ge123.branch) (grind only known.after-if-byte-ge123.branch) in
-    absurd (grind only (known.in-Err.is, complete, k, split))
+        (grind only known.after-if-byte-eq99.branch) (grind only known.after-if-byte-eq99.branch) in
+    absurd (grind only (known.in_err-value_type.is, complete, k, split))
 
 pub binary-impl-Reader-a-scalar_arg-returns {𝓁} : binary-impl-Reader-a-scalar_arg-returns-goal {𝓁}
 binary-impl-Reader-a-scalar_arg-returns known =

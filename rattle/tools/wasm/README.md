@@ -26,7 +26,7 @@ A module is refused as `Unsupported`, and not as `Invalid` or `Malformed`, if it
 - **Memory addresses**: a module can declare multiple memories with `i32` or `i64` addresses. Scalar and vector loads and stores, `memory.size`, `memory.grow` and bulk operations use the selected memory. `memory.copy` takes a 32-bit length if either memory uses 32-bit addresses. The interpreter adds offsets in 128 bits so an overflowing address traps. The host API uses memory zero. All memories in an instance share the 8,192-page limit.
 - **Instructions**:
   - `throw` checks its operands against the tag's parameters. An uncaught exception reports the module-relative tag index. The host cannot inspect the payload. The translation described below handles some uses of `try_table` and `throw_ref`.
-  - `unreachable`, `nop`, `block`, `loop`, `if`, `else`, `end`, `br`, `br_if`, `br_table`, `return`, `call`, `return_call`, `call_indirect`, `return_call_indirect`, `drop` and both forms of `select`. Typed `select` takes one supported value type. The decoder represents these as `Op::Select(None)` and `Op::Select(Some(ty))`.
+  - `unreachable`, `nop`, `block`, `loop`, `if`, `else`, `end`, `br`, `br_if`, `br_table`, `return`, `call`, `return_call`, `call_indirect`, `return_call_indirect`, `drop` and both forms of `select`. A `br_table` in unreachable code is `Unsupported` when its targets take several values and differ in type. Typed `select` takes one supported value type. The decoder represents these as `Op::Select(None)` and `Op::Select(Some(ty))`.
   - Indirect calls look up an entry in a `funcref` table and compare the callee's parameter and result types with the requested signature. A missing slot, a null reference and a signature mismatch produce distinct traps. A tail call replaces the current frame.
   - Locals and globals: `get`, `set` and `local.tee`.
   - Every integer load and store, `memory.size`, `memory.grow`, `memory.copy`, `memory.fill`, `memory.init` and `data.drop`. `memory.init` checks both ranges before copying. Active segments and dropped passive segments have length zero. Repeated drops are harmless, and a drop persists across calls on the same instance.
@@ -252,7 +252,7 @@ offsets let the driver distinguish a null function call from a failing
 `ref.as_non_null`. Translation can consume extra steps from the execution budget.
 
 The translation also handles `br_on_null` and `br_on_non_null` on function
-references. It checks the target's stack types before replacing the branch
+and external references. It checks the target's stack types before replacing the branch
 with a null test and a conditional jump.
 
 For modules with local tags and numeric payloads, `lower_reference_calls`

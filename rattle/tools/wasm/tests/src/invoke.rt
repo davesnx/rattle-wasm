@@ -1104,6 +1104,28 @@ fn linked_dynamic_branch_traps() {
 }
 
 #[test]
+fn linked_dynamic_branch_externref() {
+    let bytes = b"\0asm\x01\0\0\0\x01\x0f\x03\x60\0\x01\x7f\x60\x01\x6f\x01\x6f\x60\x01\x6f\x01\x7f\
+        \x03\x07\x06\x01\0\x02\x02\x02\x01\
+        \x07\x15\x05\x01g\0\x01\x01x\0\x02\x01y\0\x03\x01z\0\x04\x01d\0\x05\
+        \x0a\x60\x06\x04\0\x20\0\x0b\x04\0\x41\x07\x0b\
+        \x11\0\x02\x40\x20\0\x10\0\xd5\0\x1a\x41\x01\x0f\x0b\x41\0\x0b\
+        \x11\0\x02\x6f\x20\0\x10\0\xd6\0\x41\0\x0f\x0b\x1a\x41\x01\x0b\
+        \x16\0\x02\x40\x20\0\x10\0\xd5\0\x1a\xd2\x01\xd5\0\x1a\x41\x01\x0f\x0b\x41\0\x0b\
+        \x19\0\x02\x40\x20\0\x0f\0\xd5\0\x10\0\x1a\x02\x6f\0\xd6\0\x20\0\x0b\x1a\x0b\x20\0\x0b";
+    let Ok((lowered, _)) = wasm::lower_reference_calls(bytes) else {
+        panic!()
+    };
+    let module = validated(&lowered);
+    let mut instance = module.instantiate().unwrap();
+    for name in ["x", "y", "z"] {
+        assert!(instance.invoke(name, &[ExternRef(Some(3))]) == Ok(Some(I32(1))));
+        assert!(instance.invoke(name, &[ExternRef(None)]) == Ok(Some(I32(0))));
+    }
+    assert!(instance.invoke("d", &[ExternRef(Some(3))]) == Ok(Some(ExternRef(Some(3)))));
+}
+
+#[test]
 fn linked_dynamic_branch_widening() {
     let bytes = b"\0asm\x01\0\0\0\x01\x05\x01\x60\0\x01\x7f\x03\x02\x01\0\x07\x05\x01\x01x\0\0\
         \x0a\x0e\x01\x0c\0\x02\x70\xd0\0\xd6\0\0\x0b\x14\0\x0b";
@@ -1406,6 +1428,24 @@ fn linked_state_tag_identity() {
             assert!(matches!(result, Err(Fault::Exception { tag: 1 })));
         }
     }
+}
+
+#[test]
+fn linked_state_null_tests() {
+    let provider: &[u8] = b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x0d\x03\x01\0\0\
+        \x06\x06\x01\x7f\0\x41\x05\x0b\x07\x09\x02\x01t\x04\0\x01g\x03\0";
+    let consumer: &[u8] = b"\0asm\x01\0\0\0\x01\x08\x02\x60\0\0\x60\0\x01\x7f\
+        \x02\x0f\x02\x01p\x01t\x04\0\0\x01p\x01g\x03\x7f\0\
+        \x03\x03\x02\x01\x01\x07\x09\x02\x01f\0\0\x01e\0\x01\x0a\x29\x02\
+        \x14\0\x02\x40\x1f\x40\x01\0\0\0\x08\0\x0b\x0b\x23\0\x1a\xd2\0\xd1\x0b\
+        \x12\0\x02\x69\x1f\x40\x01\x03\0\x08\0\x0b\0\x0b\x23\0\x1a\xd1\x0b";
+    let Ok(bytes) = wasm::link_state(&[("p", provider), ("", consumer)]) else {
+        panic!()
+    };
+    let module = validated(&bytes);
+    let mut instance = module.instantiate().unwrap();
+    assert!(instance.invoke("\x01:f", &[]) == Ok(Some(I32(0))));
+    assert!(instance.invoke("\x01:e", &[]) == Ok(Some(I32(0))));
 }
 
 #[test]
@@ -2372,6 +2412,26 @@ fn linked_exception_storage() {
     assert!(matches!(instance.invoke("w", &[I32(2)]), Err(Fault::TableBounds { .. })));
     assert!(instance.invoke("t", &[I32(0)]) == Ok(Some(I32(0))));
     assert!(instance.invoke("t", &[I32(1)]) == Ok(Some(I32(1))));
+}
+
+#[test]
+fn linked_exception_null_tests() {
+    let source = b"\0asm\x01\0\0\0\x01\x0d\x03\x60\0\x01\x7f\x60\0\0\x60\x01\x64\0\0\
+        \x03\x07\x06\0\0\0\0\0\0\x0d\x05\x02\0\x01\0\x02\
+        \x07\x15\x05\x01g\0\0\x01x\0\x01\x01y\0\x02\x01z\0\x03\x01w\0\x05\
+        \x0a\x47\x06\x04\0\x41\x07\x0b\
+        \x11\0\x02\x40\x1f\x40\x01\0\0\0\x08\0\x0b\x0b\xd2\0\xd1\x0b\
+        \x13\0\x02\x64\0\x1f\x40\x01\0\x01\0\xd2\0\x08\x01\x0b\0\x0b\xd1\x0b\
+        \x0f\0\x02\x69\x1f\x40\x01\x03\0\x08\0\x0b\0\x0b\xd1\x0b\
+        \x05\0\xd2\0\xd1\x0b\x04\0\x10\x04\x0b";
+    let Ok((lowered, _)) = wasm::lower_reference_calls(source) else {
+        panic!()
+    };
+    let module = validated(&lowered);
+    let mut instance = module.instantiate().unwrap();
+    for name in ["x", "y", "z", "w"] {
+        assert!(instance.invoke(name, &[]) == Ok(Some(I32(0))));
+    }
 }
 
 #[test]

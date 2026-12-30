@@ -572,6 +572,25 @@ impl Operands {
         Ok(())
     }
 
+    fn accepts(&self, types: &[ValueType]) -> bool {
+        let mut left = self.values.len();
+        for ty in types.iter().rev() {
+            if left == 0 {
+                return self.unreachable;
+            }
+            left -= 1;
+            match self.values.get(left) {
+                Some(Some(actual)) => if actual != ty {
+                    return false;
+                },
+                _ => if left == 0 && self.reference_bottom && wrong_kind(Some(*ty), true) {
+                    return false;
+                },
+            }
+        }
+        true
+    }
+
     fn push_all<level l>(&mut self, types: &[ValueType])
     where
         l >= 1,
@@ -668,12 +687,36 @@ impl<'m> Checker<'m, '_, '_> {
         }
     }
 
+    fn table_mismatch(
+        &self,
+        tail: &[u8],
+        count: usize,
+        default: usize,
+        operands: &Operands,
+    ) -> Result<Error, Error> {
+        let types = self.branching(self.target(default)?);
+        let mut valid = operands.accepts(types);
+        let mut input = Reader {
+            bytes: tail,
+            end: tail.len(),
+        };
+        for _ in 0..count {
+            let actual = self.branching(self.target(input.index()?)?);
+            valid = valid && actual.len() == types.len() && operands.accepts(actual);
+        }
+        Ok(self.error(if valid {
+            Kind::Unsupported
+        } else {
+            Kind::Invalid
+        }))
+    }
+
     fn table_types(
         &self,
         tail: &[u8],
         count: usize,
         default: usize,
-        reference: bool,
+        operands: &Operands,
     ) -> Result<(&[ValueType], bool), Error>
         ensures {
             elim result [
@@ -687,6 +730,7 @@ impl<'m> Checker<'m, '_, '_> {
     {
         let fallback = self.target(default)?;
         let types = self.branching(fallback);
+        let reference = operands.reference_bottom && operands.values.len() == 1;
         let mut mixed = false;
         let mut input = Reader {
             bytes: tail,
@@ -698,7 +742,7 @@ impl<'m> Checker<'m, '_, '_> {
             let actual = self.branching(label);
             if actual != types {
                 if types.len() != 1 || actual.len() != 1 {
-                    return Err(self.error(Kind::Invalid));
+                    return Err(self.table_mismatch(tail, count, default, operands)?);
                 }
                 if reference
                     && (wrong_kind(Some(actual[0]), true) || wrong_kind(Some(types[0]), true))
@@ -1283,9 +1327,8 @@ impl<'m> Checker<'m, '_, '_> {
                 Ok(())
             }
             Op::BrTable(tail, count, default) => {
-                let reference = operands.reference_bottom && operands.values.len() == 2;
-                let (types, mixed) = self.table_types(tail, count, default, reference)?;
                 operands.pop(I32, offset)?;
+                let (types, mixed) = self.table_types(tail, count, default, operands)?;
                 if mixed {
                     let payload = operands.pop_any(offset, true)?;
                     let concrete = payload.is_some();
@@ -1738,7 +1781,7 @@ pub(crate) fn body<'a>(
         if error.kind == Kind::Limit {
             check_local_count(declarations, limit)?;
         } else if error.kind == Kind::Unsupported {
-            crate::subtyping::check_body(declarations, ty, module)?;
+            crate::subtyping::check_body(declarations, ty, module, &[])?;
         }
         return Err(error);
     }
@@ -1763,7 +1806,7 @@ pub(crate) fn body<'a>(
     checker.labels.push(outer);
     if let Err(error) = checker.expression(input, outer, false) {
         if error.kind == Kind::Unsupported {
-            crate::subtyping::check_body(declarations, ty, module)?;
+            crate::subtyping::check_body(declarations, ty, module, &[])?;
         }
         return Err(error);
     }

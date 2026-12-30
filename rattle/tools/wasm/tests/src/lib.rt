@@ -1800,6 +1800,99 @@ fn br_table_checks_every_target_and_operand() {
 }
 
 #[test]
+fn br_table_unreachable_labels() {
+    for (inner, outer, code, kind) in [
+        (
+            b"\x7f\x7f",
+            b"\x7f\x7e",
+            b"\0\x0e\x01\0\x01".as_slice(),
+            Kind::Unsupported,
+        ),
+        (
+            b"\x7e\x7f",
+            b"\x7f\x7f",
+            b"\0\x41\x01\x41\0\x0e\x01\0\x01".as_slice(),
+            Kind::Unsupported,
+        ),
+        (
+            b"\x7f\x7f",
+            b"\x7f\x7e",
+            b"\0\x41\x01\x41\0\x0e\x01\0\x01".as_slice(),
+            Kind::Invalid,
+        ),
+        (
+            b"\x7f\x7f",
+            b"\x7f\x7e",
+            b"\0\xd4\x41\0\x0e\x01\0\x01".as_slice(),
+            Kind::Invalid,
+        ),
+        (
+            b"\x7f\x7f",
+            b"\x7f\x7e",
+            b"\0\x42\0\x0e\x01\0\x01".as_slice(),
+            Kind::Invalid,
+        ),
+        (
+            b"\x7f\x7f",
+            b"\x7f\x7e",
+            b"\x41\x01\x41\x01\x41\0\x0e\x01\0\x01".as_slice(),
+            Kind::Invalid,
+        ),
+        (
+            b"\x7f\x7f",
+            b"\x7f\x7e",
+            b"\x41\x01\x42\x01\x41\0\x0e\x01\0\x01".as_slice(),
+            Kind::Invalid,
+        ),
+        (
+            b"\x7f\x7f",
+            b"\x7f\x7e",
+            b"\0\x0e\x01\0\x02".as_slice(),
+            Kind::Invalid,
+        ),
+    ] {
+        let mut module = bytes(b"\x01\x0e\x03\x60\0\0\x60\0\x02");
+        module.extend_from_slice(inner);
+        module.extend_from_slice(b"\x60\0\x02");
+        module.extend_from_slice(outer);
+        assert!(code.len() < 100);
+        let size = code.len() as u8;
+        module.extend_from_slice(b"\x03\x02\x01\0");
+        module.extend_from_slice(&[10, size + 17, 1, size + 15, 0]);
+        module.extend_from_slice(b"\x42\0\xa7\x1a\x02\x02\x02\x01");
+        module.extend_from_slice(code);
+        module.extend_from_slice(b"\x0b\0\x0b\x1a\x1a\x0b");
+        assert!(Module::validate(&module).err().map(|e| e.kind) == Some(kind));
+    }
+}
+
+#[test]
+fn block_reference_shorthands() {
+    for op in 2u8..=4 {
+        for ty in 0x69u8..=0x74 {
+            let mut code = if op == 4 {
+                b"\x41\0".to_vec()
+            } else {
+                Vec::new()
+            };
+            code.extend_from_slice(&[op, ty, 0xd0, ty]);
+            if op == 4 {
+                code.extend_from_slice(&[5, 0xd0, ty]);
+            }
+            code.extend_from_slice(b"\x0b\x1a\x41\0\x0b");
+            assert!(code.len() < 100);
+            let size = code.len() as u8;
+            let mut module = function(&[10, size + 3, 1, size + 1, 0]);
+            module.extend_from_slice(&code);
+            let kind = Module::validate(&module).err().map(|e| e.kind);
+            assert!(kind == if ty == 0x6f || ty == 0x70 { None } else { Some(Kind::Unsupported) });
+            let module = function(&[10, 10, 1, 8, 0, op, ty, 0x0b, 0x1a, 0x41, 0, 0x0b]);
+            assert!(Module::validate(&module).err().map(|e| e.kind) == Some(Kind::Invalid));
+        }
+    }
+}
+
+#[test]
 fn reserved_opcodes() {
     for code in [
         b"\x06".as_slice(),

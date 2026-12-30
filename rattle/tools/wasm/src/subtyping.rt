@@ -38,14 +38,14 @@ ghost { from RattleWasm.Typing use tag-test as tag_test };
 ghost { from native.List use length };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Code {
+pub(crate) enum Code {
     Builtin(u8),
     Indexed(usize),
     BottomRef,
 }
 
 #[derive(Clone, Copy)]
-struct Field {
+pub(crate) struct Field {
     code: Code,
     nullable: bool,
     mutable: bool,
@@ -420,7 +420,8 @@ pub(crate) fn check_body(
     input: Reader<'_>,
     ty: usize,
     module: &crate::Module<'_>,
-) -> Result<(), Error> {
+    globals: &[(Field, Option<usize>)],
+) -> Result<Vec<(usize, u8)>, Error> {
     let (definitions, ids) = singleton_types(&module.types);
     let signature = definitions.get(ty).ok_or(input.error(Kind::Invalid))?;
     let mut tables = Vec::new();
@@ -445,7 +446,7 @@ pub(crate) fn check_body(
         module.declared,
         &module.tags,
         &tables,
-        &[],
+        globals,
         false,
     )
 }
@@ -876,7 +877,7 @@ fn body(
     tables: &[(Field, bool)],
     globals: &[(Field, Option<usize>)],
     strict: bool,
-) -> Result<(), Error> {
+) -> Result<Vec<(usize, u8)>, Error> {
     let limit = definitions.len();
     let mut locals = signature.inputs.as_slice().to_vec();
     let mut initialized: Vec<Option<usize>> = Vec::new();
@@ -897,6 +898,7 @@ fn body(
     let mut stack: Vec<Field> = Vec::new();
     let mut scopes: Vec<Scope> = Vec::new();
     let mut writes: Vec<usize> = Vec::new();
+    let mut tested = Vec::new();
     let mut base = 0usize;
     let mut unreachable = false;
     let integer = Field {
@@ -1017,7 +1019,7 @@ fn body(
                 {
                     return Err(invalid);
                 }
-                return Ok(());
+                return Ok(tested);
             }
             0x0c | 0x0d | 0x0f => {
                 let depth = if opcode == 0x0f {
@@ -1181,7 +1183,7 @@ fn body(
                         if strict {
                             return Err(input.error(Kind::Unsupported));
                         }
-                        return Ok(());
+                        return Ok(tested);
                     }
                     let operand = *stack.last().ok_or(invalid)?;
                     if is_reference(operand) {
@@ -1224,14 +1226,13 @@ fn body(
                 local
             }
             0x23 | 0x24 => {
-                if !strict {
-                    return Ok(());
-                }
-                let mut field = globals.get(input.index()?).ok_or(invalid)?.0;
+                let Some(&(mut field, _)) = globals.get(input.index()?) else {
+                    return if strict { Err(invalid) } else { Ok(tested) };
+                };
                 let mutable = field.mutable;
                 field.mutable = false;
                 if opcode == 0x24 {
-                    if field.code != Code::Builtin(0x69) {
+                    if strict && field.code != Code::Builtin(0x69) {
                         return Err(input.error(Kind::Unsupported));
                     }
                     if !mutable
@@ -1361,6 +1362,12 @@ fn body(
                 integer
             }
             0xd5 | 0xd6 => {
+                let operand = if stack.len() > base {
+                    stack.last()
+                } else {
+                    None
+                };
+                tested.push((input.offset(), operand_family(operand, definitions)));
                 let target = label(input.index()?, &scopes, signature, invalid)?;
                 if opcode == 0xd6 {
                     let (&last, prefix) = target.split_last().ok_or(invalid)?;
@@ -1405,6 +1412,7 @@ fn body(
                         mutable: false,
                     }
                 } else {
+                    tested.push((input.offset(), 0));
                     integer
                 }
             }
@@ -1413,6 +1421,7 @@ fn body(
                     return Err(invalid);
                 }
                 let operand = stack.pop().ok_or(invalid)?;
+                tested.push((input.offset(), operand_family(Some(&operand), definitions)));
                 if let Code::Builtin(code) = operand.code {
                     if !accepts_reference(code, operand.nullable, false) {
                         return Err(invalid);
@@ -1567,7 +1576,7 @@ fn body(
                 }
             }
             _ if strict => return Err(input.error(Kind::Unsupported)),
-            _ => return Ok(()),
+            _ => return Ok(tested),
         };
         if stack.len() >= MAX_OPERANDS {
             return Err(input.error(Kind::Limit));
@@ -2304,11 +2313,24 @@ fn lower_body(
         bytes: input.bytes,
         end: input.end,
     };
+    let tested = body(
+        original,
+        signature,
+        functions,
+        definitions,
+        ids,
+        &[],
+        None,
+        &[],
+        tables,
+        globals,
+        true,
+    );
     let mut code = Vec::new();
     let groups = input.count(MAX_ENTRIES)?;
     let mut locals = Vec::new();
     let mut temp = signature.inputs.len();
-    let mut scratch = false;
+    let mut scratch: &[u8] = &[];
     let mut affected = private_inputs || indexed_fields(&signature.outputs);
     for _ in 0..groups {
         let count = input.index()?;
@@ -2361,10 +2383,40 @@ fn lower_body(
                 input.byte()?;
                 input.index()?
             } else {
-                scratch = true;
+                let mut slot = temp;
+                if matches!(byte, 0xd5 | 0xd6) {
+                    let mut target = Reader {
+                        bytes: input.bytes,
+                        end: input.end,
+                    };
+                    target.byte()?;
+                    let family = match &tested {
+                        Ok(tested) => tested_family(tested, target.offset()),
+                        Err(error) => return Err(*error),
+                    };
+                    match family {
+                        Some(0) => {
+                            affected = true;
+                            only_nonnull_exits = None;
+                            code.extend_from_slice(b"\0\x0d");
+                            emit_index(&mut code, target.index()?);
+                            code.push(if byte == 0xd6 { 0x1a } else { 0 });
+                            input = target;
+                            continue;
+                        }
+                        Some(0x6f) => slot = temp.checked_add(1).ok_or(unsupported)?,
+                        Some(0x70) => {}
+                        _ => return Err(unsupported),
+                    }
+                }
+                if slot != temp {
+                    scratch = b"\x01\x70\x01\x6f";
+                } else if scratch.is_empty() {
+                    scratch = b"\x01\x70";
+                }
                 code.push(0x21);
-                emit_index(&mut code, temp);
-                temp
+                emit_index(&mut code, slot);
+                slot
             };
             if matches!(input.bytes.first(), Some(&0xd5) | Some(&0xd6)) {
                 affected = true;
@@ -2535,34 +2587,16 @@ fn lower_body(
         copy_consumed(&mut code, before, input.bytes)?;
     }
     if affected {
-        body(
-            original,
-            signature,
-            functions,
-            definitions,
-            ids,
-            &[],
-            None,
-            &[],
-            tables,
-            globals,
-            true,
-        )?;
+        tested?;
     }
     let limit = input.error(Kind::Limit);
     let mut encoded = Vec::new();
     emit_index(
         &mut encoded,
-        if scratch {
-            groups.checked_add(1).ok_or(limit)?
-        } else {
-            groups
-        },
+        groups.checked_add(scratch.len() / 2).ok_or(limit)?,
     );
     encoded.extend_from_slice(&locals);
-    if scratch {
-        encoded.extend_from_slice(b"\x01\x70");
-    }
+    encoded.extend_from_slice(scratch);
     for site in null_calls {
         *site = encoded.len().checked_add(*site).ok_or(limit)?;
     }
@@ -2679,6 +2713,7 @@ fn exception_body<'a>(
     aliases: &[usize],
     imported: &[usize],
     exception_table: bool,
+    tested: &[(usize, u8)],
     changed: &mut bool,
 ) -> Result<Vec<u8>, Error> {
     let unsupported = input.error(Kind::Unsupported);
@@ -2887,7 +2922,11 @@ fn exception_body<'a>(
                     shadow_set(&mut code, temp, value);
                 }
             }
-            0xd1 => code.push(0x45),
+            0xd1 => match tested_family(tested, input.offset()) {
+                Some(0 | 0x69) => code.push(0x45),
+                Some(0x70) => code.push(op),
+                _ => return Err(unsupported),
+            },
             0xfb => {
                 let sub = input.index()?;
                 if sub < 20
@@ -2933,13 +2972,21 @@ pub(crate) fn state_handler(
     module: &Module<'_>,
     aliases: &[usize],
 ) -> Result<Vec<u8>, Error> {
-    check_body(
+    let mut globals = Vec::new();
+    for global in &module.globals {
+        for mut field in signature_fields(&[global.ty]) {
+            field.mutable = global.mutable;
+            globals.push((field, None));
+        }
+    }
+    let tested = check_body(
         Reader {
             bytes: input.bytes,
             end: input.end,
         },
         ty,
         module,
+        &globals,
     )?;
     let unsupported = input.error(Kind::Unsupported);
     let (definitions, _) = singleton_types(&module.types);
@@ -2959,6 +3006,7 @@ pub(crate) fn state_handler(
         aliases,
         &[],
         false,
+        &tested,
         &mut changed,
     )?;
     if !changed {
@@ -3304,10 +3352,11 @@ pub(crate) fn lower_exceptions(
                     return Err(section.error(Kind::Malformed));
                 }
                 let mut bodies = Vec::new();
+                let mut tested = Vec::new();
                 for &index in defined {
                     let source = section.window()?;
                     let sig = definitions.get(index).ok_or(invalid)?;
-                    body(
+                    let found = body(
                         Reader {
                             bytes: source.bytes,
                             end: source.end,
@@ -3323,6 +3372,7 @@ pub(crate) fn lower_exceptions(
                         &globals,
                         true,
                     )?;
+                    tested.extend_from_slice(&found);
                     bodies.push(source);
                 }
                 emit_index(&mut payload, functions.len());
@@ -3352,6 +3402,7 @@ pub(crate) fn lower_exceptions(
                         &aliases,
                         &imported,
                         exception_table,
+                        &tested,
                         &mut changed,
                     )?;
                     emit_index(&mut payload, code.len());
@@ -3669,6 +3720,21 @@ fn result_family(field: Field, definitions: &[Definition], error: Error) -> Resu
         return Err(error);
     }
     Ok(kind)
+}
+
+fn operand_family(operand: Option<&Field>, definitions: &[Definition]) -> u8 {
+    match operand.map(|field| field.code) {
+        Some(Code::Builtin(code)) => abstract_family(code),
+        Some(Code::Indexed(index)) => family(index, definitions).map_or(0, abstract_family),
+        _ => 0,
+    }
+}
+
+fn tested_family(tested: &[(usize, u8)], at: usize) -> Option<u8> {
+    let index = tested
+        .binary_search_by_key(&at, |&(offset, _)| offset)
+        .ok()?;
+    Some(tested.get(index)?.1)
 }
 
 fn null_carrier(kind: u8) -> u8 {
