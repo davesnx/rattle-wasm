@@ -1,0 +1,1553 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::binary::Reader;
+use crate::{Error, Kind};
+
+ghost { from native.Bool use leb };
+ghost { from std.Bool use cond, ◌&&◌ };
+
+impl Reader<'_> {
+    fn separated(&self) -> bool {
+        let Some(next) = self.bytes.first() else {
+            return true;
+        };
+        matches!(*next, b' ' | b'\t' | b'\r' | b'\n' | b'(' | b')') || self.bytes.starts_with(b";;")
+    }
+
+    fn identifier(&mut self) -> Result<(), Error> {
+        if self.eat(b'"') {
+            if self.eat(b'"') {
+                return Err(self.error(Kind::Malformed));
+            }
+            return self.string(true);
+        }
+        let start = self.bytes.len();
+        while let Some(c) = self.bytes.first() {
+            if !matches!(*c, b'!' | b'#'..=b'\'' | b'*'..=b'+' | b'-'..=b':' | b'<'..=b'Z' | b'\\' | b'^'..=b'z' | b'|' | b'~')
+            {
+                break;
+            }
+            self.byte()?;
+        }
+        if self.bytes.len() == start {
+            return Err(self.error(Kind::Malformed));
+        }
+        Ok(())
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        if let Some((first, rest)) = self.bytes.split_first() {
+            if *first == byte {
+                self.bytes = rest;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn comment(&mut self) -> Result<(), Error> {
+        let mut depth = 1usize;
+        while depth != 0 {
+            let byte = self.byte()?;
+            if byte == b'(' && self.eat(b';') {
+                depth = depth.checked_add(1).ok_or(self.error(Kind::Limit))?;
+            } else if byte == b';' && self.eat(b')') {
+                depth -= 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Immediate {
+    ExpectOpcode,
+    ExpectShape,
+    Lanes(u32, bool, u8),
+    Indices(u8),
+    AfterLiteral,
+}
+
+fn keyword(word: &[u8], module: bool) -> bool {
+    if word.starts_with(b"i32.") {
+        let Some(op) = word.get(4..) else {
+            return false;
+        };
+        return matches!(op,
+            b"add" | b"and" | b"clz" | b"const" | b"ctz" | b"div_s" | b"div_u" | b"eq" | b"eqz"
+            | b"extend16_s"
+            | b"extend8_s"
+            | b"ge_s"
+            | b"ge_u"
+            | b"gt_s"
+            | b"gt_u"
+            | b"le_s"
+            | b"le_u"
+            | b"load"
+            | b"load16_s"
+            | b"load16_u"
+            | b"load8_s"
+            | b"load8_u"
+            | b"lt_s"
+            | b"lt_u"
+            | b"mul"
+            | b"ne"
+            | b"or"
+            | b"popcnt"
+            | b"reinterpret_f32"
+            | b"rem_s"
+            | b"rem_u"
+            | b"rotl"
+            | b"rotr"
+            | b"shl"
+            | b"shr_s"
+            | b"shr_u"
+            | b"store"
+            | b"store16"
+            | b"store8"
+            | b"sub"
+            | b"trunc_f32_s"
+            | b"trunc_f32_u"
+            | b"trunc_f64_s"
+            | b"trunc_f64_u"
+            | b"trunc_sat_f32_s"
+            | b"trunc_sat_f32_u"
+            | b"trunc_sat_f64_s"
+            | b"trunc_sat_f64_u"
+            | b"wrap_i64"
+            | b"xor"
+        );
+    }
+    if word.starts_with(b"i64.") {
+        let Some(op) = word.get(4..) else {
+            return false;
+        };
+        return matches!(op,
+            b"add" | b"and" | b"clz" | b"const" | b"ctz" | b"div_s" | b"div_u" | b"eq" | b"eqz"
+            | b"extend16_s"
+            | b"extend32_s"
+            | b"extend8_s"
+            | b"extend_i32_s"
+            | b"extend_i32_u"
+            | b"ge_s"
+            | b"ge_u"
+            | b"gt_s"
+            | b"gt_u"
+            | b"le_s"
+            | b"le_u"
+            | b"load"
+            | b"load16_s"
+            | b"load16_u"
+            | b"load32_s"
+            | b"load32_u"
+            | b"load8_s"
+            | b"load8_u"
+            | b"lt_s"
+            | b"lt_u"
+            | b"mul"
+            | b"ne"
+            | b"or"
+            | b"popcnt"
+            | b"reinterpret_f64"
+            | b"rem_s"
+            | b"rem_u"
+            | b"rotl"
+            | b"rotr"
+            | b"shl"
+            | b"shr_s"
+            | b"shr_u"
+            | b"store"
+            | b"store16"
+            | b"store32"
+            | b"store8"
+            | b"sub"
+            | b"trunc_f32_s"
+            | b"trunc_f32_u"
+            | b"trunc_f64_s"
+            | b"trunc_f64_u"
+            | b"trunc_sat_f32_s"
+            | b"trunc_sat_f32_u"
+            | b"trunc_sat_f64_s"
+            | b"trunc_sat_f64_u"
+            | b"xor"
+        );
+    }
+    if word.starts_with(b"f32.") {
+        let Some(op) = word.get(4..) else {
+            return false;
+        };
+        return matches!(op,
+            b"abs" | b"add" | b"ceil" | b"const" | b"convert_i32_s" | b"convert_i32_u"
+            | b"convert_i64_s"
+            | b"convert_i64_u"
+            | b"copysign"
+            | b"demote_f64"
+            | b"div"
+            | b"eq"
+            | b"floor"
+            | b"ge"
+            | b"gt"
+            | b"le"
+            | b"load"
+            | b"lt"
+            | b"max"
+            | b"min"
+            | b"mul"
+            | b"ne"
+            | b"nearest"
+            | b"neg"
+            | b"reinterpret_i32"
+            | b"sqrt"
+            | b"store"
+            | b"sub"
+            | b"trunc"
+        );
+    }
+    if word.starts_with(b"f64.") {
+        let Some(op) = word.get(4..) else {
+            return false;
+        };
+        return matches!(op,
+            b"abs" | b"add" | b"ceil" | b"const" | b"convert_i32_s" | b"convert_i32_u"
+            | b"convert_i64_s"
+            | b"convert_i64_u"
+            | b"copysign"
+            | b"div"
+            | b"eq"
+            | b"floor"
+            | b"ge"
+            | b"gt"
+            | b"le"
+            | b"load"
+            | b"lt"
+            | b"max"
+            | b"min"
+            | b"mul"
+            | b"ne"
+            | b"nearest"
+            | b"neg"
+            | b"promote_f32"
+            | b"reinterpret_i64"
+            | b"sqrt"
+            | b"store"
+            | b"sub"
+            | b"trunc"
+        );
+    }
+    if word.starts_with(b"v128.") {
+        let Some(op) = word.get(5..) else {
+            return false;
+        };
+        return matches!(op,
+            b"and" | b"andnot" | b"any_true" | b"bitselect" | b"const" | b"load"
+            | b"load16_lane" | b"load16_splat" | b"load16x4_s" | b"load16x4_u" | b"load32_lane"
+            | b"load32_splat" | b"load32_zero" | b"load32x2_s" | b"load32x2_u" | b"load64_lane"
+            | b"load64_splat" | b"load64_zero" | b"load8_lane" | b"load8_splat" | b"load8x8_s"
+            | b"load8x8_u" | b"not" | b"or" | b"store" | b"store16_lane" | b"store32_lane"
+            | b"store64_lane" | b"store8_lane" | b"xor"
+        );
+    }
+    if word.starts_with(b"i8x16.") {
+        let Some(op) = word.get(6..) else {
+            return false;
+        };
+        return matches!(op,
+            b"abs" | b"add" | b"add_sat_s" | b"add_sat_u" | b"all_true" | b"avgr_u"
+            | b"bitmask" | b"eq" | b"extract_lane_s" | b"extract_lane_u" | b"ge_s" | b"ge_u"
+            | b"gt_s" | b"gt_u" | b"le_s" | b"le_u" | b"lt_s" | b"lt_u" | b"max_s" | b"max_u"
+            | b"min_s" | b"min_u" | b"narrow_i16x8_s" | b"narrow_i16x8_u" | b"ne" | b"neg"
+            | b"popcnt" | b"relaxed_laneselect" | b"relaxed_swizzle" | b"replace_lane" | b"shl"
+            | b"shr_s" | b"shr_u" | b"shuffle" | b"splat" | b"sub" | b"sub_sat_s"
+            | b"sub_sat_u" | b"swizzle"
+        );
+    }
+    if word.starts_with(b"i16x8.") {
+        let Some(op) = word.get(6..) else {
+            return false;
+        };
+        return matches!(op,
+            b"abs" | b"add" | b"add_sat_s" | b"add_sat_u" | b"all_true" | b"avgr_u"
+            | b"bitmask" | b"eq" | b"extadd_pairwise_i8x16_s" | b"extadd_pairwise_i8x16_u"
+            | b"extend_high_i8x16_s" | b"extend_high_i8x16_u" | b"extend_low_i8x16_s"
+            | b"extend_low_i8x16_u" | b"extmul_high_i8x16_s" | b"extmul_high_i8x16_u"
+            | b"extmul_low_i8x16_s" | b"extmul_low_i8x16_u" | b"extract_lane_s"
+            | b"extract_lane_u" | b"ge_s" | b"ge_u" | b"gt_s" | b"gt_u" | b"le_s" | b"le_u"
+            | b"lt_s" | b"lt_u" | b"max_s" | b"max_u" | b"min_s" | b"min_u" | b"mul"
+            | b"narrow_i32x4_s" | b"narrow_i32x4_u" | b"ne" | b"neg" | b"q15mulr_sat_s"
+            | b"relaxed_dot_i8x16_i7x16_s" | b"relaxed_laneselect" | b"relaxed_q15mulr_s"
+            | b"replace_lane" | b"shl" | b"shr_s" | b"shr_u" | b"splat" | b"sub" | b"sub_sat_s"
+            | b"sub_sat_u"
+        );
+    }
+    if word.starts_with(b"i32x4.") {
+        let Some(op) = word.get(6..) else {
+            return false;
+        };
+        return matches!(op,
+            b"abs" | b"add" | b"all_true" | b"bitmask" | b"dot_i16x8_s" | b"eq"
+            | b"extadd_pairwise_i16x8_s" | b"extadd_pairwise_i16x8_u" | b"extend_high_i16x8_s"
+            | b"extend_high_i16x8_u" | b"extend_low_i16x8_s" | b"extend_low_i16x8_u"
+            | b"extmul_high_i16x8_s" | b"extmul_high_i16x8_u" | b"extmul_low_i16x8_s"
+            | b"extmul_low_i16x8_u" | b"extract_lane" | b"ge_s" | b"ge_u" | b"gt_s" | b"gt_u"
+            | b"le_s" | b"le_u" | b"lt_s" | b"lt_u" | b"max_s" | b"max_u" | b"min_s" | b"min_u"
+            | b"mul" | b"ne" | b"neg" | b"relaxed_dot_i8x16_i7x16_add_s"
+            | b"relaxed_laneselect" | b"relaxed_trunc_f32x4_s" | b"relaxed_trunc_f32x4_u"
+            | b"relaxed_trunc_f64x2_s_zero" | b"relaxed_trunc_f64x2_u_zero" | b"replace_lane"
+            | b"shl" | b"shr_s" | b"shr_u" | b"splat" | b"sub" | b"trunc_sat_f32x4_s"
+            | b"trunc_sat_f32x4_u" | b"trunc_sat_f64x2_s_zero" | b"trunc_sat_f64x2_u_zero"
+        );
+    }
+    if word.starts_with(b"i64x2.") {
+        let Some(op) = word.get(6..) else {
+            return false;
+        };
+        return matches!(op,
+            b"abs" | b"add" | b"all_true" | b"bitmask" | b"eq" | b"extend_high_i32x4_s"
+            | b"extend_high_i32x4_u" | b"extend_low_i32x4_s" | b"extend_low_i32x4_u"
+            | b"extmul_high_i32x4_s" | b"extmul_high_i32x4_u" | b"extmul_low_i32x4_s"
+            | b"extmul_low_i32x4_u" | b"extract_lane" | b"ge_s" | b"gt_s" | b"le_s" | b"lt_s"
+            | b"mul" | b"ne" | b"neg" | b"relaxed_laneselect" | b"replace_lane" | b"shl"
+            | b"shr_s" | b"shr_u" | b"splat" | b"sub"
+        );
+    }
+    if word.starts_with(b"f32x4.") {
+        let Some(op) = word.get(6..) else {
+            return false;
+        };
+        return matches!(op,
+            b"abs" | b"add" | b"ceil" | b"convert_i32x4_s" | b"convert_i32x4_u"
+            | b"demote_f64x2_zero" | b"div" | b"eq" | b"extract_lane" | b"floor" | b"ge"
+            | b"gt" | b"le" | b"lt" | b"max" | b"min" | b"mul" | b"ne" | b"nearest" | b"neg"
+            | b"pmax" | b"pmin" | b"relaxed_madd" | b"relaxed_max" | b"relaxed_min"
+            | b"relaxed_nmadd" | b"replace_lane" | b"splat" | b"sqrt" | b"sub" | b"trunc"
+        );
+    }
+    if word.starts_with(b"f64x2.") {
+        let Some(op) = word.get(6..) else {
+            return false;
+        };
+        return matches!(op,
+            b"abs" | b"add" | b"ceil" | b"convert_low_i32x4_s" | b"convert_low_i32x4_u"
+            | b"div" | b"eq" | b"extract_lane" | b"floor" | b"ge" | b"gt" | b"le" | b"lt"
+            | b"max" | b"min" | b"mul" | b"ne" | b"nearest" | b"neg" | b"pmax" | b"pmin"
+            | b"promote_low_f32x4" | b"relaxed_madd" | b"relaxed_max" | b"relaxed_min"
+            | b"relaxed_nmadd" | b"replace_lane" | b"splat" | b"sqrt" | b"sub" | b"trunc"
+        );
+    }
+    !module
+        || matches!(word.first(), Some(b'0'..=b'9' | b'+' | b'-'))
+        || word.starts_with(b"align=")
+        || word.starts_with(b"offset=")
+        || matches!(word,
+            b"any" | b"any.convert_extern" | b"anyref" | b"array" | b"array.copy"
+            | b"array.fill" | b"array.get" | b"array.get_s" | b"array.get_u" | b"array.init_data"
+            | b"array.init_elem" | b"array.len" | b"array.new" | b"array.new_data"
+            | b"array.new_default" | b"array.new_elem" | b"array.new_fixed" | b"array.set"
+            | b"arrayref" | b"block" | b"br" | b"br_if" | b"br_on_cast" | b"br_on_cast_fail"
+            | b"br_on_non_null" | b"br_on_null" | b"br_table" | b"call" | b"call_indirect"
+            | b"call_ref" | b"catch" | b"catch_all" | b"catch_all_ref" | b"catch_ref"
+            | b"data" | b"data.drop" | b"declare" | b"drop" | b"elem" | b"elem.drop" | b"else"
+            | b"end" | b"eq" | b"eqref" | b"exn" | b"exnref" | b"export" | b"extern"
+            | b"extern.convert_any" | b"externref" | b"f32" | b"f64" | b"field" | b"final"
+            | b"func" | b"funcref" | b"global" | b"global.get" | b"global.set" | b"i16"
+            | b"i31" | b"i31.get_s" | b"i31.get_u" | b"i31ref" | b"i32" | b"i64" | b"i8"
+            | b"if" | b"import" | b"item" | b"local" | b"local.get" | b"local.set" | b"local.tee"
+            | b"loop" | b"memory" | b"memory.copy" | b"memory.fill" | b"memory.grow"
+            | b"memory.init" | b"memory.size" | b"module" | b"mut" | b"noexn" | b"noextern"
+            | b"nofunc" | b"none" | b"nop" | b"null" | b"nullexnref" | b"nullexternref"
+            | b"nullfuncref" | b"nullref" | b"offset" | b"param" | b"rec" | b"ref"
+            | b"ref.as_non_null" | b"ref.cast" | b"ref.eq" | b"ref.func" | b"ref.i31"
+            | b"ref.is_null" | b"ref.null" | b"ref.test" | b"result" | b"return"
+            | b"return_call" | b"return_call_indirect" | b"return_call_ref" | b"select"
+            | b"start" | b"struct" | b"struct.get" | b"struct.get_s" | b"struct.get_u"
+            | b"struct.new" | b"struct.new_default" | b"struct.set" | b"structref" | b"sub"
+            | b"table" | b"table.copy" | b"table.fill" | b"table.get" | b"table.grow"
+            | b"table.init" | b"table.set" | b"table.size" | b"tag" | b"then" | b"throw"
+            | b"throw_ref" | b"try_table" | b"type" | b"unreachable" | b"v128"
+            | b"binary" | b"quote" | b"definition" | b"instance"
+        )
+}
+
+impl Immediate {
+    fn complete(self) -> bool {
+        matches!(self, Immediate::ExpectOpcode | Immediate::AfterLiteral)
+    }
+
+    fn accept(self, word: &[u8], module: bool) -> Option<Immediate> {
+        use Immediate::{AfterLiteral, Indices, ExpectOpcode, Lanes, ExpectShape};
+        match self {
+            ExpectShape => {
+                if word == b"i8x16" {
+                    Some(Lanes(8, false, 16))
+                } else if word == b"i16x8" {
+                    Some(Lanes(16, false, 8))
+                } else if word == b"i32x4" {
+                    Some(Lanes(32, false, 4))
+                } else if word == b"i64x2" {
+                    Some(Lanes(64, false, 2))
+                } else if word == b"f32x4" {
+                    Some(Lanes(32, true, 4))
+                } else if word == b"f64x2" {
+                    Some(Lanes(64, true, 2))
+                } else {
+                    None
+                }
+            }
+            Lanes(width, float, left) => {
+                let valid = if float {
+                    float_literal(word, width)
+                } else {
+                    integer_literal(word, width, true).is_some()
+                };
+                if !valid {
+                    None
+                } else if left <= 1 {
+                    Some(AfterLiteral)
+                } else {
+                    Some(Lanes(width, float, left - 1))
+                }
+            }
+            Indices(left) => {
+                integer_literal(word, 8, false)?;
+                if left <= 1 {
+                    Some(AfterLiteral)
+                } else {
+                    Some(Indices(left - 1))
+                }
+            }
+            AfterLiteral | ExpectOpcode => {
+                if matches!(word.first(), Some(b'0'..=b'9' | b'+' | b'-'))
+                    && !float_literal(word, 64)
+                {
+                    return None;
+                }
+                if !keyword(word, module)
+                    || (matches!(self, AfterLiteral) && float_literal(word, 64))
+                {
+                    return None;
+                }
+                if word.starts_with(b"align=") {
+                    let alignment = integer_literal(word.get(6..)?, 64, false)?;
+                    if !alignment.is_power_of_two() {
+                        return None;
+                    }
+                    Some(ExpectOpcode)
+                } else if word.starts_with(b"offset=") {
+                    integer_literal(word.get(7..)?, 64, false)?;
+                    Some(ExpectOpcode)
+                } else if word == b"i8x16.shuffle" {
+                    Some(Indices(16))
+                } else if word.ends_with(b".extract_lane")
+                    || word.ends_with(b".extract_lane_s")
+                    || word.ends_with(b".extract_lane_u")
+                    || word.ends_with(b".replace_lane")
+                {
+                    Some(Indices(1))
+                } else if word == b"v128.const" {
+                    Some(ExpectShape)
+                } else if word == b"i32.const" {
+                    Some(Lanes(32, false, 1))
+                } else if word == b"i64.const" {
+                    Some(Lanes(64, false, 1))
+                } else if word == b"f32.const" {
+                    Some(Lanes(32, true, 1))
+                } else if word == b"f64.const" {
+                    Some(Lanes(64, true, 1))
+                } else {
+                    Some(ExpectOpcode)
+                }
+            }
+        }
+    }
+}
+
+pub fn check_text_tokens(input: &[u8]) -> Result<(), Error> {
+    scan(input, false)
+}
+
+pub fn check_module_tokens(input: &[u8]) -> Result<(), Error> {
+    scan(input, true)?;
+    check_type_uses(input)
+}
+
+fn scan(input: &[u8], module: bool) -> Result<(), Error> {
+    let mut reader = Reader {
+        bytes: input,
+        end: input.len(),
+    };
+    if std::str::from_utf8(input).is_err() {
+        return Err(reader.error(Kind::Malformed));
+    }
+    let mut depth = 0usize;
+    let mut annotation = 0usize;
+    let mut names = 0usize;
+    let mut immediate = Immediate::ExpectOpcode;
+    while !reader.bytes.is_empty() {
+        let token = reader.bytes;
+        let error = reader.error(Kind::Malformed);
+        let byte = reader.byte()?;
+        match byte {
+            b' ' | b'\t' | b'\n' | b'\r' => {}
+            b';' => {
+                if reader.eat(b';') {
+                    while !reader.bytes.is_empty() {
+                        let c = reader.byte()?;
+                        if c == b'\n' || c == b'\r' {
+                            break;
+                        }
+                    }
+                }
+            }
+            b'(' => {
+                if reader.eat(b';') {
+                    reader.comment()?;
+                    continue;
+                }
+                depth = depth.checked_add(1).ok_or(reader.error(Kind::Limit))?;
+                if annotation == 0 && reader.eat(b'@') {
+                    reader.identifier()?;
+                    annotation = depth;
+                } else if annotation == 0 {
+                    if !immediate.complete() {
+                        return Err(error);
+                    }
+                    immediate = Immediate::ExpectOpcode;
+                    names = 0;
+                }
+            }
+            b')' => {
+                if annotation == depth {
+                    annotation = 0;
+                } else if annotation == 0 {
+                    if !immediate.complete() {
+                        return Err(error);
+                    }
+                    immediate = Immediate::ExpectOpcode;
+                    names = 0;
+                }
+                depth = depth.checked_sub(1).ok_or(error)?;
+            }
+            b'"' => {
+                if annotation == 0 && !immediate.complete() {
+                    return Err(error);
+                }
+                reader.string(annotation == 0 && names != 0)?;
+                if annotation == 0 {
+                    if !reader.separated() {
+                        return Err(error);
+                    }
+                    names = names.saturating_sub(1);
+                }
+            }
+            0..=31 | 127..=255 => return Err(error),
+            _ => {
+                if annotation == 0 && byte == b'$' {
+                    if !immediate.complete() {
+                        return Err(error);
+                    }
+                    reader.identifier()?;
+                    if !reader.separated() {
+                        return Err(error);
+                    }
+                    continue;
+                }
+                while let Some(c) = reader.bytes.first() {
+                    if *c <= 32 || *c >= 127 || matches!(*c, b'"' | b'(' | b')' | b';') {
+                        break;
+                    }
+                    reader.byte()?;
+                }
+                if annotation == 0 {
+                    if !reader.separated() {
+                        return Err(error);
+                    }
+                    let width = token.len().saturating_sub(reader.bytes.len());
+                    let word = token.get(..width).ok_or(error)?;
+                    immediate = immediate.accept(word, module).ok_or(error)?;
+                    names = if word == b"import" {
+                        2
+                    } else if word == b"export" {
+                        1
+                    } else {
+                        0
+                    };
+                }
+            }
+        }
+    }
+    if depth != 0 || !immediate.complete() {
+        return Err(reader.error(Kind::Malformed));
+    }
+    Ok(())
+}
+
+#[total]
+fn string_hex(byte: u8) -> Option<u8>
+    ensures {
+        result ≡ cond (leb 48 byte && leb byte 57) (Some (byte - 48))
+            (cond (leb 65 byte && leb byte 70) (Some (byte - 55))
+                (cond (leb 97 byte && leb byte 102) (Some (byte - 87)) None))
+    }
+    ensures bound { (digit : ℕ) → result ≡ Some digit → digit < 16 }
+{
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+impl Reader<'_> {
+    fn string_byte(&mut self, first: u8) -> Result<u8, Error> {
+        let Some(high) = string_hex(first) else {
+            return Err(self.error(Kind::Malformed));
+        };
+        let Some(low) = string_hex(self.byte()?) else {
+            return Err(self.error(Kind::Malformed));
+        };
+        Ok(high * 16 + low)
+    }
+
+    fn string_scalar(&mut self) -> Result<char, Error> {
+        if self.byte()? != b'{' {
+            return Err(self.error(Kind::Malformed));
+        }
+        let mut value = 0u32;
+        let mut next = self.byte()?;
+        loop {
+            let Some(digit) = string_hex(next) else {
+                return Err(self.error(Kind::Malformed));
+            };
+            if value >= 0x11000 {
+                return Err(self.error(Kind::Malformed));
+            }
+            value = value * 16 + digit as u32;
+            next = self.byte()?;
+            if next == b'}' {
+                return char::from_u32(value).ok_or(self.error(Kind::Malformed));
+            }
+            if next == b'_' {
+                next = self.byte()?;
+            }
+        }
+    }
+
+    fn string_continuation(&mut self) -> Result<u8, Error> {
+        if self.byte()? != b'\\' {
+            return Err(self.error(Kind::Malformed));
+        }
+        let first = self.byte()?;
+        self.string_byte(first)
+    }
+
+    fn string_utf8(&mut self, lead: u8) -> Result<usize, Error> {
+        if lead < 0xc2 || lead > 0xf4 {
+            return Err(self.error(Kind::Malformed));
+        }
+        let second = self.string_continuation()?;
+        if lead < 0xe0 {
+            if std::str::from_utf8(&[lead, second]).is_err() {
+                return Err(self.error(Kind::Malformed));
+            }
+            return Ok(2);
+        }
+        let third = self.string_continuation()?;
+        if lead < 0xf0 {
+            if std::str::from_utf8(&[lead, second, third]).is_err() {
+                return Err(self.error(Kind::Malformed));
+            }
+            return Ok(3);
+        }
+        let fourth = self.string_continuation()?;
+        if std::str::from_utf8(&[lead, second, third, fourth]).is_err() {
+            return Err(self.error(Kind::Malformed));
+        }
+        Ok(4)
+    }
+
+    fn string(&mut self, name: bool) -> Result<(), Error> {
+        let mut length = 0usize;
+        loop {
+            let byte = self.byte()?;
+            if byte == b'"' {
+                return Ok(());
+            }
+            if byte < 0x20 || byte == 0x7f {
+                return Err(self.error(Kind::Malformed));
+            }
+            let width = if byte == b'\\' {
+                match self.byte()? {
+                    b't' | b'n' | b'r' | b'"' | b'\'' | b'\\' => 1,
+                    b'u' => self.string_scalar()?.len_utf8(),
+                    first => {
+                        let decoded = self.string_byte(first)?;
+                        if name && decoded >= 0x80 {
+                            self.string_utf8(decoded)?
+                        } else {
+                            1
+                        }
+                    }
+                }
+            } else {
+                1
+            };
+            let Some(total) = length.checked_add(width) else {
+                return Err(self.error(Kind::Malformed));
+            };
+            if total > 0xffff_ffff {
+                return Err(self.error(Kind::Malformed));
+            }
+            length = total;
+        }
+    }
+}
+
+fn integer_literal(word: &[u8], width: u32, signed: bool) -> Option<u64> {
+    let max = match width {
+        8 => 0xffu64,
+        16 => 0xffff,
+        32 => 0xffff_ffff,
+        64 => u64::MAX,
+        _ => return None,
+    };
+    let (first, rest) = word.split_first()?;
+    let (digits, limit) = if signed && *first == b'-' {
+        (rest, max / 2 + 1)
+    } else if signed && *first == b'+' {
+        (rest, max / 2)
+    } else {
+        (word, max)
+    };
+    let (body, base) = if digits.len() >= 2 && digits[0] == b'0' && digits[1] == b'x' {
+        (&digits[2..], 16u64)
+    } else {
+        (digits, 10u64)
+    };
+    let mut value = 0u64;
+    let mut after_digit = false;
+    for &byte in body {
+        if byte == b'_' && after_digit {
+            after_digit = false;
+            continue;
+        }
+        let digit = string_hex(byte)?;
+        if digit as u64 >= base {
+            return None;
+        }
+        value = value.checked_mul(base)?.checked_add(digit as u64)?;
+        after_digit = true;
+    }
+    if after_digit && value <= limit {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+impl Reader<'_> {
+    fn float_sign(&mut self) {
+        if !self.eat(b'-') {
+            self.eat(b'+');
+        }
+    }
+
+    fn float_digits(&mut self, hex: bool, optional: bool) -> bool {
+        let mut complete = optional;
+        while let Some((first, rest)) = self.bytes.split_first() {
+            let Some(digit) = string_hex(*first) else {
+                break;
+            };
+            if !hex && digit >= 10 {
+                break;
+            }
+            self.bytes = rest;
+            complete = !self.eat(b'_');
+        }
+        complete
+    }
+}
+
+fn float_payload(bytes: &[u8], width: u32) -> bool {
+    let mut value = 0u64;
+    let mut after_digit = false;
+    for &byte in bytes {
+        if byte == b'_' && after_digit {
+            after_digit = false;
+            continue;
+        }
+        let Some(digit) = string_hex(byte) else {
+            return false;
+        };
+        if value >= 0x1_0000_0000_0000 || (width == 32 && value >= 0x8_0000) {
+            return false;
+        }
+        value = value * 16 + digit as u64;
+        after_digit = true;
+    }
+    after_digit && value != 0
+}
+
+fn rounds_to_finite(magnitude: &[u8], hex: bool, width: u32) -> bool {
+    let midpoint: &[u8] = if width == 32 {
+        b"340282356779733661637539395458142568448"
+    } else {
+        b"179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792"
+    };
+    let mut digits = 0u128;
+    let mut fractional = 0u128;
+    let mut smaller = false;
+    let mut compared = false;
+    let mut point = false;
+    let mut exponent = false;
+    let mut negative = false;
+    let mut shift = 0u128;
+    for &c in magnitude {
+        if c == b'_' {
+            continue;
+        }
+        if exponent {
+            if c == b'-' {
+                negative = true;
+            } else if c != b'+' {
+                shift = shift
+                    .saturating_mul(10)
+                    .saturating_add((c as u128).saturating_sub(48));
+            }
+        } else if c == b'.' {
+            point = true;
+        } else if matches!(c, b'p' | b'P') || (!hex && matches!(c, b'e' | b'E')) {
+            exponent = true;
+        } else if hex {
+            let Some(n) = string_hex(c) else {
+                return false;
+            };
+            if point {
+                fractional = fractional.saturating_add(4);
+            }
+            for bit in [8u8, 4, 2, 1] {
+                if digits != 0 || n & bit != 0 {
+                    digits = digits.saturating_add(1);
+                    if digits <= (if width == 32 { 25 } else { 54 }) {
+                        smaller = smaller || n & bit == 0;
+                    }
+                }
+            }
+        } else {
+            if point {
+                fractional = fractional.saturating_add(1);
+            }
+            if digits != 0 || c != b'0' {
+                if !compared && digits < midpoint.len() as u128 {
+                    if let Some(bound) = midpoint.get(digits as usize) {
+                        smaller = c < *bound;
+                        compared = c != *bound;
+                    }
+                }
+                digits = digits.saturating_add(1);
+            }
+        }
+    }
+    if digits == 0 {
+        return true;
+    }
+    let limit = if hex {
+        if width == 32 { 128 } else { 1024 }
+    } else {
+        midpoint.len() as u128
+    };
+    let below = if hex {
+        smaller || digits < (if width == 32 { 25 } else { 54 })
+    } else {
+        smaller || (!compared && digits < limit)
+    };
+    let left = digits.saturating_add(if negative { 0 } else { shift });
+    let right = fractional
+        .saturating_add(limit)
+        .saturating_add(if negative { shift } else { 0 });
+    left < right || (left == right && below)
+}
+
+fn float_literal(word: &[u8], width: u32) -> bool {
+    if width != 32 && width != 64 {
+        return false;
+    }
+    let mut reader = Reader {
+        bytes: word,
+        end: word.len(),
+    };
+    reader.float_sign();
+    let magnitude = reader.bytes;
+    if magnitude == b"inf" || magnitude == b"nan" {
+        return true;
+    }
+    if reader.eat(b'n') {
+        return reader.eat(b'a')
+            && reader.eat(b'n')
+            && reader.eat(b':')
+            && reader.eat(b'0')
+            && reader.eat(b'x')
+            && float_payload(reader.bytes, width);
+    }
+    let hex = reader.eat(b'0') && reader.eat(b'x');
+    if !hex {
+        reader.bytes = magnitude;
+    }
+    let finite = reader.bytes;
+    if !reader.float_digits(hex, false) {
+        return false;
+    }
+    if reader.eat(b'.') && !reader.float_digits(hex, true) {
+        return false;
+    }
+    let exponent = if hex {
+        reader.eat(b'p') || reader.eat(b'P')
+    } else {
+        reader.eat(b'e') || reader.eat(b'E')
+    };
+    if exponent {
+        reader.float_sign();
+        if !reader.float_digits(false, false) {
+            return false;
+        }
+    }
+    reader.bytes.is_empty() && rounds_to_finite(finite, hex, width)
+}
+
+impl<'a> Reader<'a> {
+    fn type_token(&mut self) -> Result<&'a [u8], Error> {
+        while !self.bytes.is_empty() {
+            let start = self.bytes;
+            match self.byte()? {
+                b' ' | b'\t' | b'\n' | b'\r' => continue,
+                b';' => {
+                    if self.eat(b';') {
+                        while !self.bytes.is_empty() && !matches!(self.byte()?, b'\n' | b'\r') {}
+                    }
+                    continue;
+                }
+                b'(' => {
+                    if self.eat(b';') {
+                        self.comment()?;
+                        continue;
+                    }
+                }
+                b')' => {}
+                b'"' => self.string(false)?,
+                b'$' => self.identifier()?,
+                _ => {
+                    while !self.separated() {
+                        self.byte()?;
+                    }
+                }
+            }
+            return start
+                .get(..start.len().saturating_sub(self.bytes.len()))
+                .ok_or(self.error(Kind::Malformed));
+        }
+        Ok(b"")
+    }
+
+    fn type_name(&mut self, table: bool) -> Result<&'a [u8], Error> {
+        let start = self.bytes;
+        let word = self.type_token()?;
+        if word.starts_with(b"$") || (table && integer_literal(word, 32, false).is_some()) {
+            return Ok(word);
+        }
+        self.bytes = start;
+        Ok(b"")
+    }
+
+    fn close_group(&mut self) -> Result<(), Error> {
+        let mut depth = 1usize;
+        while depth != 0 {
+            match self.type_token()? {
+                b"" => return Err(self.error(Kind::Malformed)),
+                b"(" => depth = depth.saturating_add(1),
+                b")" => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn check_aggregate_indices(&mut self) -> Result<(), Error> {
+        let mut fields: Vec<&[u8]> = Vec::new();
+        let mut opening = false;
+        loop {
+            let error = self.error(Kind::Malformed);
+            let word = self.type_token()?;
+            match word {
+                b"" => return Ok(()),
+                b"struct" if opening => fields = Vec::new(),
+                b"field" if opening => {
+                    let name = self.type_name(false)?;
+                    if !name.is_empty() {
+                        if fields.len() >= crate::MAX_ENTRIES {
+                            return Ok(());
+                        }
+                        for previous in &fields {
+                            if same_identifier(name, previous)? {
+                                return Err(error);
+                            }
+                        }
+                        fields.push(name);
+                    }
+                }
+                b"struct.get"
+                | b"struct.get_s"
+                | b"struct.get_u"
+                | b"struct.set"
+                | b"array.new_fixed" => {
+                    if self.type_name(true)?.is_empty() {
+                        return Err(error);
+                    }
+                    let arg = self.type_name(true)?;
+                    if arg.is_empty() || (word == b"array.new_fixed" && arg.starts_with(b"$")) {
+                        return Err(error);
+                    }
+                }
+                _ => {}
+            }
+            opening = word == b"(";
+        }
+    }
+
+    fn lane_argument(&mut self) -> Result<(), Error> {
+        let error = self.error(Kind::Malformed);
+        let mut word = self.type_token()?;
+        if word.starts_with(b"$") {
+            word = self.type_token()?;
+        } else if integer_literal(word, 32, false).is_some() {
+            let start = self.bytes;
+            let next = self.type_token()?;
+            if next.starts_with(b"offset=")
+                || next.starts_with(b"align=")
+                || integer_literal(next, 8, false).is_some()
+            {
+                word = next;
+            } else {
+                self.bytes = start;
+            }
+        }
+        if word.starts_with(b"offset=") {
+            word = self.type_token()?;
+        }
+        if word.starts_with(b"align=") {
+            word = self.type_token()?;
+        }
+        if integer_literal(word, 8, false).is_none() {
+            return Err(error);
+        }
+        let start = self.bytes;
+        let next = self.type_token()?;
+        if next.starts_with(b"offset=") || next.starts_with(b"align=") {
+            return Err(error);
+        }
+        self.bytes = start;
+        Ok(())
+    }
+
+    fn inline_import(&mut self) -> Result<bool, Error> {
+        loop {
+            let start = self.bytes;
+            if self.type_token()? == b"(" {
+                let head = self.type_token()?;
+                if head == b"export" || head == b"import" {
+                    self.type_token()?;
+                    if head == b"import" {
+                        self.type_token()?;
+                    }
+                    if self.type_token()? == b")" {
+                        if head == b"import" {
+                            return Ok(true);
+                        }
+                        continue;
+                    }
+                }
+            }
+            self.bytes = start;
+            return Ok(false);
+        }
+    }
+
+    fn type_values(
+        &mut self,
+        values: &mut Vec<u8>,
+        group: &[u8],
+        names: bool,
+        locals: &mut Vec<&'a [u8]>,
+    ) -> Result<bool, Error> {
+        let error = self.error(Kind::Malformed);
+        let name = self.type_name(false)?;
+        let named = !name.is_empty();
+        if named && (!names || group == b"result") {
+            return Err(error);
+        }
+        if named {
+            if locals.len() >= crate::MAX_ENTRIES {
+                return Ok(false);
+            }
+            for prior in locals.as_slice() {
+                if same_identifier(prior, name)? {
+                    return Err(error);
+                }
+            }
+            locals.push(name);
+        }
+        let mut seen = false;
+        loop {
+            let word = self.type_token()?;
+            if word == b")" {
+                if named && !seen {
+                    return Err(error);
+                }
+                return Ok(true);
+            }
+            if word.starts_with(b"$") || (seen && named) {
+                return Err(error);
+            }
+            let code = if word == b"i32" {
+                1u8
+            } else if word == b"i64" {
+                2
+            } else if word == b"f32" {
+                3
+            } else if word == b"f64" {
+                4
+            } else if word == b"v128" {
+                5
+            } else {
+                return Ok(false);
+            };
+            if group != b"local" {
+                values.push(if group == b"result" { code | 128 } else { code });
+            }
+            seen = true;
+        }
+    }
+}
+
+fn identifier_bytes(input: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut reader = Reader {
+        bytes: input,
+        end: input.len(),
+    };
+    if !reader.eat(b'$') || !reader.eat(b'"') {
+        return Ok(reader.bytes.to_vec());
+    }
+    let mut bytes = Vec::new();
+    loop {
+        match reader.byte()? {
+            b'"' => return Ok(bytes),
+            b'\\' => match reader.byte()? {
+                b't' => bytes.push(b'\t'),
+                b'r' => bytes.push(b'\r'),
+                b'n' => bytes.push(b'\n'),
+                c @ (b'"' | b'\'' | b'\\') => bytes.push(c),
+                b'u' => {
+                    let ch = reader.string_scalar()?;
+                    bytes.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+                first => bytes.push(reader.string_byte(first)?),
+            },
+            byte => bytes.push(byte),
+        }
+    }
+}
+
+fn same_identifier(left: &[u8], right: &[u8]) -> Result<bool, Error> {
+    if left == right {
+        return Ok(true);
+    }
+    if !left.starts_with(b"$")
+        || !right.starts_with(b"$")
+        || (!left.starts_with(b"$\"") && !right.starts_with(b"$\""))
+    {
+        return Ok(false);
+    }
+    Ok(identifier_bytes(left)?.as_slice() == identifier_bytes(right)?.as_slice())
+}
+
+fn resolve_type_uses<'a>(
+    types: &mut Vec<(&'a [u8], Vec<u8>)>,
+    uses: Vec<(&'a [u8], Vec<u8>, Error)>,
+) -> Result<(), Error> {
+    for (index, values, error) in uses {
+        let number = integer_literal(index, 32, false);
+        let mut position = 0u64;
+        let mut found = false;
+        for entry in types.as_slice() {
+            if index.is_empty() {
+                if entry.1.as_slice() == values.as_slice() {
+                    found = true;
+                    break;
+                }
+            } else if same_identifier(index, entry.0)? || number == Some(position) {
+                if entry.1.as_slice() != values.as_slice() {
+                    return Err(error);
+                }
+                found = true;
+                break;
+            }
+            position = position.saturating_add(1);
+        }
+        if !found {
+            if !index.is_empty() {
+                return Err(error);
+            }
+            types.push((b"", values));
+        }
+    }
+    Ok(())
+}
+
+fn check_type_uses(input: &[u8]) -> Result<(), Error> {
+    let mut open = false;
+    for &byte in input {
+        if open && byte == b'@' {
+            return Ok(());
+        }
+        open = byte == b'(';
+    }
+    let mut reader = Reader {
+        bytes: input,
+        end: input.len(),
+    };
+    let mut types: Vec<(&[u8], Vec<u8>)> = Vec::new();
+    reader.check_aggregate_indices()?;
+    reader.bytes = input;
+    let mut uses = Vec::new();
+    let mut labels: Vec<(usize, &[u8], bool)> = Vec::new();
+    let mut conditionals: Vec<(usize, u8)> = Vec::new();
+    let mut depth = 0usize;
+    let mut field_depth = 1usize;
+    let mut defined = false;
+    let mut importing = false;
+    let mut started = false;
+    let mut identifiers: Vec<(&[u8], &[u8])> = Vec::new();
+    let mut folded_labels: Vec<(usize, &[u8])> = Vec::new();
+    loop {
+        let error = reader.error(Kind::Malformed);
+        let mut head = reader.type_token()?;
+        if head.is_empty() {
+            if !labels.is_empty() {
+                return Err(error);
+            }
+            return resolve_type_uses(&mut types, uses);
+        }
+        if head == b")" {
+            if depth == field_depth {
+                importing = false;
+            }
+            if let Some(label) = folded_labels.last() {
+                if label.0 == depth {
+                    folded_labels.pop();
+                }
+            }
+            if let Some(label) = labels.last() {
+                if label.0 == depth {
+                    return Err(error);
+                }
+            }
+            if let Some(branch) = conditionals.last() {
+                if branch.0 == depth {
+                    if branch.1 == 0 {
+                        return Err(error);
+                    }
+                    conditionals.pop();
+                }
+            }
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        let folded = head == b"(";
+        if let Some(branch) = conditionals.last_mut() {
+            if branch.0 == depth {
+                if !folded {
+                    return Err(error);
+                }
+                let start = reader.bytes;
+                let part = reader.type_token()?;
+                reader.bytes = start;
+                if part == b"then" && branch.1 == 0 {
+                    branch.1 = 1;
+                } else if part == b"else" && branch.1 == 1 {
+                    branch.1 = 2;
+                } else if branch.1 != 0 || part == b"else" {
+                    return Err(error);
+                }
+            }
+        }
+        if folded {
+            depth = depth.saturating_add(1);
+            head = reader.type_token()?;
+            if head == b"then" || head == b"else" {
+                let Some(branch) = conditionals.last() else {
+                    return Err(error);
+                };
+                if branch.0 != depth.saturating_sub(1) {
+                    return Err(error);
+                }
+                continue;
+            }
+            if head == b"rec" {
+                return Ok(());
+            }
+            if head == b"module" {
+                field_depth = 2;
+                resolve_type_uses(&mut types, uses)?;
+                uses = Vec::new();
+                types = Vec::new();
+                defined = false;
+                identifiers = Vec::new();
+                importing = false;
+                started = false;
+                continue;
+            }
+            if head == b"param" || head == b"result" || head == b"local" {
+                return Err(error);
+            }
+        }
+        if head == b"end" || head == b"else" {
+            let Some((level, label, allow_else)) = labels.pop() else {
+                return Err(error);
+            };
+            let end = reader.type_name(false)?;
+            if folded || level != depth || (!end.is_empty() && !same_identifier(end, label)?) {
+                return Err(error);
+            }
+            if head == b"else" {
+                if !allow_else {
+                    return Err(error);
+                }
+                labels.push((level, label, false));
+            }
+            continue;
+        }
+        let field = folded && depth == field_depth;
+        if field && head == b"export" {
+            if !reader.type_token()?.starts_with(b"\"")
+                || reader.type_token()? != b"("
+                || !matches!(reader.type_token()?, b"func" | b"table" | b"memory" | b"global" | b"tag")
+                || reader.type_name(true)?.is_empty()
+                || reader.type_token()? != b")"
+            {
+                return Err(error);
+            }
+            continue;
+        }
+        if folded && matches!(head, b"catch" | b"catch_ref" | b"catch_all" | b"catch_all_ref") {
+            if matches!(head, b"catch" | b"catch_ref") && reader.type_name(true)?.is_empty() {
+                return Err(error);
+            }
+            if reader.type_name(true)?.is_empty() || reader.type_token()? != b")" {
+                return Err(error);
+            }
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        if field && head == b"start" {
+            if started {
+                return Err(error);
+            }
+            started = true;
+        }
+        if field && head == b"import" {
+            importing = true;
+        }
+        let descriptor = importing && folded && depth == field_depth.saturating_add(1);
+        if (field || descriptor)
+            && matches!(head, b"func" | b"tag" | b"global" | b"memory" | b"table" | b"elem" | b"data")
+        {
+            let start = reader.bytes;
+            let name = reader.type_name(false)?;
+            if !name.is_empty() {
+                if identifiers.len() >= crate::MAX_ENTRIES {
+                    return Ok(());
+                }
+                for previous in &identifiers {
+                    if head == previous.0 && same_identifier(name, previous.1)? {
+                        return Err(error);
+                    }
+                }
+                identifiers.push((head, name));
+            }
+            if head == b"elem" {
+                let mut item = reader.type_token()?;
+                if item == b"declare" {
+                    item = reader.type_token()?;
+                } else if item == b"(" && reader.type_token()? == b"table" {
+                    reader.close_group()?;
+                    if reader.type_token()? != b"(" {
+                        return Err(error);
+                    }
+                    reader.close_group()?;
+                    item = reader.type_token()?;
+                }
+                if item == b")" {
+                    return Err(error);
+                }
+            }
+            reader.bytes = start;
+        }
+        if head.starts_with(b"v128.") && head.ends_with(b"_lane") {
+            reader.lane_argument()?;
+            continue;
+        }
+        if matches!(head, b"br" | b"br_if" | b"br_table" | b"br_on_null" | b"br_on_non_null" | b"call" | b"return_call")
+        {
+            loop {
+                let index = reader.type_name(true)?;
+                if index.is_empty() {
+                    return Err(error);
+                }
+                if index.starts_with(b"$") && head.starts_with(b"br") {
+                    let mut found = false;
+                    for label in &labels {
+                        if same_identifier(index, label.1)? {
+                            found = true;
+                            break;
+                        }
+                    }
+                    for label in &folded_labels {
+                        if same_identifier(index, label.1)? {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        return Err(error);
+                    }
+                }
+                if head != b"br_table" {
+                    break;
+                }
+                let start = reader.bytes;
+                if reader.type_name(true)?.is_empty() {
+                    break;
+                }
+                reader.bytes = start;
+            }
+            continue;
+        }
+        let declaration = folded && (head == b"func" || head == b"tag");
+        let definition = field && head == b"type";
+        let indirect = head == b"call_indirect" || head == b"return_call_indirect";
+        let mut name: &[u8] = b"";
+        if definition
+            || declaration
+            || (field && (head == b"memory" || head == b"global" || head == b"table"))
+        {
+            name = reader.type_name(false)?;
+            if definition {
+                if reader.type_token()? != b"(" || reader.type_token()? != b"func" {
+                    return Ok(());
+                }
+                depth = depth.saturating_add(1);
+            } else if field {
+                if reader.inline_import()? {
+                    if defined {
+                        return Err(error);
+                    }
+                } else {
+                    defined = true;
+                }
+                if !declaration {
+                    continue;
+                }
+            }
+        } else if indirect
+            || head == b"block"
+            || head == b"loop"
+            || head == b"if"
+            || head == b"try_table"
+        {
+            let label = reader.type_name(indirect)?;
+            if !folded && !indirect {
+                labels.push((depth, label, head == b"if"));
+            } else if !indirect {
+                folded_labels.push((depth, label));
+                if head == b"if" {
+                    conditionals.push((depth, 0));
+                }
+            }
+        } else if head != b"select" {
+            if field && head == b"import" && defined {
+                return Err(error);
+            }
+            continue;
+        }
+        let mut index: &[u8] = b"";
+        let mut values = Vec::new();
+        let mut locals = Vec::new();
+        let mut phase = 0u8;
+        let mut inline = false;
+        loop {
+            let start = reader.bytes;
+            if reader.type_token()? != b"(" {
+                reader.bytes = start;
+                break;
+            }
+            let group = reader.type_token()?;
+            if group == b"type" {
+                if definition || phase != 0 {
+                    return Err(error);
+                }
+                index = reader.type_token()?;
+                if index.is_empty()
+                    || index == b")"
+                    || index == b"("
+                    || reader.type_token()? != b")"
+                {
+                    return Err(error);
+                }
+                phase = 1;
+                continue;
+            }
+            let next = if group == b"param" {
+                2u8
+            } else if group == b"result" {
+                3
+            } else if group == b"local" {
+                4
+            } else {
+                reader.bytes = start;
+                break;
+            };
+            if next < phase || (next == 4 && !declaration) {
+                return Err(error);
+            }
+            phase = next;
+            inline = inline || next != 4;
+            if !reader.type_values(&mut values, group, definition || declaration, &mut locals)? {
+                return Ok(());
+            }
+        }
+        if types.len() >= crate::MAX_ENTRIES || uses.len() >= crate::MAX_ENTRIES {
+            return Ok(());
+        }
+        if definition {
+            if !name.is_empty() {
+                for entry in &types {
+                    if same_identifier(entry.0, name)? {
+                        return Err(error);
+                    }
+                }
+            }
+            types.push((name, values));
+        } else if !index.is_empty() {
+            if inline && !values.is_empty() {
+                uses.push((index, values, error));
+            }
+        } else if head != b"select"
+            && (declaration
+                || indirect
+                || values.len() > 1
+                || values.first().is_some_and(|code| *code < 128))
+        {
+            uses.push((index, values, error));
+        }
+    }
+}

@@ -3,7 +3,7 @@
 
 #![targets("x86_64-linux")]
 
-use wasm::Value::{I32, I64};
+use wasm::Value::{F32, F64, I32, I64, V128};
 use wasm::{Fault, Kind, Module, Target};
 
 const MEMORY: &[u8] = b"\0asm\x01\0\0\0\
@@ -32,6 +32,50 @@ fn validated(bytes: &[u8]) -> Module<'_> {
         panic!()
     };
     module
+}
+
+#[test]
+fn double_bits_through_memory() {
+    let module = validated(
+        b"\0asm\x01\0\0\0\x01\x07\x01\x60\x02\x7f\x7c\x01\x7c\x03\x02\x01\0\
+          \x05\x03\x01\0\x01\x07\x05\x01\x01x\0\0\
+          \x0a\x10\x01\x0e\0\x20\0\x20\x01\x39\x03\x01\x20\0\x2b\0\x01\x0b",
+    );
+    let mut instance = module.instantiate().unwrap();
+    let nan = F64(0xfff0_0123_4567_89ab);
+    assert!(instance.invoke("x", &[I32(0), nan]) == Ok(Some(nan)));
+    let mut bytes = [0; 8];
+    instance.read_memory(1, &mut bytes).unwrap();
+    assert!(&bytes == b"\xab\x89\x67\x45\x23\x01\xf0\xff");
+    let trap = Fault::MemoryBounds {
+        function: 0,
+        offset: 42,
+    };
+    assert!(instance.invoke("x", &[I32(65528), nan]) == Err(trap));
+}
+
+#[test]
+fn float_bits_through_memory() {
+    let module = validated(
+        b"\0asm\x01\0\0\0\x01\x07\x01\x60\x02\x7f\x7d\x01\x7d\x03\x02\x01\0\
+          \x05\x03\x01\0\x01\x07\x05\x01\x01x\0\0\
+          \x0a\x10\x01\x0e\0\x20\0\x20\x01\x38\x02\x01\x20\0\x2a\0\x01\x0b",
+    );
+    let mut instance = module.instantiate().unwrap();
+    for (address, effective, bits) in [(0, 1, 0x8000_0000), (65531, 65532, 0x7f80_0123)] {
+        assert!(instance.invoke("x", &[I32(address), F32(bits)]) == Ok(Some(F32(bits))));
+        let mut bytes = [0; 4];
+        instance.read_memory(effective, &mut bytes).unwrap();
+        assert!(bytes == bits.to_le_bytes());
+    }
+    let trap = Fault::MemoryBounds {
+        function: 0,
+        offset: 42,
+    };
+    assert!(instance.invoke("x", &[I32(65532), F32(0)]) == Err(trap));
+    let mut last = [0; 4];
+    instance.read_memory(65532, &mut last).unwrap();
+    assert!(&last == b"\x23\x01\x80\x7f");
 }
 
 #[test]
@@ -204,6 +248,127 @@ fn bulk_ranges_and_budgets() {
     assert!(instance.invoke("u8", &[I32(65535)]) == Ok(Some(I32(0))));
 }
 
+const INIT: &[u8] = b"\0asm\x01\0\0\0\
+    \x01\x0a\x02\x60\x03\x7f\x7f\x7f\0\x60\0\0\x03\x04\x03\0\0\x01\
+    \x05\x03\x01\0\x01\x07\x0d\x03\x01i\0\0\x01a\0\x01\x01d\0\x02\
+    \x0c\x01\x02\x0a\x21\x03\
+    \x0c\0\x20\0\x20\x01\x20\x02\xfc\x08\x01\0\x0b\
+    \x0c\0\x20\0\x20\x01\x20\x02\xfc\x08\0\0\x0b\
+    \x05\0\xfc\x09\x01\x0b\
+    \x0b\x10\x02\0\x41\0\x0b\x04seed\x01\x04abcd";
+
+#[test]
+fn memory_init_ranges_and_budget() {
+    let module = validated(INIT);
+    let mut instance = module.instantiate().unwrap();
+    let mut bytes = [0; 4];
+    let all = [I32(0), I32(0), I32(4)];
+    assert!(instance.invoke_with_budget("i", &all, 10) == Err(Fault::Budget));
+    instance.read_memory(0, &mut bytes).unwrap();
+    assert!(&bytes == b"seed");
+    assert!(instance.invoke_with_budget("i", &all, 12) == Ok(None));
+    instance.read_memory(0, &mut bytes).unwrap();
+    assert!(&bytes == b"abcd");
+    assert!(instance.invoke_with_budget("i", &[I32(65536), I32(4), I32(0)], 8) == Ok(None));
+    assert!(instance.invoke_with_budget("i", &[I32(65534), I32(2), I32(2)], 10) == Ok(None));
+    let trap = Fault::MemoryBounds {
+        function: 0,
+        offset: 60,
+    };
+    for (dst, src, count) in [
+        (65537, 0, 0),
+        (0, 5, 0),
+        (65535, 0, 2),
+        (0, 3, 2),
+        (u32::MAX, 0, 1),
+        (0, u32::MAX, 1),
+        (1, 1, u32::MAX),
+    ] {
+        assert!(instance.invoke("i", &[I32(dst), I32(src), I32(count)]) == Err(trap));
+        instance.read_memory(0, &mut bytes).unwrap();
+        assert!(&bytes == b"abcd");
+        instance.read_memory(65532, &mut bytes).unwrap();
+        assert!(&bytes == b"\0\0cd");
+    }
+    assert!(instance.invoke("i", &[I32(0), I32(1), I32(3)]) == Ok(None));
+    instance.read_memory(0, &mut bytes).unwrap();
+    assert!(&bytes == b"bcdd");
+}
+
+#[test]
+fn memory_init_active_starts_empty() {
+    let module = validated(INIT);
+    let mut instance = module.instantiate().unwrap();
+    let trap = Fault::MemoryBounds {
+        function: 1,
+        offset: 73,
+    };
+    assert!(instance.invoke("a", &[I32(0), I32(0), I32(1)]) == Err(trap));
+    assert!(instance.invoke("a", &[I32(0), I32(1), I32(0)]) == Err(trap));
+    assert!(instance.invoke("a", &[I32(65536), I32(0), I32(0)]) == Ok(None));
+    let mut bytes = [0; 4];
+    instance.read_memory(0, &mut bytes).unwrap();
+    assert!(&bytes == b"seed");
+}
+
+#[test]
+fn data_drop_persists_per_instance() {
+    let module = validated(INIT);
+    let mut first = module.instantiate().unwrap();
+    let mut second = module.instantiate().unwrap();
+    let args = [I32(0), I32(1), I32(2)];
+    assert!(first.invoke("i", &args) == Ok(None));
+    let trap = Fault::MemoryBounds {
+        function: 0,
+        offset: 60,
+    };
+    for _ in 0..2 {
+        assert!(first.invoke("d", &[]) == Ok(None));
+        assert!(first.invoke("i", &[I32(65536), I32(0), I32(0)]) == Ok(None));
+        assert!(first.invoke("i", &[I32(0), I32(1), I32(0)]) == Err(trap));
+        assert!(first.invoke("i", &[I32(0), I32(0), I32(1)]) == Err(trap));
+    }
+    let mut bytes = [0; 4];
+    first.read_memory(0, &mut bytes).unwrap();
+    assert!(&bytes == b"bced");
+    assert!(second.invoke("i", &args) == Ok(None));
+}
+
+#[test]
+fn data_drop_without_memory() {
+    let module = validated(
+        b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x03\x02\x01\0\x07\x05\x01\x01d\0\0\
+          \x0c\x01\x01\x0a\x07\x01\x05\0\xfc\x09\0\x0b\x0b\x04\x01\x01\x01x",
+    );
+    let mut instance = module.instantiate().unwrap();
+    assert!(instance.memory_pages() == None);
+    for _ in 0..2 {
+        assert!(instance.invoke("d", &[]) == Ok(None));
+    }
+}
+
+#[test]
+fn passive_data_without_memory() {
+    let empty = validated(b"\0asm\x01\0\0\0\x0b\x03\x01\x01\0");
+    assert!(empty.instantiate().unwrap().memory_pages() == None);
+    let nonempty = validated(b"\0asm\x01\0\0\0\x0c\x01\x01\x0b\x06\x01\x01\x03abc");
+    assert!(nonempty.instantiate().unwrap().memory_pages() == None);
+    let zero = validated(b"\0asm\x01\0\0\0\x05\x03\x01\0\0\x0b\x06\x01\x01\x03abc");
+    assert!(zero.instantiate().unwrap().memory_pages() == Some(0));
+}
+
+#[test]
+fn only_active_segments_write_in_order() {
+    let module = validated(
+        b"\0asm\x01\0\0\0\x05\x03\x01\0\x01\x0c\x01\x03\
+          \x0b\x18\x03\0\x41\x01\x0b\x04abcd\x01\x04skip\x02\0\x41\x02\x0b\x02xy",
+    );
+    let mut instance = module.instantiate().unwrap();
+    let mut bytes = [0; 6];
+    instance.read_memory(0, &mut bytes).unwrap();
+    assert!(&bytes == b"\0axyd\0");
+}
+
 #[test]
 fn instantiation_limits() {
     let module = validated(
@@ -227,6 +392,439 @@ fn rejected(sections: &[u8], kind: Kind) {
         panic!()
     };
     assert!(error.kind == kind);
+}
+
+#[test]
+fn data_segment_validation() {
+    rejected(b"\x0b\x04\x01\x01\x02a", Kind::Malformed);
+    rejected(b"\x0c\x01\0\x0b\x04\x01\x01\x01a", Kind::Malformed);
+    rejected(b"\x0c\x01\x01\x0b\x01\0", Kind::Malformed);
+    rejected(b"\x0b\x06\x01\0\x41\0\x0b\0", Kind::Invalid);
+    rejected(b"\x0b\x0a\x02\x01\x01a\0\x41\0\x0b\x01b", Kind::Invalid);
+}
+
+const MEMORY64: &[u8] = b"\0asm\x01\0\0\0\
+    \x01\x2b\x08\x60\0\x01\x7e\x60\x01\x7e\x01\x7e\x60\x01\x7e\x01\x7f\x60\x02\x7e\x7f\0\
+    \x60\x03\x7e\x7f\x7f\0\x60\x03\x7e\x7e\x7e\0\x60\x03\x7e\x7f\x7e\0\x60\x02\x7e\x7e\0\
+    \x03\x0a\x09\0\x01\x02\x03\x02\x04\x05\x06\x07\x05\x04\x01\x05\x01\x02\
+    \x07\x40\x09\x04size\0\0\x04grow\0\x01\x04load\0\x02\x05store\0\x03\x03off\0\x04\
+    \x04init\0\x05\x04copy\0\x06\x04fill\0\x07\x04simd\0\x08\
+    \x0c\x01\x02\x0a\x65\x09\x04\0\x3f\0\x0b\x06\0\x20\0\x40\0\x0b\
+    \x07\0\x20\0\x28\x02\0\x0b\x09\0\x20\0\x20\x01\x36\x02\x01\x0b\
+    \x10\0\x20\0\x28\x02\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\x0b\
+    \x0c\0\x20\0\x20\x01\x20\x02\xfc\x08\x01\0\x0b\
+    \x0c\0\x20\0\x20\x01\x20\x02\xfc\x0a\0\0\x0b\
+    \x0b\0\x20\0\x20\x01\x20\x02\xfc\x0b\0\x0b\
+    \x0e\0\x20\0\x20\x01\xfd\0\x04\0\xfd\x0b\x04\0\x0b\
+    \x0b\x10\x02\0\x42\x01\x0b\x04seed\x01\x04abcd";
+
+#[test]
+fn memory64_limits_and_data() {
+    let max = validated(
+        b"\0asm\x01\0\0\0\x01\x0a\x02\x60\0\x01\x7e\x60\x01\x7e\x01\x7e\
+        \x03\x03\x02\0\x01\x05\x0a\x01\x05\0\x80\x80\x80\x80\x80\x80\x40\
+        \x07\x0f\x02\x04size\0\0\x04grow\0\x01\
+        \x0a\x0d\x02\x04\0\x3f\0\x0b\x06\0\x20\0\x40\0\x0b",
+    );
+    assert!(max.memory_is_64());
+    let mut instance = max.instantiate().unwrap();
+    assert!(instance.memory_pages() == Some(0));
+    assert!(instance.invoke("grow", &[I64(1)]) == Ok(Some(I64(0))));
+    assert!(instance.invoke("grow", &[I64(u64::MAX)]) == Ok(Some(I64(u64::MAX))));
+    assert!(instance.invoke("size", &[]) == Ok(Some(I64(1))));
+    assert!(instance.memory_pages() == Some(1));
+    let min = validated(b"\0asm\x01\0\0\0\x05\x09\x01\x04\x80\x80\x80\x80\x80\x80\x40");
+    assert!(matches!(min.instantiate(), Err(Fault::MemoryLimit)));
+    rejected(
+        b"\x05\x09\x01\x04\x81\x80\x80\x80\x80\x80\x40",
+        Kind::Invalid,
+    );
+    rejected(
+        b"\x05\x0a\x01\x05\0\x81\x80\x80\x80\x80\x80\x40",
+        Kind::Invalid,
+    );
+    rejected(b"\x05\x04\x01\x05\x02\x01", Kind::Invalid);
+    rejected(
+        b"\x05\x03\x01\x04\x01\x0b\x06\x01\0\x41\0\x0b\0",
+        Kind::Invalid,
+    );
+    rejected(
+        b"\x05\x03\x01\0\x01\x0b\x06\x01\0\x42\0\x0b\0",
+        Kind::Invalid,
+    );
+    let high = validated(
+        b"\0asm\x01\0\0\0\x05\x03\x01\x04\x01\x0b\x0c\x01\x02\0\x42\x80\x80\x80\x80\x10\x0b\x01x",
+    );
+    assert!(matches!(high.instantiate(), Err(Fault::DataBounds(0))));
+}
+
+#[test]
+fn memory64_operand_widths() {
+    rejected(
+        b"\x01\x05\x01\x60\0\x01\x7f\x03\x02\x01\0\x05\x03\x01\x04\x01\x0a\x06\x01\x04\0\x3f\0\x0b",
+        Kind::Invalid,
+    );
+    for (flags, op) in [(4, 65), (0, 66)] {
+        let mut sections = b"\x01\x05\x01\x60\0\x01\x7f\x03\x02\x01\0\x05\x03\x01".to_vec();
+        sections.extend_from_slice(&[flags, 1, 10, 9, 1, 7, 0, op, 0, 40, 2, 0, 11]);
+        rejected(&sections, Kind::Invalid);
+    }
+    rejected(
+        b"\x01\x05\x01\x60\0\x01\x7e\x03\x02\x01\0\x05\x03\x01\x04\x01\x0a\x08\x01\x06\0\x41\0\x40\0\x0b",
+        Kind::Invalid,
+    );
+}
+
+#[test]
+fn memory64_offsets_and_growth() {
+    let module = validated(MEMORY64);
+    let mut instance = module.instantiate().unwrap();
+    assert!(instance.invoke("load", &[I64(1)]) == Ok(Some(I32(0x64656573))));
+    assert!(instance.invoke("store", &[I64(65531), I32(42)]) == Ok(None));
+    for address in [65532, 0x1_0000_0000, u64::MAX] {
+        let result = instance.invoke("store", &[I64(address), I32(13)]);
+        assert!(matches!(result, Err(Fault::MemoryBounds { .. })));
+    }
+    for address in [0, 1, u64::MAX] {
+        assert!(matches!(instance.invoke("off", &[I64(address)]), Err(Fault::MemoryBounds { .. })));
+    }
+    assert!(instance.invoke("load", &[I64(0)]) == Ok(Some(I32(0x65657300))));
+    assert!(instance.invoke("load", &[I64(65532)]) == Ok(Some(I32(42))));
+    assert!(instance.invoke("grow", &[I64(0x1_0000_0001)]) == Ok(Some(I64(u64::MAX))));
+    assert!(instance.invoke("grow", &[I64(1)]) == Ok(Some(I64(1))));
+    assert!(instance.invoke("grow", &[I64(1)]) == Ok(Some(I64(u64::MAX))));
+    assert!(instance.invoke("size", &[]) == Ok(Some(I64(2))));
+    assert!(instance.invoke("load", &[I64(65536)]) == Ok(Some(I32(0))));
+}
+
+#[test]
+fn memory64_bulk_and_simd() {
+    let module = validated(MEMORY64);
+    let mut instance = module.instantiate().unwrap();
+    assert!(instance.invoke("init", &[I64(0), I32(0), I32(4)]) == Ok(None));
+    assert!(instance.invoke("copy", &[I64(1), I64(0), I64(4)]) == Ok(None));
+    assert!(instance.invoke("fill", &[I64(4), I32(0x158), I64(12)]) == Ok(None));
+    assert!(instance.invoke("simd", &[I64(65520), I64(0)]) == Ok(None));
+    assert!(instance.invoke("copy", &[I64(65536), I64(65536), I64(0)]) == Ok(None));
+    let high = I64(0x1_0000_0000);
+    for (name, args) in [
+        ("init", [I64(65535), I32(0), I32(2)]),
+        ("init", [high, I32(1), I32(1)]),
+        ("copy", [I64(3), high, I64(1)]),
+        ("copy", [I64(0), I64(1), I64(u64::MAX)]),
+        ("fill", [I64(65535), I32(0), I64(2)]),
+        ("fill", [I64(0), I32(0), high]),
+    ] {
+        assert!(matches!(instance.invoke(name, &args), Err(Fault::MemoryBounds { .. })));
+    }
+    for args in [[I64(65521), I64(0)], [I64(0), high], [high, I64(1)]] {
+        assert!(matches!(instance.invoke("simd", &args), Err(Fault::MemoryBounds { .. })));
+    }
+    let mut bytes = [0; 16];
+    for address in [0, 65520] {
+        instance.read_memory(address, &mut bytes).unwrap();
+        assert!(&bytes == b"aabcXXXXXXXXXXXX");
+    }
+}
+
+const MULTI: &[u8] = b"\0asm\x01\0\0\0\
+    \x01\x15\x04\x60\x01\x7f\x01\x7f\x60\x02\x7f\x7f\0\x60\x01\x7e\x01\x7f\x60\x02\x7e\x7f\0\
+    \x03\x05\x04\0\x01\x02\x03\x05\x07\x03\0\x02\0\x01\x04\x01\
+    \x07\x15\x04\x02r1\0\0\x02w1\0\x01\x02r2\0\x02\x02w2\0\x03\
+    \x0a\x29\x04\x08\0\x20\0\x28\x42\x01\x01\x0b\x0a\0\x20\0\x20\x01\x36\x42\x01\x01\x0b\
+    \x08\0\x20\0\x28\x42\x02\x01\x0b\x0a\0\x20\0\x20\x01\x36\x42\x02\x01\x0b\
+    \x0b\x15\x03\0\x41\x01\x0b\x01a\x02\x01\x41\x01\x0b\x01b\x02\x02\x42\x01\x0b\x01c";
+
+#[test]
+fn multi_active_data_and_scalar_access() {
+    let module = validated(MULTI);
+    let mut instance = module.instantiate().unwrap();
+    let mut bytes = [0; 4];
+    instance.read_memory(1, &mut bytes).unwrap();
+    assert!(&bytes == b"a\0\0\0");
+    assert!(instance.invoke("r1", &[I32(0)]) == Ok(Some(I32(98))));
+    assert!(instance.invoke("r2", &[I64(0)]) == Ok(Some(I32(99))));
+    assert!(instance.invoke("w1", &[I32(0), I32(123)]) == Ok(None));
+    assert!(instance.invoke("w2", &[I64(0), I32(456)]) == Ok(None));
+    instance.read_memory(1, &mut bytes).unwrap();
+    assert!(&bytes == b"a\0\0\0");
+    instance.write_memory(1, b"abcd").unwrap();
+    assert!(instance.invoke("r1", &[I32(0)]) == Ok(Some(I32(123))));
+    assert!(instance.invoke("r2", &[I64(0)]) == Ok(Some(I32(456))));
+}
+
+#[test]
+fn multi_traps_preserve_all_memories() {
+    let module = validated(MULTI);
+    let mut instance = module.instantiate().unwrap();
+    instance.write_memory(65532, b"abcdef").unwrap();
+    assert!(instance.invoke("w1", &[I32(65531), I32(1)]) == Ok(None));
+    assert!(instance.invoke("w2", &[I64(65531), I32(2)]) == Ok(None));
+    for (read, write, address) in [
+        ("r1", "w1", I32(65532)),
+        ("r2", "w2", I64(65532)),
+        ("r2", "w2", I64(0x1_0000_fffb)),
+        ("r2", "w2", I64(u64::MAX)),
+    ] {
+        assert!(matches!(instance.invoke(write, &[address, I32(u32::MAX)]), Err(Fault::MemoryBounds { .. })));
+        assert!(matches!(instance.invoke(read, &[address]), Err(Fault::MemoryBounds { .. })));
+        let mut bytes = [0; 6];
+        instance.read_memory(65532, &mut bytes).unwrap();
+        assert!(&bytes == b"abcdef");
+        assert!(instance.invoke("r1", &[I32(65531)]) == Ok(Some(I32(1))));
+        assert!(instance.invoke("r2", &[I64(65531)]) == Ok(Some(I32(2))));
+    }
+}
+
+const MULTI_BULK: &[u8] = b"\0asm\x01\0\0\0\
+    \x01\x2c\x08\x60\x03\x7f\x7f\x7f\0\x60\x03\x7e\x7f\x7f\0\x60\x03\x7f\x7e\x7f\0\
+    \x60\x03\x7e\x7e\x7e\0\x60\x03\x7e\x7f\x7e\0\x60\0\0\x60\x01\x7f\x01\x7f\x60\x01\x7e\x01\x7f\
+    \x03\x10\x0f\0\0\x01\x02\x01\x02\x03\x03\x04\x01\x05\x06\x06\x07\x07\
+    \x05\x09\x04\0\x02\0\x01\x04\x01\x04\x01\
+    \x07\x5a\x0f\x03c10\0\0\x03c01\0\x01\x03c20\0\x02\x03c02\0\x03\
+    \x03c21\0\x04\x03c12\0\x05\x03c32\0\x06\x03c22\0\x07\
+    \x04fill\0\x08\x04init\0\x09\x04drop\0\x0a\x02r0\0\x0b\x02r1\0\x0c\x02r2\0\x0d\x02r3\0\x0e\
+    \x0c\x01\x02\x0a\xab\x01\x0f\
+    \x0c\0\x20\0\x20\x01\x20\x02\xfc\x0a\x01\0\x0b\
+    \x0c\0\x20\0\x20\x01\x20\x02\xfc\x0a\0\x01\x0b\
+    \x0c\0\x20\0\x20\x01\x20\x02\xfc\x0a\x02\0\x0b\
+    \x0c\0\x20\0\x20\x01\x20\x02\xfc\x0a\0\x02\x0b\
+    \x0c\0\x20\0\x20\x01\x20\x02\xfc\x0a\x02\x01\x0b\
+    \x0c\0\x20\0\x20\x01\x20\x02\xfc\x0a\x01\x02\x0b\
+    \x0c\0\x20\0\x20\x01\x20\x02\xfc\x0a\x03\x02\x0b\
+    \x0c\0\x20\0\x20\x01\x20\x02\xfc\x0a\x02\x02\x0b\
+    \x0b\0\x20\0\x20\x01\x20\x02\xfc\x0b\x02\x0b\
+    \x0c\0\x20\0\x20\x01\x20\x02\xfc\x08\0\x02\x0b\x05\0\xfc\x09\0\x0b\
+    \x07\0\x20\0\x28\x02\0\x0b\x08\0\x20\0\x28\x42\x01\0\x0b\
+    \x08\0\x20\0\x28\x42\x02\0\x0b\x08\0\x20\0\x28\x42\x03\0\x0b\
+    \x0b\x12\x02\x01\x06abcdef\0\x41\0\x0b\x04seed";
+
+#[test]
+fn multi_copy_between_memories() {
+    let module = validated(MULTI_BULK);
+    let mut instance = module.instantiate().unwrap();
+    let seed: Result<Option<wasm::Value>, Fault> = Ok(Some(I32(0x64656573)));
+    let args = [I64(0), I32(0), I32(4)];
+    assert!(instance.invoke_with_budget("c20", &args, 10) == Err(Fault::Budget));
+    assert!(instance.invoke("r2", &[I64(0)]) == Ok(Some(I32(0))));
+    assert!(instance.invoke_with_budget("c20", &args, 12) == Ok(None));
+    assert!(instance.invoke("r2", &[I64(0)]) == seed);
+    assert!(instance.invoke_with_budget("c20", &args, 11) == Err(Fault::Budget));
+    assert!(instance.invoke("c10", &[I32(0), I32(0), I32(4)]) == Ok(None));
+    assert!(instance.invoke("r1", &[I32(0)]) == seed);
+    assert!(instance.invoke("c01", &[I32(65536), I32(0), I32(4)]) == Ok(None));
+    assert!(instance.invoke("r0", &[I32(65536)]) == seed);
+    assert!(instance.invoke("c21", &[I64(4), I32(0), I32(4)]) == Ok(None));
+    assert!(instance.invoke("r2", &[I64(4)]) == seed);
+    assert!(instance.invoke_with_budget("c32", &[I64(1), I64(4), I64(4)], 12) == Ok(None));
+    assert!(instance.invoke("r3", &[I64(1)]) == seed);
+    assert!(instance.invoke("c12", &[I32(1), I64(4), I32(4)]) == Ok(None));
+    assert!(instance.invoke("r1", &[I32(1)]) == seed);
+    assert!(instance.invoke("c02", &[I32(3), I64(4), I32(4)]) == Ok(None));
+    assert!(instance.invoke("r0", &[I32(3)]) == seed);
+    assert!(instance.invoke_with_budget("c21", &[I64(65536), I32(65536), I32(0)], 8) == Ok(None));
+}
+
+#[test]
+fn multi_secondary_init_drop_overlap_and_fill() {
+    let module = validated(MULTI_BULK);
+    let mut instance = module.instantiate().unwrap();
+    let init = [I64(0), I32(1), I32(4)];
+    assert!(instance.invoke_with_budget("init", &init, 10) == Err(Fault::Budget));
+    assert!(instance.invoke("r2", &[I64(0)]) == Ok(Some(I32(0))));
+    assert!(instance.invoke_with_budget("init", &init, 12) == Ok(None));
+    assert!(instance.invoke("r2", &[I64(0)]) == Ok(Some(I32(0x65646362))));
+    assert!(instance.invoke_with_budget("init", &init, 11) == Err(Fault::Budget));
+    assert!(instance.invoke("init", &[I64(65536), I32(6), I32(0)]) == Ok(None));
+    for _ in 0..2 {
+        assert!(instance.invoke_with_budget("drop", &[], 2) == Ok(None));
+        assert!(instance.invoke("init", &[I64(65536), I32(0), I32(0)]) == Ok(None));
+        for count in [0, 1] {
+            let result = instance.invoke("init", &[I64(0), I32(1), I32(count)]);
+            assert!(matches!(result, Err(Fault::MemoryBounds { .. })));
+        }
+        assert!(instance.invoke("r2", &[I64(0)]) == Ok(Some(I32(0x65646362))));
+    }
+    assert!(instance.invoke("c22", &[I64(1), I64(0), I64(4)]) == Ok(None));
+    assert!(instance.invoke("r2", &[I64(0)]) == Ok(Some(I32(0x64636262))));
+    assert!(instance.invoke("c22", &[I64(0), I64(1), I64(4)]) == Ok(None));
+    assert!(instance.invoke("r2", &[I64(0)]) == Ok(Some(I32(0x65646362))));
+    let fill = [I64(1), I32(0x158), I64(2)];
+    assert!(instance.invoke_with_budget("fill", &fill, 8) == Err(Fault::Budget));
+    assert!(instance.invoke("r2", &[I64(0)]) == Ok(Some(I32(0x65646362))));
+    assert!(instance.invoke_with_budget("fill", &fill, 10) == Ok(None));
+    assert!(instance.invoke("r2", &[I64(0)]) == Ok(Some(I32(0x65585862))));
+    assert!(instance.invoke_with_budget("fill", &fill, 9) == Err(Fault::Budget));
+    assert!(instance.invoke("r0", &[I32(0)]) == Ok(Some(I32(0x64656573))));
+}
+
+#[test]
+fn multi_bulk_traps_preserve_bytes() {
+    let module = validated(MULTI_BULK);
+    let mut instance = module.instantiate().unwrap();
+    assert!(instance.invoke("fill", &[I64(65532), I32(90), I64(4)]) == Ok(None));
+    assert!(instance.invoke("c10", &[I32(65532), I32(0), I32(4)]) == Ok(None));
+    let high = I64(0x1_0000_0000);
+    for (name, args) in [
+        ("c21", [I64(0), I32(65535), I32(2)]),
+        ("c20", [I64(65535), I32(0), I32(2)]),
+        ("c20", [high, I32(0), I32(1)]),
+        ("c02", [I32(0), high, I32(1)]),
+        ("c12", [I32(65532), I64(65535), I32(2)]),
+        ("c32", [I64(0), I64(65535), I64(2)]),
+        ("c22", [I64(0), I64(65532), I64(u64::MAX)]),
+        ("fill", [I64(65535), I32(7), I64(2)]),
+        ("fill", [I64(0), I32(7), high]),
+        ("init", [I64(65535), I32(0), I32(2)]),
+        ("init", [I64(0), I32(5), I32(2)]),
+    ] {
+        assert!(matches!(instance.invoke(name, &args), Err(Fault::MemoryBounds { .. })));
+        assert!(instance.invoke("r0", &[I32(0)]) == Ok(Some(I32(0x64656573))));
+        assert!(instance.invoke("r1", &[I32(65532)]) == Ok(Some(I32(0x64656573))));
+        assert!(instance.invoke("r2", &[I64(0)]) == Ok(Some(I32(0))));
+        assert!(instance.invoke("r2", &[I64(65532)]) == Ok(Some(I32(0x5a5a5a5a))));
+        assert!(instance.invoke("r3", &[I64(0)]) == Ok(Some(I32(0))));
+    }
+}
+
+#[test]
+fn multi_bulk_validation() {
+    let head = b"\x01\x04\x01\x60\0\0\x03\x02\x01\0\x05\x05\x02\0\x01\x04\x01\x0c\x01\x01";
+    for (dst, src, count, op, x, y) in [
+        (65, 65, 65, 10, 2, 0),
+        (65, 65, 65, 10, 0, 2),
+        (66, 65, 66, 10, 1, 0),
+        (65, 66, 66, 10, 0, 1),
+        (66, 66, 65, 10, 1, 1),
+        (65, 65, 65, 8, 0, 2),
+        (66, 66, 65, 8, 0, 1),
+        (66, 65, 66, 8, 0, 1),
+    ] {
+        let mut sections = head.to_vec();
+        sections.extend_from_slice(&[
+            10, 14, 1, 12, 0, dst, 0, src, 0, count, 0, 252, op, x, y, 11,
+        ]);
+        sections.extend_from_slice(b"\x0b\x03\x01\x01\0");
+        rejected(&sections, Kind::Invalid);
+    }
+    for (dst, index) in [(65, 2), (66, 1)] {
+        let mut sections = head.to_vec();
+        sections.extend_from_slice(&[10, 13, 1, 11, 0, dst, 0, 65, 0, 65, 0, 252, 11, index, 11]);
+        sections.extend_from_slice(b"\x0b\x03\x01\x01\0");
+        rejected(&sections, Kind::Invalid);
+    }
+}
+
+const MULTI_GROW: &[u8] = b"\0asm\x01\0\0\0\
+    \x01\x18\x05\x60\0\x01\x7f\x60\x01\x7f\x01\x7f\x60\0\x01\x7e\x60\x01\x7e\x01\x7e\x60\x01\x7e\x01\x7f\
+    \x03\x07\x06\0\x01\x02\x03\x01\x04\x05\x08\x03\0\x01\x01\x02\x04\x04\x03\
+    \x07\x1f\x06\x02s1\0\0\x02g1\0\x01\x02s2\0\x02\x02g2\0\x03\x02r1\0\x04\x02r2\0\x05\
+    \x0a\x33\x06\x04\0\x3f\x01\x0b\x06\0\x20\0\x40\x01\x0b\
+    \x08\0\x3f\x82\x80\x80\x80\0\x0b\x0a\0\x20\0\x40\x82\x80\x80\x80\0\x0b\
+    \x08\0\x20\0\x2d\x40\x01\0\x0b\x08\0\x20\0\x2d\x40\x02\0\x0b\
+    \x0b\x0f\x02\x02\x01\x41\0\x0b\x01b\x02\x02\x42\0\x0b\x01c";
+
+#[test]
+fn multi_size_grow_and_retry() {
+    let module = validated(MULTI_GROW);
+    let mut instance = module.instantiate().unwrap();
+    instance.write_memory(0, b"a").unwrap();
+    assert!(instance.invoke("s1", &[]) == Ok(Some(I32(2))));
+    assert!(instance.invoke("s2", &[]) == Ok(Some(I64(3))));
+    assert!(instance.invoke_with_budget("g1", &[I32(3)], 4) == Ok(Some(I32(u32::MAX))));
+    assert!(instance.invoke("s1", &[]) == Ok(Some(I32(2))));
+    assert!(instance.invoke_with_budget("g1", &[I32(2)], 4) == Err(Fault::Budget));
+    assert!(instance.invoke("s1", &[]) == Ok(Some(I32(2))));
+    assert!(instance.invoke_with_budget("g1", &[I32(2)], 6) == Ok(Some(I32(2))));
+    assert!(instance.invoke("s1", &[]) == Ok(Some(I32(4))));
+    assert!(instance.invoke("g1", &[I32(0)]) == Ok(Some(I32(4))));
+    assert!(instance.invoke("s2", &[]) == Ok(Some(I64(3))));
+    assert!(instance.invoke("r1", &[I32(131072)]) == Ok(Some(I32(0))));
+    assert!(instance.invoke("r1", &[I32(0)]) == Ok(Some(I32(98))));
+    assert!(instance.invoke("r2", &[I64(0)]) == Ok(Some(I32(99))));
+    assert!(instance.memory_pages() == Some(1));
+    let mut byte = [0; 1];
+    instance.read_memory(0, &mut byte).unwrap();
+    assert!(&byte == b"a");
+}
+
+#[test]
+fn multi_padded_grow_aggregate_limit() {
+    let module = validated(MULTI_GROW);
+    let mut instance = module.instantiate().unwrap();
+    instance.write_memory(0, b"a").unwrap();
+    assert!(instance.invoke("g1", &[I32(1)]) == Ok(Some(I32(2))));
+    for delta in [8186, 0x1_0000_0001, u64::MAX] {
+        assert!(instance.invoke_with_budget("g2", &[I64(delta)], 4) == Ok(Some(I64(u64::MAX))));
+        assert!(instance.invoke("s2", &[]) == Ok(Some(I64(3))));
+    }
+    assert!(instance.invoke_with_budget("g2", &[I64(1)], 3) == Err(Fault::Budget));
+    assert!(instance.invoke("s2", &[]) == Ok(Some(I64(3))));
+    assert!(instance.invoke_with_budget("g2", &[I64(1)], 5) == Ok(Some(I64(3))));
+    assert!(instance.invoke("s2", &[]) == Ok(Some(I64(4))));
+    assert!(instance.invoke("r2", &[I64(196608)]) == Ok(Some(I32(0))));
+    assert!(instance.invoke("r2", &[I64(0)]) == Ok(Some(I32(99))));
+    assert!(instance.invoke("s1", &[]) == Ok(Some(I32(3))));
+    assert!(instance.invoke("r1", &[I32(0)]) == Ok(Some(I32(98))));
+    assert!(instance.memory_pages() == Some(1));
+    let mut byte = [0; 1];
+    instance.read_memory(0, &mut byte).unwrap();
+    assert!(&byte == b"a");
+}
+
+#[test]
+fn multi_size_grow_validation() {
+    let head = b"\x01\x05\x01\x60\0\x01\x7f\x03\x02\x01\0\x05\x05\x02\0\x01\x04\x01";
+    for index in [1, 2] {
+        let mut size = head.to_vec();
+        size.extend_from_slice(&[10, 6, 1, 4, 0, 63, index, 11]);
+        rejected(&size, Kind::Invalid);
+        let mut grow = head.to_vec();
+        grow.extend_from_slice(&[10, 8, 1, 6, 0, 65, 0, 64, index, 11]);
+        rejected(&grow, Kind::Invalid);
+    }
+    rejected(
+        b"\x01\x05\x01\x60\0\x01\x7e\x03\x02\x01\0\x05\x05\x02\0\x01\x04\x01\
+          \x0a\x08\x01\x06\0\x41\0\x40\x01\x0b",
+        Kind::Invalid,
+    );
+}
+
+#[test]
+fn multi_declarations_and_data_bounds() {
+    let empty = validated(b"\0asm\x01\0\0\0\x05\x05\x02\0\0\0\0");
+    assert!(empty.instantiate().unwrap().memory_pages() == Some(0));
+    let shared_limit = validated(
+        b"\0asm\x01\0\0\0\x01\x06\x01\x60\x01\x7f\x01\x7f\x03\x02\x01\0\
+          \x05\x05\x02\0\0\0\x01\x07\x08\x01\x04grow\0\0\x0a\x08\x01\x06\0\x20\0\x40\0\x0b",
+    );
+    let mut instance = shared_limit.instantiate().unwrap();
+    assert!(instance.invoke_with_budget("grow", &[I32(8192)], 4) == Ok(Some(I32(u32::MAX))));
+    assert!(instance.memory_pages() == Some(0));
+    assert!(instance.grow_memory(1) == Ok(0));
+    let wide = validated(
+        b"\0asm\x01\0\0\0\x05\x05\x02\x04\x02\x04\x01\
+          \x0b\x11\x02\0\x42\0\x0b\x01a\x02\x01\x42\xff\xff\x03\x0b\x02bc",
+    );
+    assert!(matches!(wide.instantiate(), Err(Fault::DataBounds(1))));
+}
+
+#[test]
+fn multi_invalid_index_and_address_width() {
+    rejected(
+        b"\x05\x05\x02\0\x01\0\x01\x0b\x07\x01\x02\x02\x41\0\x0b\0",
+        Kind::Invalid,
+    );
+    rejected(
+        b"\x05\x05\x02\0\x01\x04\x01\x0b\x07\x01\x02\x01\x41\0\x0b\0",
+        Kind::Invalid,
+    );
+    for index in [2, 1] {
+        let mut sections =
+            b"\x01\x05\x01\x60\0\x01\x7f\x03\x02\x01\0\x05\x05\x02\0\x01\x04\x01".to_vec();
+        sections.extend_from_slice(&[10, 10, 1, 8, 0, 65, 0, 40, 66, index, 0, 11]);
+        rejected(&sections, Kind::Invalid);
+    }
 }
 
 #[test]
@@ -255,7 +853,6 @@ fn memory_offsets() {
 fn invalid_declarations_and_instructions() {
     rejected(b"\x05\x04\x01\x01\x02\x01", Kind::Invalid);
     rejected(b"\x05\x05\x01\0\x81\x80\x04", Kind::Invalid);
-    rejected(b"\x05\x05\x02\0\0\0\0", Kind::Unsupported);
     rejected(b"\x05\x04\x01\x03\x01\x02", Kind::Unsupported);
     rejected(b"\x06\x06\x01\x7f\0\x42\0\x0b", Kind::Invalid);
     rejected(b"\x06\x06\x01\x7e\x02\x42\0\x0b", Kind::Malformed);
@@ -264,9 +861,6 @@ fn invalid_declarations_and_instructions() {
         Kind::Malformed,
     );
     rejected(b"\x07\x05\x01\x01m\x02\0", Kind::Invalid);
-    rejected(b"\x0b\x06\x01\0\x41\0\x0b\0", Kind::Invalid);
-    rejected(b"\x0b\x03\x01\x01\0", Kind::Unsupported);
-    rejected(b"\x0c\x01\x01\x0b\x01\0", Kind::Malformed);
     rejected(
         b"\x01\x04\x01\x60\0\0\x03\x02\x01\0\x06\x06\x01\x7f\0\x41\0\x0b\x0a\x08\x01\x06\0\x41\0\x24\0\x0b",
         Kind::Invalid,
@@ -291,4 +885,208 @@ fn host_growth() {
     instance.write_memory(65536, b"a").unwrap();
     assert!(instance.grow_memory(9) == Err(Fault::MemoryLimit));
     assert!(instance.invoke("grow", &[I32(0)]) == Ok(Some(I32(2))));
+    assert!(instance.grow_memory(1) == Ok(2));
+    let mut byte = [9];
+    instance.read_memory(65536, &mut byte).unwrap();
+    assert!(&byte == b"a");
+    instance.read_memory(131072, &mut byte).unwrap();
+    assert!(byte == [0]);
+}
+
+const MULTI_VECTOR: &[u8] = b"\0asm\x01\0\0\0\
+    \x01\x2b\x08\x60\x01\x7f\x01\x7b\x60\x02\x7f\x7b\0\x60\x02\x7f\x7b\x01\x7b\x60\x02\x7f\x7b\0\
+    \x60\x01\x7e\x01\x7b\x60\x02\x7e\x7b\0\x60\x02\x7e\x7b\x01\x7b\x60\x02\x7e\x7b\0\
+    \x03\x09\x08\0\x01\x02\x03\x04\x05\x06\x07\x05\x07\x03\0\x02\0\x01\x04\x01\
+    \x07\x29\x08\x02r1\0\0\x02w1\0\x01\x02l1\0\x02\x02s1\0\x03\
+    \x02r2\0\x04\x02w2\0\x05\x02l2\0\x06\x02s2\0\x07\
+    \x0a\x61\x08\x09\0\x20\0\xfd\0\x44\x01\x01\x0b\x0b\0\x20\0\x20\x01\xfd\x0b\x44\x01\x01\x0b\
+    \x0c\0\x20\0\x20\x01\xfd\x56\x42\x01\x01\x03\x0b\x0c\0\x20\0\x20\x01\xfd\x5a\x42\x01\x01\x03\x0b\
+    \x09\0\x20\0\xfd\0\x44\x02\x01\x0b\x0b\0\x20\0\x20\x01\xfd\x0b\x44\x02\x01\x0b\
+    \x0c\0\x20\0\x20\x01\xfd\x56\x42\x02\x01\x03\x0b\x0c\0\x20\0\x20\x01\xfd\x5a\x42\x02\x01\x03\x0b";
+
+#[test]
+fn multi_vector_and_lane_access() {
+    let module = validated(MULTI_VECTOR);
+    let mut instance = module.instantiate().unwrap();
+    let a = V128(0x11223344_55667788_99aabbcc_ddeeff00);
+    let b = V128(0xfedcba98_76543210_01234567_89abcdef);
+    assert!(instance.invoke("w1", &[I32(65519), a]) == Ok(None));
+    assert!(instance.invoke("w2", &[I64(65519), b]) == Ok(None));
+    assert!(instance.invoke("r1", &[I32(65519)]) == Ok(Some(a)));
+    assert!(instance.invoke("r2", &[I64(65519)]) == Ok(Some(b)));
+    assert!(instance.invoke("s1", &[I32(65531), b]) == Ok(None));
+    assert!(instance.invoke("s2", &[I64(65531), a]) == Ok(None));
+    let first = V128(0xfedcba98_55667788_99aabbcc_ddeeff00);
+    let second = V128(0x11223344_76543210_01234567_89abcdef);
+    assert!(instance.invoke("l1", &[I32(65531), a]) == Ok(Some(first)));
+    assert!(instance.invoke("l2", &[I64(65531), b]) == Ok(Some(second)));
+    assert!(instance.invoke("r1", &[I32(65519)]) == Ok(Some(first)));
+    assert!(instance.invoke("r2", &[I64(65519)]) == Ok(Some(second)));
+    let mut bytes = [0; 16];
+    instance.read_memory(65520, &mut bytes).unwrap();
+    assert!(bytes == [0; 16]);
+}
+
+#[test]
+fn multi_vector_traps_preserve_memories() {
+    let module = validated(MULTI_VECTOR);
+    let mut instance = module.instantiate().unwrap();
+    let a = V128(0x11223344_55667788_99aabbcc_ddeeff00);
+    let b = V128(0xfedcba98_76543210_01234567_89abcdef);
+    assert!(instance.invoke("w1", &[I32(65519), a]) == Ok(None));
+    assert!(instance.invoke("w2", &[I64(65519), b]) == Ok(None));
+    for (read, write, load_lane, store_lane, base, lane) in [
+        ("r1", "w1", "l1", "s1", I32(65520), I32(65532)),
+        ("r1", "w1", "l1", "s1", I32(u32::MAX), I32(u32::MAX)),
+        ("r2", "w2", "l2", "s2", I64(65520), I64(65532)),
+        (
+            "r2",
+            "w2",
+            "l2",
+            "s2",
+            I64(0x1_0000_ffef),
+            I64(0x1_0000_fffb),
+        ),
+        ("r2", "w2", "l2", "s2", I64(u64::MAX), I64(u64::MAX)),
+    ] {
+        assert!(matches!(instance.invoke(read, &[base]), Err(Fault::MemoryBounds { .. })));
+        for (name, address) in [(write, base), (load_lane, lane), (store_lane, lane)] {
+            assert!(matches!(instance.invoke(name, &[address, V128(0)]), Err(Fault::MemoryBounds { .. })));
+            assert!(instance.invoke("r1", &[I32(65519)]) == Ok(Some(a)));
+            assert!(instance.invoke("r2", &[I64(65519)]) == Ok(Some(b)));
+            let mut bytes = [0; 32];
+            instance.read_memory(65520, &mut bytes).unwrap();
+            assert!(bytes == [0; 32]);
+        }
+    }
+}
+
+#[test]
+fn multi_vector_validation() {
+    let head =
+        b"\x01\x07\x01\x60\x02\x7f\x7b\x01\x7b\x03\x02\x01\0\x05\x07\x03\0\x01\0\x01\x04\x01";
+    for (align, index) in [(68, 3), (69, 1), (68, 2)] {
+        let mut sections = head.to_vec();
+        sections.extend_from_slice(&[10, 11, 1, 9, 0, 32, 0, 253, 0, align, index, 1, 11]);
+        rejected(&sections, Kind::Invalid);
+    }
+    for (align, index, lane) in [(66, 3, 0), (67, 1, 0), (66, 1, 4), (66, 2, 0)] {
+        let mut sections = head.to_vec();
+        sections.extend_from_slice(&[
+            10, 14, 1, 12, 0, 32, 0, 32, 1, 253, 86, align, index, 1, lane, 11,
+        ]);
+        rejected(&sections, Kind::Invalid);
+    }
+    let mut large = head.to_vec();
+    large.extend_from_slice(b"\x0a\x0f\x01\x0d\0\x20\0\xfd\0\x44\x01\x80\x80\x80\x80\x10\x0b");
+    rejected(&large, Kind::Invalid);
+}
+
+fn vector_module(op: u8, operands: &[u8], memory: bool) -> Vec<u8> {
+    let mut bytes = b"\0asm\x01\0\0\0".to_vec();
+    if op == 11 || (op >= 88 && op <= 91) {
+        bytes.extend_from_slice(b"\x01\x06\x01\x60\x02\x7f\x7b\0");
+    } else {
+        bytes.extend_from_slice(b"\x01\x07\x01\x60\x02\x7f\x7b\x01\x7b");
+    }
+    bytes.extend_from_slice(b"\x03\x02\x01\0");
+    if memory {
+        bytes.extend_from_slice(b"\x05\x03\x01\0\x01");
+    }
+    bytes.extend_from_slice(b"\x07\x05\x01\x01x\0\0");
+    let mut body = b"\0\x20\0".to_vec();
+    if op == 11 || (op >= 84 && op <= 91) {
+        body.extend_from_slice(b"\x20\x01");
+    }
+    body.extend_from_slice(&[253, op]);
+    body.extend_from_slice(operands);
+    assert!(body.len() <= 125);
+    let size = body.len() as u8;
+    bytes.extend_from_slice(&[10, size + 2, 1, size]);
+    bytes.extend_from_slice(&body);
+    bytes
+}
+
+fn vector_rejected(op: u8, operands: &[u8], memory: bool, kind: Kind) {
+    let bytes = vector_module(op, operands, memory);
+    let Err(error) = Module::validate(&bytes) else {
+        panic!()
+    };
+    assert!(error.kind == kind);
+}
+
+#[test]
+fn vector_memory_at_page_end() {
+    let data = 0x807fff01_7f800181_11223344_55667788u128;
+    let input = V128(0xfedcba98_76543210_01234567_89abcdef);
+    for (op, align, lane, base, expected) in [
+        (0, 4, 0, 65519, data),
+        (1, 3, 0, 65527, 0xff80_007f_ffff_0001_007f_ff80_0001_ff81),
+        (2, 3, 0, 65527, 0x0080_007f_00ff_0001_007f_0080_0001_0081),
+        (3, 3, 0, 65527, 0xffff807f_ffffff01_00007f80_00000181),
+        (4, 3, 0, 65527, 0x0000807f_0000ff01_00007f80_00000181),
+        (5, 3, 0, 65527, 0xffffffff807fff01_000000007f800181),
+        (6, 3, 0, 65527, 0x00000000807fff01_000000007f800181),
+        (7, 0, 0, 65534, 0x80808080_80808080_80808080_80808080),
+        (8, 1, 0, 65533, 0x807f807f_807f807f_807f807f_807f807f),
+        (9, 2, 0, 65531, 0x807fff01_807fff01_807fff01_807fff01),
+        (10, 3, 0, 65527, 0x807fff017f800181_807fff017f800181),
+        (11, 4, 0, 65519, 0xfedcba98_76543210_01234567_89abcdef),
+        (84, 0, 15, 65534, 0x80dcba98_76543210_01234567_89abcdef),
+        (85, 1, 7, 65533, 0x807fba98_76543210_01234567_89abcdef),
+        (86, 2, 3, 65531, 0x807fff01_76543210_01234567_89abcdef),
+        (87, 3, 1, 65527, 0x807fff01_7f800181_01234567_89abcdef),
+        (88, 0, 15, 65534, 0xfe7fff01_7f800181_11223344_55667788),
+        (89, 1, 7, 65533, 0xfedcff01_7f800181_11223344_55667788),
+        (90, 2, 3, 65531, 0xfedcba98_7f800181_11223344_55667788),
+        (91, 3, 1, 65527, 0xfedcba98_76543210_11223344_55667788),
+        (92, 2, 0, 65531, 0x807fff01),
+        (93, 3, 0, 65527, 0x807fff017f800181),
+    ] {
+        assert!(align <= 4);
+        let invalid_align = align + 1;
+        assert!(lane <= 15);
+        let invalid_lane = lane + 1;
+        assert!(base < u32::MAX);
+        let past_end = base + 1;
+        let has_lane = op >= 84 && op <= 91;
+        let store = op == 11 || (op >= 88 && op <= 91);
+        let bytes = if has_lane {
+            vector_rejected(op, &[invalid_align, 1, lane, 11], true, Kind::Invalid);
+            vector_rejected(op, &[align, 1, invalid_lane, 11], true, Kind::Invalid);
+            vector_rejected(op, &[align, 1, lane, 11], false, Kind::Invalid);
+            vector_rejected(op, &[align, 1], true, Kind::Malformed);
+            vector_module(op, &[align, 1, lane, 11], true)
+        } else {
+            vector_rejected(op, &[invalid_align, 1, 11], true, Kind::Invalid);
+            vector_rejected(op, &[align, 1, 11], false, Kind::Invalid);
+            vector_module(op, &[align, 1, 11], true)
+        };
+        vector_rejected(op, &[align, 128], true, Kind::Malformed);
+        let module = validated(&bytes);
+        let mut instance = module.instantiate().unwrap();
+        instance.write_memory(65520, &data.to_le_bytes()).unwrap();
+        let result = if store { None } else { Some(V128(expected)) };
+        assert!(instance.invoke("x", &[I32(base), input]) == Ok(result));
+        let mut tail = [0; 16];
+        let after = if store { expected } else { data };
+        instance.read_memory(65520, &mut tail).unwrap();
+        assert!(tail == after.to_le_bytes());
+        let offset = if store {
+            41
+        } else if has_lane {
+            42
+        } else {
+            40
+        };
+        let trap = Fault::MemoryBounds {
+            function: 0,
+            offset,
+        };
+        for address in [past_end, u32::MAX] {
+            assert!(instance.invoke("x", &[I32(address), V128(0)]) == Err(trap));
+            instance.read_memory(65520, &mut tail).unwrap();
+            assert!(tail == after.to_le_bytes());
+        }
+    }
 }

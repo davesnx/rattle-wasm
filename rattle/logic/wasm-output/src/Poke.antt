@@ -15,7 +15,7 @@ from RattleLanguage.Syntax use
 from RattleLanguage.Target use Target as Platform, wasm_js
 from RattleLanguage.Value use Value
 from RattleMemory.Memory use Memory
-from RattleWasm.Binary use byte, continued, more, positive, terminal, terminal64
+from RattleWasm.Binary use byte, continued, continued64, more, positive, terminal, terminal64
 from RattleWasm.Execution use
     binary-step, copies, declared, get-local, group, literal, none-left, zeros
 from RattleWasm.Machine use
@@ -23,7 +23,7 @@ from RattleWasm.Machine use
     invocation, memory-size, out, pages, plain
 from RattleWasm.Module use
     Code, Decodes, FunctionType, Module, Valid, bounded-memory, code-content, code-entry,
-    context-with, decoded, done as done-items, export-content, function, function-content,
+    context-counted, decoded, done as done-items, export-content, function, function-content,
     function-export, function-type, global-content, global-entry, i32-constant, index, item, known,
     memory, memory-content, memory-export, resolved-none, resolved-one, start, type-content,
     typed-none, typed-one, uncounted, value-type, vector
@@ -49,6 +49,7 @@ from native.Decide use ℕ_discrete
 from native.List use length
 from std.Bool use Bool, false, true
 from std.List use List, List-discrete, [], ◌++◌, ◌∷◌
+from std.Logic use inr
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -86,7 +87,9 @@ abbrev poke-module : Module
 poke-module = record {
   types = [ ternary, binary ];
   functions = [ 0, 1, 0 ];
-  memory = some (record { minimum = 257; maximum = 8192 });
+  tables = [];
+  memory = some (record { minimum = 257; maximum = 8192; wide = false });
+  extra = [];
   globals = [ record { mutable = true; scalar = i32; value = 16777216 } ];
   exports = [
     record { name = [ 112, 111, 107, 101 ]; target = function 2 },
@@ -94,13 +97,17 @@ poke-module = record {
   ];
   codes = [ record { locals = poke-locals; code = poke-code }, len-entry,
       record { locals = []; code = entry-code } ];
+  elements = [];
   segments = [];
+  declared = none;
+  tags = [];
+  initializer = none;
 }
 
 abbrev inside : Context
 inside =
-    context-with [ record { mutable = true; scalar = i32 } ] true [ ternary, binary, ternary ]
-      ternary poke-locals
+    context-counted [ record { mutable = true; scalar = i32 } ] true false [] none [] []
+      [ [ 0 ], [ 3, 0 ], [] ] [] poke-module.types [ ternary, binary, ternary ] ternary poke-locals
 
 overflow : {ls : Labels} {rest : List ℕ} → Expression inside ([] ∷ ls) 11 (0 ∷ 11 ∷ rest) [] [] rest
 overflow = then trap end
@@ -156,11 +163,11 @@ taken-typed = then (get (byte omega) refl) (
                                                             then (get (byte omega) refl) (
                                                             then (get (byte omega) refl) (
                                                             then
-                                                            (store-typed refl refl omega (
-                                                            aligned (byte omega) omega omega
-                                                            (terminal64 omega omega
-                                                            λ last. absurd omega)
-                                                            omega))
+                                                            (store-typed refl refl omega
+                                                            (aligned (byte omega) omega omega (
+                                                            terminal64 omega omega
+                                                            λ last. absurd omega))
+                                                            (inr omega))
                                                             (then
                                                             (const (
                                                             positive omega omega
@@ -252,7 +259,7 @@ poke-emits ctx slice view len = sets (picks omega omega (byte omega)) (byte omeg
                             (puts tt (through-pointer (copied refl (one-get (byte omega) no-gets)))
                               (copied refl (one-get (byte omega) no-gets))
                               (aligned (byte omega) omega omega
-                                (terminal64 omega omega λ last. absurd omega) omega)
+                                (terminal64 omega omega λ last. absurd omega))
                               (assigns (literally (positive omega omega λ last. absurd omega))
                                 (byte omega) refl omega done)))))))))
               (assigns (literally (positive omega omega λ last. absurd omega)) (byte omega) refl
@@ -289,8 +296,8 @@ table program platform view len p n built has id position sizes width link = (le
 
 abbrev outside : Context
 outside =
-    context-with [ record { mutable = true; scalar = i32 } ] true [ ternary, binary, ternary ]
-      ternary []
+    context-counted [ record { mutable = true; scalar = i32 } ] true false [] none [] []
+      [ [ 0 ], [ 3, 0 ], [] ] [] poke-module.types [ ternary, binary, ternary ] ternary []
 
 refused : {rest : List ℕ} → Expression outside [ [], [ i32 ] ] 11 (0 ∷ 11 ∷ rest) [] [] rest
 refused = then trap end
@@ -374,9 +381,9 @@ poke-decodes =
               (byte omega) omega omega
               (memory-content (
                 bounded-memory (byte omega)
-                  (continued omega omega omega (terminal omega omega λ last. absurd omega))
-                  (continued omega omega omega (terminal omega omega λ last. absurd omega)) omega
-                  omega)))
+                  (continued64 omega omega omega (terminal64 omega omega λ last. absurd omega))
+                  (continued64 omega omega omega (terminal64 omega omega λ last. absurd omega))
+                  omega omega)))
             (byte omega) omega omega
             (global-content (
               vector (byte omega) (
@@ -428,9 +435,11 @@ poke-body = then (get (byte omega) refl) (
 
 len-body :
     Body
-      (context-with
+      (context-counted
         [ record { mutable = true; scalar = i32 } ]
-        true
+        true false [] none [] []
+        [ [ 0 ], [ 3, 0 ], [] ]
+        [] poke-module.types
         [ ternary, binary, ternary ]
         binary len-locals)
       len-code
@@ -467,9 +476,13 @@ poke-valid : Valid poke-module
 poke-valid = record {
   functions = [ ternary, binary, ternary ];
   resolved = resolved-one refl (resolved-one refl (resolved-one refl resolved-none));
-  bodies = typed-one poke-body (typed-one len-body (typed-one entry-body typed-none));
+  bodies =
+      typed-one refl poke-body (typed-one refl len-body (typed-one refl entry-body typed-none));
   exported = refl;
   placed = refl;
+  element-bounds = λ _ _ _ _ h _. grind h;
+  starting = λ _ h. grind h;
+  counted = uncounted;
 }
 
 -- Whatever the MIR function returns for a slice and a number, in a program that has `len`, calling

@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::io::Read;
-use wasm::{Fault, Kind, Module, Value};
+use wasm::{Error, Fault, Kind, Module, ReferenceTrap, Value};
 
 fn word(input: &mut &[u8]) -> u32 {
     let mut bytes = [0u8; 4];
@@ -13,68 +13,724 @@ fn word(input: &mut &[u8]) -> u32 {
     u32::from_le_bytes(bytes)
 }
 
+fn reference_actions(bytes: &[u8]) -> Vec<u8> {
+    let module = Module::validate(bytes).unwrap();
+    let mut actions = bytes.to_vec();
+    for index in 0..module.function_count() {
+        for instruction in module.code(index).unwrap() {
+            if matches!(instruction.op, wasm::Op::RefAsNonNull) {
+                *actions.get_mut(instruction.offset).unwrap() = 0x1a;
+            }
+        }
+    }
+    actions
+}
+
+#[unconfined]
+fn report_error(error: Error) {
+    let kind = match error.kind {
+        Kind::Invalid => "invalid",
+        Kind::Malformed => "malformed",
+        Kind::Unsupported => "unsupported",
+        Kind::Limit => "limit",
+    };
+    println!("{kind} {}", error.offset);
+}
+
+#[unconfined]
+fn report_imports(status: Result<wasm::ImportStatus, Error>) {
+    match status {
+        Ok(wasm::ImportStatus::Compatible) => println!("compatible"),
+        Ok(wasm::ImportStatus::Unknown) => println!("unknown import"),
+        Ok(wasm::ImportStatus::Incompatible) => println!("incompatible import type"),
+        Err(error) => report_error(error),
+    }
+}
+
 #[unconfined]
 fn main() {
     let mut args = std::env::try_args().unwrap();
     args.next();
-    let bytes = fs::read(args.next().unwrap()).unwrap();
+    let path = args.next().unwrap();
+    if path == "--lower-i31" {
+        let source = fs::read(args.next().unwrap()).unwrap();
+        let output = args.next().unwrap();
+        assert!(args.next().is_none());
+        match wasm::lower_i31(&source) {
+            Ok((bytes, families)) => {
+                assert!(families.is_empty());
+                fs::write(output, &bytes).unwrap();
+                let module = Module::validate(&bytes).unwrap();
+                let mut instance = module.instantiate().unwrap();
+                match instance.invoke("f", &[Value::I32(0x40000000)]) {
+                    Ok(Some(Value::I32(bits))) => println!("i32 {bits}"),
+                    Err(Fault::NullReference { function, offset }) =>
+                        println!("null {function} {offset}"),
+                    other => panic!("unexpected i31 invocation: {other:?}"),
+                }
+            }
+            Err(error) => report_error(error),
+        }
+        return;
+    }
+    if path == "--state" {
+        let output = args.next().unwrap();
+        let mut sources = Vec::new();
+        while let Some(name) = args.next() {
+            sources.push((name, fs::read(args.next().unwrap()).unwrap()));
+        }
+        let mut inputs = Vec::new();
+        for (name, bytes) in &sources {
+            inputs.push((name.as_str(), bytes.as_slice()));
+        }
+        match wasm::link_state(&inputs) {
+            Ok(bytes) => {
+                fs::write(output, &bytes).unwrap();
+                println!("linked");
+            }
+            Err(error) => report_error(error),
+        }
+        return;
+    }
+    if path == "--validate-actions" {
+        let source = fs::read(args.next().unwrap()).unwrap();
+        match Module::validate(&source) {
+            Ok(_) => println!("valid"),
+            Err(error) if error.kind == Kind::Unsupported => match wasm::lower_reference_calls(
+                &source,
+            ) {
+                Ok((bytes, _)) => {
+                    fs::write(args.next().unwrap(), &reference_actions(&bytes)).unwrap();
+                    println!("lowered");
+                }
+                Err(failure) if failure.kind == Kind::Unsupported => match wasm::lower_null_results(
+                    &source,
+                ) {
+                    Ok((bytes, _)) => {
+                        fs::write(args.next().unwrap(), &bytes).unwrap();
+                        println!("lowered");
+                    }
+                    Err(failure) if failure.kind == Kind::Unsupported => match wasm::lower_i31(
+                        &source,
+                    ) {
+                        Ok((bytes, _)) => {
+                            let actions = reference_actions(&bytes);
+                            fs::write(args.next().unwrap(), &actions).unwrap();
+                            println!("lowered");
+                        }
+                        Err(failure) if failure.kind == Kind::Unsupported =>
+                            match wasm::lower_reference_tests(&source) {
+                                Ok((bytes, _)) => {
+                                    fs::write(
+                                        args.next().unwrap(),
+                                        &reference_actions(&bytes),
+                                    ).unwrap();
+                                    println!("lowered");
+                                }
+                                Err(failure) if failure.kind == Kind::Unsupported =>
+                                    match wasm::lower_packed_arrays(&source) {
+                                        Ok((bytes, _)) => {
+                                            fs::write(
+                                                args.next().unwrap(),
+                                                &reference_actions(&bytes),
+                                            ).unwrap();
+                                            println!("lowered");
+                                        }
+                                        Err(failure) if failure.kind == Kind::Unsupported =>
+                                            match wasm::lower_extern(&source) {
+                                                Ok((bytes, _)) => {
+                                                    fs::write(
+                                                        args.next().unwrap(),
+                                                        &reference_actions(&bytes),
+                                                    ).unwrap();
+                                                    println!("lowered");
+                                                }
+                                                Err(failure) if failure.kind == Kind::Unsupported =>
+                                                    report_error(error),
+                                                Err(failure) => report_error(failure),
+                                            },
+                                        Err(failure) => report_error(failure),
+                                    },
+                                Err(failure) => report_error(failure),
+                            },
+                        Err(failure) => report_error(failure),
+                    },
+                    Err(failure) => report_error(failure),
+                },
+                Err(failure) => report_error(failure),
+            },
+            Err(error) => report_error(error),
+        }
+        return;
+    }
+    if path == "--text" {
+        let source = fs::read(args.next().unwrap()).unwrap();
+        match wasm::check_module_tokens(&source) {
+            Ok(()) => println!("tokens"),
+            Err(error) => report_error(error),
+        }
+        return;
+    }
+    if path == "--table-step" {
+        let provider = fs::read(args.next().unwrap()).unwrap();
+        let consumer = fs::read(args.next().unwrap()).unwrap();
+        let namespace = args.next().unwrap();
+        let from = args.next().unwrap();
+        let prefix = args.next().unwrap();
+        match wasm::link_table_step(&consumer, &namespace, &provider, &from, &prefix) {
+            Ok(linked) => {
+                fs::write(args.next().unwrap(), &linked).unwrap();
+                println!("linked");
+            }
+            Err(error) => report_error(error),
+        }
+        return;
+    }
+    if path == "--reexports" {
+        let consumer = fs::read(args.next().unwrap()).unwrap();
+        let namespace = args.next().unwrap();
+        let relay = fs::read(args.next().unwrap()).unwrap();
+        let source = args.next().unwrap();
+        let provider = fs::read(args.next().unwrap()).unwrap();
+        assert!(args.next().is_none());
+        return report_imports(wasm::check_reexports(
+            &consumer, &namespace, &relay, &source, &provider,
+        ));
+    }
+    if path == "--segment-bounds" || path == "--grown-bounds" {
+        let consumer = fs::read(args.next().unwrap()).unwrap();
+        let namespace = args.next().unwrap();
+        let bytes = fs::read(args.next().unwrap()).unwrap();
+        assert!(args.next().is_none());
+        let provider = match Module::validate(&bytes) {
+            Ok(module) => module,
+            Err(error) => return report_error(error),
+        };
+        match wasm::check_segment_bounds(&consumer, &namespace, &provider, path == "--grown-bounds")
+        {
+            Ok(Some(fault)) => println!("{fault:?}"),
+            Ok(None) => println!("in bounds"),
+            Err(error) => report_error(error),
+        }
+        return;
+    }
+    if path == "--typed-imports" {
+        let consumer = fs::read(args.next().unwrap()).unwrap();
+        let namespace = args.next().unwrap();
+        let provider_bytes = fs::read(args.next().unwrap()).unwrap();
+        assert!(args.next().is_none());
+        return report_imports(wasm::check_typed_imports(&consumer, &namespace, &provider_bytes));
+    }
+    let checking = path == "--imports" || path == "--used-imports";
+    let used = path == "--used-imports";
+    let consumer = fs::read(if checking { args.next().unwrap() } else { path }).unwrap();
+    let trace_path = if checking {
+        None
+    } else {
+        args.next().filter(|path| path != "--validate-only")
+    };
+    let actions = if trace_path.as_deref() == Some("--linked-actions") {
+        args.next()
+    } else {
+        None
+    };
+    let namespace = if checking { None } else { args.next() };
+    let shared = namespace.as_deref() == Some("--shared-from");
+    let globals = namespace.as_deref() == Some("--globals-from");
+    let mut routes = Vec::new();
+    let before = if shared {
+        args.next().unwrap().parse::<usize>().unwrap()
+    } else {
+        0
+    };
+    let mut inputs = Vec::new();
+    let mut modules = Vec::new();
+    let mut instances = Vec::new();
+    let mut bindings = Vec::new();
+    let mut writes = Vec::new();
+    let mut families = Vec::new();
+    let mut hosts = Vec::new();
+    let mut i31 = false;
+    let mut traps = Vec::new();
+    let mut arrays = false;
+    let bytes = if checking || shared || namespace.as_deref() == Some("--fresh-from") {
+        while let Some(namespace) = args.next() {
+            inputs.push((namespace, fs::read(args.next().unwrap()).unwrap()));
+        }
+        assert!(!inputs.is_empty());
+        let mut used_storage = false;
+        for (namespace, bytes) in &inputs {
+            let provider = match Module::validate(bytes) {
+                Ok(module) => module,
+                Err(error) => return report_error(error),
+            };
+            if used {
+                for export in provider.exports() {
+                    if matches!(export.target, wasm::Target::Table(_) | wasm::Target::Memory | wasm::Target::ExtraMemory(_))
+                    {
+                        used_storage = true;
+                    }
+                }
+            }
+            modules.push((namespace.as_str(), provider));
+        }
+        let mut providers = Vec::new();
+        for (namespace, provider) in &modules {
+            providers.push((*namespace, provider));
+        }
+        if checking {
+            let status = wasm::check_imports_from(&consumer, &providers);
+            if used_storage
+                && matches!(status, Ok(wasm::ImportStatus::Compatible | wasm::ImportStatus::Incompatible))
+            {
+                println!("unsupported 0");
+                return;
+            }
+            return report_imports(status);
+        }
+        if shared {
+            let (slots, segments) = match wasm::memory_bindings(&consumer, &providers) {
+                Ok(found) => found,
+                Err(error) => return report_error(error),
+            };
+            bindings = slots;
+            writes = segments;
+            for (_, provider) in &modules {
+                match provider.instantiate() {
+                    Ok(instance) => instances.push(instance),
+                    Err(fault) => {
+                        println!("{fault:?}");
+                        return;
+                    }
+                }
+            }
+        }
+        match wasm::link_fresh_from(&consumer, &providers) {
+            Ok(linked) => linked,
+            Err(error) => return report_error(error),
+        }
+    } else if let Some(namespace) = namespace {
+        let namespace = if globals {
+            args.next().unwrap()
+        } else {
+            namespace
+        };
+        let provider_bytes = fs::read(args.next().unwrap()).unwrap();
+        let mode = args.next();
+        match Module::validate(&provider_bytes) {
+            Err(error) if !globals && error.kind == Kind::Unsupported && mode.is_none() => {
+                match wasm::link_typed_tables(&consumer, &namespace, &provider_bytes) {
+                    Ok(linked) => linked,
+                    Err(failure) if failure.kind == Kind::Unsupported => return report_error(error),
+                    Err(failure) => return report_error(failure),
+                }
+            }
+            Err(error) => return report_error(error),
+            Ok(provider) => {
+                let linked = if globals {
+                    match wasm::global_bindings(&consumer, &namespace, &provider) {
+                        Ok((_, names)) => routes = names,
+                        Err(error) => return report_error(error),
+                    }
+                    wasm::link_globals(&consumer, &namespace, &provider)
+                } else if mode.as_deref() == Some("overwritten") {
+                    wasm::link_overwritten_table(&consumer, &namespace, &provider)
+                } else if mode.is_some() {
+                    wasm::link_functions(&consumer, &namespace, &provider)
+                } else {
+                    wasm::link_fresh(&consumer, &namespace, &provider)
+                };
+                match linked {
+                    Ok(linked) => linked,
+                    Err(error) if !globals && error.kind == Kind::Unsupported => {
+                        match wasm::link_i31(&consumer, &namespace, &provider) {
+                            Ok((linked, results)) => {
+                                i31 = true;
+                                families = results;
+                                linked
+                            }
+                            Err(failure) if failure.kind == Kind::Unsupported =>
+                                return report_error(error),
+                            Err(failure) => return report_error(failure),
+                        }
+                    }
+                    Err(error) => return report_error(error),
+                }
+            }
+        }
+    } else {
+        consumer.clone()
+    };
+    let lowered;
+    let mut null_calls = Vec::new();
     let module = match Module::validate(&bytes) {
         Ok(module) => module,
-        Err(error) => {
-            let kind = match error.kind {
-                Kind::Invalid => "invalid",
-                Kind::Malformed => "malformed",
-                Kind::Unsupported => "unsupported",
-                Kind::Limit => "limit",
+        Err(error) if error.kind == Kind::Unsupported => {
+            lowered = match wasm::lower_reference_calls(&bytes) {
+                Ok((value, sites)) => {
+                    null_calls = sites;
+                    value
+                }
+                Err(failure) if failure.kind == Kind::Unsupported => match wasm::lower_null_results(
+                    &bytes,
+                ) {
+                    Ok((value, results)) => {
+                        families = results;
+                        value
+                    }
+                    Err(failure) if failure.kind == Kind::Unsupported => match wasm::lower_i31(
+                        &bytes,
+                    ) {
+                        Ok((value, results)) => {
+                            i31 = true;
+                            families = results;
+                            value
+                        }
+                        Err(failure) if failure.kind == Kind::Unsupported =>
+                            match wasm::lower_reference_tests(&bytes) {
+                                Ok((value, sites)) => {
+                                    traps = sites;
+                                    value
+                                }
+                                Err(failure) if failure.kind == Kind::Unsupported =>
+                                    match wasm::lower_packed_arrays(&bytes) {
+                                        Ok((value, results)) => {
+                                            families = results;
+                                            arrays = true;
+                                            value
+                                        }
+                                        Err(failure) if failure.kind == Kind::Unsupported =>
+                                            match wasm::lower_extern(&bytes) {
+                                                Ok((value, exports)) => {
+                                                    hosts = exports;
+                                                    value
+                                                }
+                                                Err(failure) if failure.kind == Kind::Unsupported =>
+                                                    return report_error(error),
+                                                Err(failure) => return report_error(failure),
+                                            },
+                                        Err(failure) => return report_error(failure),
+                                    },
+                                Err(failure) => return report_error(failure),
+                            },
+                        Err(failure) => return report_error(failure),
+                    },
+                    Err(failure) => return report_error(failure),
+                },
+                Err(failure) => return report_error(failure),
             };
-            println!("{kind} {}", error.offset);
-            return;
+            match Module::validate(&lowered) {
+                Ok(module) => module,
+                Err(failure) => return report_error(failure),
+            }
         }
+        Err(error) => return report_error(error),
     };
-    let Some(path) = args.next() else {
+    if let Some(output) = actions {
+        if i31 {
+            fs::write(output, &reference_actions(&bytes)).unwrap();
+        } else {
+            fs::write(output, &bytes).unwrap();
+        }
+        println!("lowered");
+        return;
+    }
+    let Some(path) = trace_path else {
         println!("valid");
         return;
     };
     let mut instance = match module.instantiate() {
         Ok(instance) => instance,
+        Err(Fault::Exception { tag }) => {
+            println!("exception {tag}");
+            return;
+        }
         Err(fault) => {
             println!("{fault:?}");
             return;
         }
     };
-    println!("instance");
     let trace = fs::read(path).unwrap();
     let mut input = trace.as_slice();
-    while !input.is_empty() {
-        let size = word(&mut input) as usize;
-        assert!(size <= input.len());
-        let mut name = vec![0; size];
-        input.read_exact(&mut name).unwrap();
-        let name = String::from_utf8(name).unwrap();
-        let mut params = Vec::new();
-        for _ in 0..word(&mut input) {
-            params.push(match word(&mut input) {
-                32 => Value::I32(word(&mut input)),
-                64 => {
-                    let mut bytes = [0u8; 8];
-                    input.read_exact(&mut bytes).unwrap();
-                    Value::I64(u64::from_le_bytes(bytes))
-                }
-                _ => panic!(),
-            });
-        }
-        match instance.invoke(&name, &params) {
-            Ok(None) => println!("void"),
-            Ok(Some(Value::I32(n))) => println!("i32 {n}"),
-            Ok(Some(Value::I64(n))) => println!("i64 {n}"),
-            Ok(Some(Value::F32(_))) => panic!(),
-            Err(Fault::Unreachable { .. }) => println!("unreachable"),
-            Err(Fault::DivideByZero { .. }) => println!("integer divide by zero"),
-            Err(Fault::MemoryBounds { .. }) => println!("out of bounds memory access"),
-            Err(fault) => {
-                println!("{fault:?}");
-                return;
+    for _ in 0..before {
+        let owner = word(&mut input) as usize;
+        assert!(owner > 0);
+        let _ = action(
+            instances.get_mut(owner - 1).unwrap(),
+            &mut input,
+            None,
+            &[],
+            &[],
+            &mut 0,
+        );
+    }
+    for (slot, &(owner, index)) in bindings.iter().enumerate() {
+        let provider = instances.get_mut(owner).unwrap();
+        let mut image = provider.memory_bytes(index).unwrap().to_vec();
+        for &(target, address, data) in &writes {
+            if target == slot {
+                let start = address as usize;
+                let end = start.checked_add(data.len()).unwrap();
+                image
+                    .as_mut_slice()
+                    .get_mut(start..end)
+                    .unwrap()
+                    .copy_from_slice(data);
             }
         }
+        if instance.replace_memory(slot, &image).is_err() {
+            println!("unsupported 0");
+            return;
+        }
+        provider.replace_memory(index, &image).unwrap();
     }
+    println!("instance");
+    while !input.is_empty() {
+        let target = if shared || globals {
+            word(&mut input) as usize
+        } else {
+            0
+        };
+        let mut family = 0;
+        let outcome = if target == 0 {
+            action(
+                &mut instance,
+                &mut input,
+                None,
+                &families,
+                &hosts,
+                &mut family,
+            )
+        } else if globals {
+            assert!(target == 1);
+            match action(
+                &mut instance,
+                &mut input,
+                Some(&routes),
+                &[],
+                &[],
+                &mut family,
+            ) {
+                Err(Fault::MissingExport) => {
+                    println!("unsupported 0");
+                    return;
+                }
+                result => result,
+            }
+        } else {
+            action(
+                instances.get_mut(target - 1).unwrap(),
+                &mut input,
+                None,
+                &[],
+                &[],
+                &mut family,
+            )
+        };
+        for (slot, &(owner, index)) in bindings.iter().enumerate() {
+            let provider = instances.get_mut(owner).unwrap();
+            if target == 0 {
+                provider
+                    .replace_memory(index, instance.memory_bytes(slot).unwrap())
+                    .unwrap();
+            } else if target - 1 == owner {
+                instance
+                    .replace_memory(slot, provider.memory_bytes(index).unwrap())
+                    .unwrap();
+            }
+        }
+        if !report_outcome(outcome, &null_calls, family, i31, &traps, arrays) {
+            return;
+        }
+    }
+}
+
+#[unconfined]
+fn action(
+    instance: &mut wasm::Instance<'_>,
+    input: &mut &[u8],
+    routes: Option<&[(&str, &str)]>,
+    families: &[(&str, u8)],
+    hosts: &[(&str, Vec<u8>, u8)],
+    family: &mut u8,
+) -> Result<Vec<Value>, Fault> {
+    let size = word(input) as usize;
+    assert!(size <= input.len());
+    let mut name = vec![0; size];
+    input.read_exact(&mut name).unwrap();
+    let name = String::from_utf8(name).unwrap();
+    let name = if let Some(routes) = routes {
+        let mut target = None;
+        for &(field, export) in routes {
+            if field == name.as_str() {
+                target = Some(export);
+                break;
+            }
+        }
+        target.ok_or(Fault::MissingExport)?
+    } else {
+        name.as_str()
+    };
+    for &(field, kind) in families {
+        if name == field {
+            *family = kind;
+            break;
+        }
+    }
+    let count = word(input);
+    let mut expected = None;
+    for export in hosts {
+        if name == export.0 {
+            expected = Some(export.1.as_slice());
+            *family = export.2;
+            break;
+        }
+    }
+    let mut params = Vec::new();
+    let mut mismatch = false;
+    for _ in 0..if count == u32::MAX { 0 } else { count } {
+        let ty = word(input);
+        if let Some(types) = expected {
+            let code = if ty == 32 { 0x7f } else { ty };
+            if !matches!(types.get(params.len()), Some(&tag) if tag as u32 == code) {
+                mismatch = true;
+            }
+        }
+        params.push(match ty {
+            32 => Value::I32(word(input)),
+            110 | 111 if expected.is_some() => match word(input) {
+                0 => Value::I64(0),
+                1 => Value::I64(wasm::host_reference(word(input))),
+                _ => panic!(),
+            },
+            112 => Value::NullFunc,
+            0xd2 => Value::FuncRef(word(input)),
+            111 => match word(input) {
+                0 => Value::ExternRef(None),
+                1 => Value::ExternRef(Some(word(input))),
+                _ => panic!(),
+            },
+            125 => Value::F32(word(input)),
+            123 => {
+                let mut bytes = [0u8; 16];
+                input.read_exact(&mut bytes).unwrap();
+                Value::V128(u128::from_le_bytes(bytes))
+            }
+            ty @ (64 | 124) => {
+                let mut bytes = [0u8; 8];
+                input.read_exact(&mut bytes).unwrap();
+                let n = u64::from_le_bytes(bytes);
+                if ty == 64 {
+                    Value::I64(n)
+                } else {
+                    Value::F64(n)
+                }
+            }
+            _ => panic!(),
+        });
+    }
+    if mismatch {
+        return Err(Fault::ArgumentType);
+    }
+    if count == u32::MAX {
+        Ok(vec![instance.get_global(name).ok_or(Fault::MissingExport)?])
+    } else {
+        instance.invoke_many_with_caller_limit(name, &params, 16_000_000, 255)
+    }
+}
+
+#[unconfined]
+fn report_outcome(
+    outcome: Result<Vec<Value>, Fault>,
+    null_calls: &[usize],
+    family: u8,
+    i31: bool,
+    traps: &[(usize, ReferenceTrap)],
+    arrays: bool,
+) -> bool {
+    match outcome {
+        Ok(results) => {
+            if results.is_empty() {
+                print!("void");
+            }
+            let mut separator = "";
+            for value in results {
+                match value {
+                    Value::I32(0) if family == 0x6b => print!("{separator}structref null"),
+                    Value::I32(n) if family == 0x6b => print!("{separator}structref {n}"),
+                    Value::I32(0) if family == 0x6a => print!("{separator}arrayref null"),
+                    Value::I32(n) if family == 0x6a => print!("{separator}arrayref {n}"),
+                    Value::I32(0) if family == 0x6c => print!("{separator}i31ref null"),
+                    Value::I32(n) if family == 0x6c =>
+                        print!("{separator}i31ref {}", n.checked_sub(1).unwrap()),
+                    Value::I32(n) => print!("{separator}i32 {n}"),
+                    Value::I64(0) if family == 0x6f => print!("{separator}externref null"),
+                    Value::I64(0) if family == 0x6e => print!("{separator}anyref null"),
+                    Value::I64(n) if family == 0x6f && n & 255 == 0x6e =>
+                        print!("{separator}externref {}", n >> 32),
+                    Value::I64(n) if family == 0x6f => print!("{separator}externref wrapped:{n}"),
+                    Value::I64(n) if family == 0x6e => match n & 255 {
+                        0x6e => print!("{separator}hostref {}", n >> 32),
+                        0x6c => print!("{separator}i31ref {}", (n >> 32) & 0x7fff_ffff),
+                        0x6b => print!("{separator}structref {n}"),
+                        0x6a => print!("{separator}arrayref {n}"),
+                        _ => panic!(),
+                    },
+                    Value::I64(n) => print!("{separator}i64 {n}"),
+                    Value::F32(n) => print!("{separator}f32 {n}"),
+                    Value::F64(n) => print!("{separator}f64 {n}"),
+                    Value::V128(n) => print!("{separator}v128 {n}"),
+                    Value::NullFunc => print!("{separator}funcref null"),
+                    Value::FuncRef(n) => print!("{separator}funcref {n}"),
+                    Value::ExternRef(None) if family == 0x69 => print!("{separator}exnref null"),
+                    Value::ExternRef(None) if family == 0x6e => print!("{separator}anyref null"),
+                    Value::ExternRef(None) => print!("{separator}externref null"),
+                    Value::ExternRef(Some(n)) => print!("{separator}externref {n}"),
+                }
+                separator = ", ";
+            }
+            println!();
+        }
+        Err(Fault::Exception { tag }) => println!("exception {tag}"),
+        Err(Fault::Unreachable { .. }) if arrays => println!("out of bounds array access"),
+        Err(Fault::NullReference { .. }) if arrays && (family == 0x5f || family == 0x6b) =>
+            println!("null structure reference"),
+        Err(Fault::NullReference { .. }) if arrays => println!("null array reference"),
+        Err(Fault::Unreachable { offset, .. }) if traps.contains(&(offset, ReferenceTrap::Cast)) =>
+            println!("cast failure"),
+        Err(Fault::Unreachable { offset, .. })
+            if traps.contains(&(offset, ReferenceTrap::Indirect)) =>
+            println!("indirect call type mismatch"),
+        Err(Fault::Unreachable { offset, .. })
+            if traps.contains(&(offset, ReferenceTrap::ArrayBounds)) =>
+            println!("out of bounds array access"),
+        Err(Fault::Unreachable { .. }) => println!("unreachable"),
+        Err(Fault::NullReference { offset, .. }) => {
+            if i31 || traps.contains(&(offset, ReferenceTrap::NullI31)) {
+                println!("null i31 reference");
+            } else if traps.contains(&(offset, ReferenceTrap::NullStruct)) {
+                println!("null structure reference");
+            } else if traps.contains(&(offset, ReferenceTrap::NullArray)) {
+                println!("null array reference");
+            } else if null_calls.contains(&offset) {
+                println!("null function reference");
+            } else {
+                println!("null reference");
+            }
+        }
+        Err(Fault::DivideByZero { .. }) => println!("integer divide by zero"),
+        Err(Fault::IntegerOverflow { .. }) => println!("integer overflow"),
+        Err(Fault::InvalidConversion { .. }) => println!("invalid conversion to integer"),
+        Err(Fault::MemoryBounds { .. }) => println!("out of bounds memory access"),
+        Err(Fault::TableBounds { .. }) => println!("out of bounds table access"),
+        Err(Fault::UndefinedElement { .. }) => println!("undefined element"),
+        Err(Fault::UninitializedElement { slot, .. }) => println!("uninitialized element {slot}"),
+        Err(Fault::IndirectType { .. }) => println!("indirect call type mismatch"),
+        Err(Fault::FrameLimit) => println!("FrameLimit"),
+        Err(fault) => {
+            println!("{fault:?}");
+            return false;
+        }
+    }
+    true
 }

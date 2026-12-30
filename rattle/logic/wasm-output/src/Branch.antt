@@ -18,7 +18,7 @@ from RattleWasm.Machine use Callee, Invocation, Store, callee, here, invocation
 from RattleWasm.Module use
     Code, Decodes, FunctionType, Module, Valid, code-entry, context, decodes, done, function,
     function-export, function-type, index, item, resolved-none, resolved-one, section, typed-none,
-    typed-one, value-type, vector
+    typed-one, uncounted, value-type, vector
 from RattleWasm.Numeric use Scalar, eq32, lts32, or32
 from RattleWasm.Typing use
     Body, Context, Expression, Signature, binary-op, br, const, end, get, i32, i64, if-else,
@@ -47,7 +47,7 @@ abbrev declared-locals : List Scalar
 declared-locals = copies 11 i32 (copies 1 i64 [])
 
 abbrev inside : Context
-inside = context [ unary ] unary declared-locals
+inside = record (context [ unary ] unary declared-locals) { refs = [ [], [ 1 ], [] ] }
 
 abbrev after : List ℕ
 after = [ 32, 1, 15, 0, 11 ]
@@ -69,10 +69,16 @@ clamp-module bound low = record {
   types = [ unary ];
   functions = [ 0 ];
   memory = none;
+  extra = [];
+  tables = [];
   globals = [];
   exports = [ record { name = name; target = function 0 } ];
   codes = [ record { locals = declared-locals; code = code bound low } ];
+  elements = [];
   segments = [];
+  declared = none;
+  tags = [];
+  initializer = none;
 }
 
 abbrev sections : ℕ → ℕ → List ℕ
@@ -126,13 +132,23 @@ pub clamp-valid : (bound low : ℕ) → bound < 64 → low < 64 → Valid (clamp
 clamp-valid bound low near small = record {
   functions = [ unary ];
   resolved = resolved-one refl resolved-none;
-  bodies = typed-one (clamp-body bound low near small) typed-none;
+  bodies = typed-one refl (clamp-body bound low near small) typed-none;
   exported = refl;
   placed = refl;
+  element-bounds = λ _ _ _ _ h _. grind h;
+  starting = λ _ h. grind h;
+  counted = uncounted;
 }
 
 abbrev empty : Store
-empty = record { globals = []; memory = [] }
+empty = record {
+  globals = [];
+  memory = [];
+  extra = [];
+  dropped = [];
+  tables = [];
+  dropped-elements = [];
+}
 
 -- The MIR that the code above was emitted from: `if x < bound { low } else { x }`.
 abbrev pub clamp-function : ℕ → ℕ → Function
@@ -413,6 +429,8 @@ binary-leaf checked = (operation-type checked.3, operation-code checked.2 checke
 abbrev copy-context : Context
 copy-context = record (context [ copy-signature ] copy-signature copy-entry.locals) {
   memory = true;
+  wide = false;
+  extra = [];
 }
 
 pub copy-emits : {sites : Sites} {reads writes stacks : Type 0}

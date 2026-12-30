@@ -1,16 +1,380 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌≤◌
-from RattleWasm.Binary use Signed32, Signed64, Unsigned, Unsigned64
-from RattleWasm.Numeric use BinaryOp, UnaryOp
-pub from RattleWasm.Numeric use Scalar, f32, i32, i64
-from native.Bool use eqb, ltb
-from native.List use get_elem?
-from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
-from std.List use List, [], reverse, ◌++◌, ◌∷◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleWasm.Binary use
+    BlockIndex, BrTable, Float32, Float64, Signed32, Signed64, Unsigned, Unsigned64, Vector128
+from RattleWasm.Lanes use shuffle-ok
+from RattleWasm.Numeric use
+    BinaryOp, TruncOp, UnaryOp, VectorOp, eqz32, lane-limit, lane-type, relaxed-arity, replacing,
+    sat-input, sat-result, vector-input, vector-output, vector-right, vector-single, vload-code,
+    vmem-exponent, vmem-lanes, vstore-code
+pub from RattleWasm.Numeric use Scalar, bottom, externref, f32, f64, funcref, i32, i64, reference, v128
+from native.Bool use eqb, leb, ltb
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use
+    drop, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-append,
+    get_or-append_right, get_or-drop, get_or-mem, get_or-replicate, get_or-take, length,
+    length-append, length-drop, length-replicate, length-take_of_le, replicate, take
+from native.Nat use mod-add-div, mod-eq_of_lt, mod-lt, mul-div-mul_right, mul-div_cancel
+from std.Bool use Bool, and-eq-true_iff, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, Mem, [], all, all-eq-true, reverse, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌↔◌, ◌≢◌, ◌⊎◌
 from std.Option use Option, none, some
-from std.Path use refl, ◌≡◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub host-word : ℕ → ℕ
+host-word id = id * 4294967296 + 110
+
+pub host-word-range : (id : ℕ) → id < 4294967296 → (0 < host-word id) × (host-word id < 18446744073709551616)
+host-word-range id bound = (omega, omega)
+
+pub host-word-roundtrip : (id : ℕ) → (host-word id / 4294967296 ≡ id) × (host-word id % 256 ≡ 110)
+host-word-roundtrip id = (omega, omega)
+
+abbrev pub i31-address : ℕ → ℕ
+i31-address slot = 4 * slot
+
+pub i31-address-add : (offset count : ℕ) → i31-address (offset + count) ≡ i31-address offset + 4 * count
+i31-address-add offset count = omega
+
+pub i31-range-bound : (index count : ℕ) → index + count ≤ 16384 → i31-address (index + count) ≤ 65536
+i31-range-bound index count h = omega
+
+pub i31-slot-bound : (index : ℕ) → index < 16384 → i31-address index + 4 ≤ 65536
+i31-slot-bound index h = omega
+
+pub i31-slots-disjoint : (i j : ℕ) → i ≢ j
+    → (i31-address i + 4 ≤ i31-address j) ⊎ (i31-address j + 4 ≤ i31-address i)
+i31-slots-disjoint i j distinct = elim (dec_lt i j) [
+  | yes before ↦ inl omega
+  | no after ↦ inr omega ]
+
+abbrev pub i31-pack : ℕ → ℕ
+i31-pack x = x % 2147483648 + 1
+
+abbrev pub i31-read : ℕ → ℕ
+i31-read n = n - 1
+
+abbrev pub i31-signed : ℕ → ℕ
+i31-signed n = cond (leb 1073741824 (i31-read n)) (i31-read n + 2147483648) (i31-read n)
+
+pub i31-pack-nonnull : (x : ℕ) → 0 < i31-pack x
+i31-pack-nonnull x = omega
+
+pub i31-pack-bound : (x : ℕ) → i31-pack x ≤ 2147483648
+i31-pack-bound x = omega (mod-lt x {m = 2147483648} omega)
+
+abbrev pub object-slot : ℕ → ℕ
+object-slot slot = 2147483649 + slot
+
+pub object-slot-injective : (a b : ℕ) → object-slot a ≡ object-slot b → a ≡ b
+object-slot-injective a b same = omega
+
+pub object-slot-nonnull : (slot : ℕ) → 0 < object-slot slot
+object-slot-nonnull slot = omega
+
+pub object-slot-disjoint-i31 : (slot x : ℕ) → object-slot slot ≢ i31-pack x
+object-slot-disjoint-i31 slot x same = absurd (omega (i31-pack-bound x))
+
+pub object-slot-bound : (slot : ℕ) → slot < 16384 → object-slot slot < 4294967296
+object-slot-bound slot h = omega
+
+pub object-slot-equality : (a b : ℕ)
+    → (eqb (object-slot a) (object-slot b) ≡ true) ↔ (a ≡ b)
+object-slot-equality a b =
+    (λ same. object-slot-injective a b (grind (same)),
+     λ same. rw same (grind))
+
+pub object-slot-null-comparison : (slot : ℕ) → eqb (object-slot slot) 0 ≡ false
+object-slot-null-comparison slot = grind (object-slot-nonnull slot)
+
+pub object-slot-i31-comparison : (slot x : ℕ)
+    → eqb (object-slot slot) (i31-pack x) ≡ false
+object-slot-i31-comparison slot x = grind (object-slot-disjoint-i31 slot x)
+
+pub i31-unsigned-bits : (x : ℕ) → i31-read (i31-pack x) ≡ x % 2147483648
+i31-unsigned-bits x = omega
+
+pub i31-table-init-lookup : (size x slot : ℕ) → slot < size
+    → (get_elem? (replicate size (i31-pack x)) slot ≡ some (i31-pack x))
+    × (0 < i31-pack x) × (i31-read (i31-pack x) ≡ x % 2147483648)
+i31-table-init-lookup size x slot h =
+    (rw (get_elem?-eq-get_or (replicate size (i31-pack x)) 0 {n = slot}
+           (rw (length-replicate size (i31-pack x)) h),
+         get_or-replicate (i31-pack x) 0 size h),
+     i31-pack-nonnull x, i31-unsigned-bits x)
+
+pub i31-table-init-out-of-bounds : (size x slot : ℕ) → size ≤ slot
+    → get_elem? (replicate size (i31-pack x)) slot ≡ none
+i31-table-init-out-of-bounds size x slot h =
+    get_elem?-eq-none (replicate size (i31-pack x)) (rw (length-replicate size (i31-pack x)) h)
+
+pub i31-roundtrip : (x : ℕ) → x < 2147483648 → i31-read (i31-pack x) ≡ x
+i31-roundtrip x h = i31-unsigned-bits x ∙ mod-eq_of_lt h
+
+pub data AggregateId : Type 0 where
+  struct-id : ℕ → AggregateId
+  array-id : ℕ → AggregateId
+
+pub data EqRef : Type 0 where
+  eq-null : EqRef
+  eq-i31 : ℕ → EqRef
+  eq-object : AggregateId → EqRef
+
+abbrev pub UniqueSlots : (ℕ → Option AggregateId) → Type 0
+UniqueSlots owner = (i j : ℕ) (a : AggregateId)
+    → owner i ≡ some a → owner j ≡ some a → i ≡ j
+
+pub unique-slots-overwrite : (owner : ℕ → Option AggregateId) → UniqueSlots owner
+    → (slot : ℕ) (a : AggregateId) → ((i : ℕ) → owner i ≡ some a → i ≡ slot)
+    → UniqueSlots (λ i. cond (eqb i slot) (some a) (owner i))
+unique-slots-overwrite owner u slot a fresh i j b p q =
+    grind (fresh i, fresh j, u i j b)
+
+pub data EqRep (owner : ℕ → Option AggregateId) : EqRef → ℕ → Type 0 where
+  rep-null : EqRep owner eq-null 0
+  rep-i31 : (x : ℕ) → x < 2147483648 → EqRep owner (eq-i31 x) (i31-pack x)
+  rep-object : (i : ℕ) (a : AggregateId) → i < 16384 → owner i ≡ some a
+      → EqRep owner (eq-object a) (object-slot i)
+
+pub ref-eq-correspondence : {owner : ℕ → Option AggregateId} → UniqueSlots owner
+    → {a b : EqRef} {x y : ℕ} → EqRep owner a x → EqRep owner b y
+    → (eqb x y ≡ true) ↔ (a ≡ b)
+ref-eq-correspondence u rep-null rep-null = (λ _. refl, λ _. refl)
+ref-eq-correspondence u rep-null (rep-i31 y h) =
+    (λ e. absurd (grind (i31-pack-nonnull y)), λ e. absurd cc)
+ref-eq-correspondence u (rep-i31 x h) rep-null =
+    (λ e. absurd (grind (i31-pack-nonnull x)), λ e. absurd cc)
+ref-eq-correspondence u rep-null (rep-object i a h p) =
+    (λ e. absurd (grind (object-slot-nonnull i)), λ e. absurd cc)
+ref-eq-correspondence u (rep-object i a h p) rep-null =
+    (λ e. absurd (cc (object-slot-null-comparison i)), λ e. absurd cc)
+ref-eq-correspondence u (rep-i31 x h) (rep-object i a k p) =
+    (λ e. absurd (grind (object-slot-disjoint-i31 i x)), λ e. absurd cc)
+ref-eq-correspondence u (rep-object i a k p) (rep-i31 x h) =
+    (λ e. absurd (cc (object-slot-i31-comparison i x)), λ e. absurd cc)
+ref-eq-correspondence u (rep-i31 x h) (rep-i31 y k) =
+    (λ e. ap eq-i31 (sym (i31-roundtrip x h) ∙ ap i31-read (grind) ∙ i31-roundtrip y k),
+     λ e. grind)
+ref-eq-correspondence u (rep-object i a h p) (rep-object j b k q) =
+    (λ e. cc ((object-slot-equality i j).0 e),
+     λ e. (object-slot-equality i j).1 (u i j a p cc))
+
+pub ref-eq-result : {owner : ℕ → Option AggregateId} → UniqueSlots owner
+    → {a b : EqRef} {x y : ℕ} → EqRep owner a x → EqRep owner b y
+    → ((a ≡ b) → cond (eqb x y) (suc zero) zero ≡ 1)
+    × ((a ≢ b) → cond (eqb x y) (suc zero) zero ≡ 0)
+ref-eq-result u p q =
+    (λ e. rw ((ref-eq-correspondence u p q).1 e),
+     λ ne. grind ((ref-eq-correspondence u p q).0))
+
+pub i31-pack-read : (n : ℕ) → 0 < n → n ≤ 2147483648 → i31-pack (i31-read n) ≡ n
+i31-pack-read n lo hi = omega (mod-eq_of_lt {n = i31-read n} {m = 2147483648} omega)
+
+pub i31-signed-bits : (x : ℕ) → i31-signed (i31-pack x)
+    ≡ cond (leb 1073741824 (x % 2147483648)) (x % 2147483648 + 2147483648) (x % 2147483648)
+i31-signed-bits x = rw (i31-unsigned-bits x)
+
+pub i31-signed-bound : (x : ℕ) → i31-signed (i31-pack x) < 4294967296
+i31-signed-bound x = grind (i31-pack-bound x)
+
+i31-double : (x : ℕ) → x * 2 % 4294967296 ≡ x % 2147483648 * 2
+i31-double x = omega (mod-add-div (x * 2) 4294967296, mod-add-div x 2147483648,
+    mul-div-mul_right {m = 2} x 2147483648 omega)
+
+pub i31-unsigned-shift : (x : ℕ) → i31-read (i31-pack x) ≡ (x * 2 % 4294967296) / 2
+i31-unsigned-shift x = rw (i31-double x, mul-div_cancel (x % 2147483648) {n = 2} omega)
+    (i31-unsigned-bits x)
+
+pub i31-signed-shift : (x : ℕ) → i31-signed (i31-pack x)
+    ≡ cond (leb 2147483648 (x * 2 % 4294967296))
+        ((x * 2 % 4294967296) / 2 + 2147483648) ((x * 2 % 4294967296) / 2)
+i31-signed-shift x = rw (i31-signed-bits x, i31-double x,
+    mul-div_cancel (x % 2147483648) {n = 2} omega) grind
+
+abbrev pub segment-range : ℕ → ℕ → ℕ → ℕ → ℕ
+segment-range offset size low high =
+    cond (leb (offset + size) low) 0 (cond (ltb high (offset + size)) 1 2)
+
+pub segment-range-success-iff : (offset size low high : ℕ) → low ≤ high
+    → (segment-range offset size low high ≡ 0)
+    ↔ ((capacity : ℕ) → low ≤ capacity → capacity ≤ high → offset + size ≤ capacity)
+segment-range-success-iff offset size low high ordered =
+    (λ h capacity lo hi. grind, λ fits. grind (fits low omega ordered))
+
+pub segment-range-failure-iff : (offset size low high : ℕ) → low ≤ high
+    → (segment-range offset size low high ≡ 1)
+    ↔ ((capacity : ℕ) → low ≤ capacity → capacity ≤ high → capacity < offset + size)
+segment-range-failure-iff offset size low high ordered =
+    (λ h capacity lo hi. grind, λ fails. grind (fails high ordered omega))
+
+pub segment-range-uncertain-iff : (offset size low high : ℕ) → low ≤ high
+    → (segment-range offset size low high ≡ 2)
+    ↔ (((fits : ℕ) × (low ≤ fits) × (fits ≤ high) × (offset + size ≤ fits))
+       × ((fails : ℕ) × (low ≤ fails) × (fails ≤ high) × (fails < offset + size)))
+segment-range-uncertain-iff offset size low high ordered =
+    (λ h. ((high, ordered, omega, grind), (low, omega, ordered, grind)),
+     λ both. grind (both.0.2, both.0.3, both.1.1, both.1.3))
+
+pub data NormalizedIndex : Type 0 where
+  local-index : ℕ → NormalizedIndex
+  external-index : ℕ → NormalizedIndex
+
+abbrev pub normalize-index : ℕ → ℕ → ℕ → NormalizedIndex
+normalize-index idx start prior =
+    cond (ltb idx start) (external-index prior) (local-index (idx - start))
+
+abbrev pub index-match : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+index-match left start prior right other-start other-prior =
+    cond (ltb left start)
+      (cond (ltb right other-start) (eqb prior other-prior) false)
+      (cond (ltb right other-start) false (eqb (left - start) (right - other-start)))
+
+pub index-match-iff : (left start prior right other-start other-prior : ℕ)
+    → (index-match left start prior right other-start other-prior ≡ true)
+    ↔ (normalize-index left start prior ≡ normalize-index right other-start other-prior)
+index-match-iff left start prior right other-start other-prior = grind_qf
+
+abbrev pub reference-condition : List ℕ → Bool → List ℕ
+reference-condition prefix nonnull =
+    let tested = prefix ++ [ 209 ] in
+    cond nonnull (tested ++ [ 69 ]) tested ++ [ 13 ]
+
+pub data ReferenceCondition : List ℕ → Bool → Bool → Type 0 where
+    branch-null : (is-null : Bool) → ReferenceCondition [ 209, 13 ] is-null is-null
+    branch-nonnull : (is-null : Bool) → ReferenceCondition [ 209, 69, 13 ] is-null (not is-null)
+
+pub reference-condition-sound : (nonnull is-null : Bool)
+    → ReferenceCondition (reference-condition [] nonnull) is-null (cond nonnull (not is-null) is-null)
+reference-condition-sound false is-null = branch-null is-null
+reference-condition-sound true is-null = branch-nonnull is-null
+
+abbrev pub static-call : ℕ → ℕ → ℕ → ℕ
+static-call declared expected function = cond (eqb declared expected) (function + 1) 0
+
+pub static-call-accept-iff : (declared expected function : ℕ)
+    → (0 < static-call declared expected function) ↔ (declared ≡ expected)
+static-call-accept-iff declared expected function = grind
+
+pub static-call-reject-iff : (declared expected function : ℕ)
+    → (static-call declared expected function ≡ 0) ↔ (declared ≡ expected → ⊥)
+static-call-reject-iff declared expected function = grind
+
+pub static-call-target-iff : (declared expected function target : ℕ)
+    → (static-call declared expected function ≡ target + 1)
+    ↔ ((declared ≡ expected) × (target ≡ function))
+static-call-target-iff declared expected function target = grind
+
+pub static-call-alias : (canonical : ℕ → ℕ) (i j function : ℕ)
+    → canonical i ≡ canonical j
+    → static-call (canonical i) (canonical j) function ≡ function + 1
+static-call-alias canonical i j function same =
+    (static-call-target-iff (canonical i) (canonical j) function function).1 (same, refl)
+
+abbrev pub dispatch-safe : ℕ → ℕ → ℕ → ℕ → Bool
+dispatch-safe actual expected lowered-actual lowered-expected =
+    let lowered = eqb lowered-actual lowered-expected in
+    cond (eqb actual expected) lowered (not lowered)
+
+pub dispatch-safe-iff : (actual expected lowered-actual lowered-expected : ℕ)
+    → (dispatch-safe actual expected lowered-actual lowered-expected ≡ true)
+    ↔ ((actual ≡ expected) ↔ (lowered-actual ≡ lowered-expected))
+dispatch-safe-iff actual expected lowered-actual lowered-expected = grind_qf
+
+abbrev pub table-dispatch-safe : ℕ → ℕ → List (ℕ × ℕ) → Bool
+table-dispatch-safe expected lowered-expected entries =
+    all entries (λ entry. dispatch-safe entry.0 expected entry.1 lowered-expected)
+
+pub table-dispatch-safe-iff : (expected lowered-expected : ℕ) (entries : List (ℕ × ℕ))
+    → (table-dispatch-safe expected lowered-expected entries ≡ true)
+    ↔ ((entry : ℕ × ℕ) → Mem entry entries
+        → ((entry.0 ≡ expected) ↔ (entry.1 ≡ lowered-expected)))
+table-dispatch-safe-iff expected lowered-expected entries =
+    let checked = all-eq-true {l = entries}
+          {p = λ entry. dispatch-safe entry.0 expected entry.1 lowered-expected} in
+    (λ h entry m. (dispatch-safe-iff entry.0 expected entry.1 lowered-expected).0 (checked.0 h entry m),
+     λ h. checked.1 (λ entry m. (dispatch-safe-iff entry.0 expected entry.1 lowered-expected).1 (h entry m)))
+
+abbrev pub import-match : ℕ → Bool → Bool → Bool → Bool → Bool
+import-match zero _ _ forward _ = forward
+import-match (suc zero) _ _ forward backward = forward && backward
+import-match (suc (suc zero)) _ _ _ _ = false
+import-match (suc (suc (suc zero))) actual expected forward backward =
+    cond actual (expected && forward && backward) (not expected && forward)
+import-match (suc (suc (suc (suc zero)))) _ _ forward backward = forward && backward
+import-match (suc (suc (suc (suc (suc _))))) _ _ _ _ = false
+
+pub import-match-func-iff : (a e f b : Bool)
+    → (import-match 0 a e f b ≡ true) ↔ (f ≡ true)
+import-match-func-iff a e f b = (λ h. h, λ h. h)
+
+pub import-match-table-iff : (a e f b : Bool)
+    → (import-match 1 a e f b ≡ true) ↔ ((f ≡ true) × (b ≡ true))
+import-match-table-iff a e f b = and-eq-true_iff f b
+
+pub import-match-global-iff : (a e f b : Bool)
+    → (import-match 3 a e f b ≡ true)
+    ↔ ((a ≡ e) × (f ≡ true) × ((a ≡ true) → b ≡ true))
+import-match-global-iff a e f b = grind_qf
+
+pub import-match-tag-iff : (a e f b : Bool)
+    → (import-match 4 a e f b ≡ true) ↔ ((f ≡ true) × (b ≡ true))
+import-match-tag-iff a e f b = and-eq-true_iff f b
+
+pub import-match-unsupported : (kind : ℕ) (a e f b : Bool)
+    → (kind ≡ 2) ⊎ (5 ≤ kind) → import-match kind a e f b ≡ false
+import-match-unsupported kind a e f b h = grind
+
+abbrev pub next-slot : Option ℕ → Option ℕ
+next-slot none = none
+next-slot (some p) = some (suc p)
+
+abbrev pub export-slot : ℕ → ℕ → List ℕ → Option ℕ
+export-slot k i [] = none
+export-slot k zero (x ∷ xs) =
+    cond (eqb k x) (some 0) (next-slot (export-slot k 0 xs))
+export-slot k (suc i) (x ∷ xs) =
+    next-slot (cond (eqb k x) (export-slot k i xs) (export-slot k (suc i) xs))
+
+pub export-slot-cons : (k i x : ℕ) (xs : List ℕ)
+    → export-slot k i (x ∷ xs) ≡ cond (eqb k x)
+        (cond (eqb i 0) (some 0) (next-slot (export-slot k (i - 1) xs)))
+        (next-slot (export-slot k i xs))
+export-slot-cons k zero x xs = refl
+export-slot-cons k (suc i) x xs = grind
+
+abbrev pub kind-count : ℕ → List ℕ → ℕ
+kind-count k [] = 0
+kind-count k (x ∷ xs) = cond (eqb k x) (suc (kind-count k xs)) (kind-count k xs)
+
+abbrev pub ExportSlot : ℕ → ℕ → List ℕ → ℕ → Type 0
+ExportSlot k i xs p = (get_elem? xs p ≡ some k) × (kind-count k (take p xs) ≡ i)
+
+next-slot-iff : (o : Option ℕ) (p : ℕ) → (next-slot o ≡ some (suc p)) ↔ (o ≡ some p)
+next-slot-iff none p = grind
+next-slot-iff (some q) p = grind
+
+pub export-slot-iff : (k i : ℕ) (xs : List ℕ) (p : ℕ)
+    → (export-slot k i xs ≡ some p) ↔ ExportSlot k i xs p
+export-slot-iff k i [] p = grind
+export-slot-iff k zero (x ∷ xs) zero = grind
+export-slot-iff k (suc i) (x ∷ xs) zero = grind
+export-slot-iff k zero (x ∷ xs) (suc p) =
+    grind (next-slot-iff (export-slot k 0 xs) p, export-slot-iff k 0 xs p)
+export-slot-iff k (suc i) (x ∷ xs) (suc p) =
+    grind (next-slot-iff (cond (eqb k x) (export-slot k i xs) (export-slot k (suc i) xs)) p,
+           export-slot-iff k i xs p, export-slot-iff k (suc i) xs p)
+
+pub export-slot-bound : (k i : ℕ) (xs : List ℕ) (p : ℕ)
+    → export-slot k i xs ≡ some p → p < length xs
+export-slot-bound k i xs p h =
+    grind (((export-slot-iff k i xs p).0 h).0, get_elem?-eq-none xs {n = p})
+
+pub export-slot-unique : (k i : ℕ) (xs : List ℕ) (p q : ℕ)
+    → ExportSlot k i xs p → ExportSlot k i xs q → p ≡ q
+export-slot-unique k i xs p q a b =
+    cc ((export-slot-iff k i xs p).1 a, (export-slot-iff k i xs q).1 b)
 
 pub record Signature : Type 0 where
   pub parameters : List Scalar
@@ -27,12 +391,183 @@ pub record GlobalType : Type 0 where
   pub mutable : Bool
   pub scalar : Scalar
 
+pub record Table : Type 0 where
+  pub external : Bool
+  pub wide : Bool
+  pub minimum : ℕ
+  pub maximum : Option ℕ
+  pub initial : ℕ
+
+abbrev pub table-type : Table → Scalar
+table-type t = cond t.external externref funcref
+
 pub record Context : Type 0 where
   pub functions : List Signature
   pub locals : List Scalar
   pub results : List Scalar
   pub globals : List GlobalType
   pub memory : Bool
+  pub wide : Bool
+  pub extra : List Bool
+  pub declared : Option ℕ
+  pub tables : List Table
+  pub element-types : List Bool
+  pub refs : List (List ℕ)
+  pub tags : List ℕ
+  pub types : List Signature
+
+abbrev pub gc-constant : ℕ → Bool
+gc-constant op = eqb op 0 || eqb op 1 || (leb 6 op && leb op 8) || (leb 26 op && leb op 28)
+
+pub data GCConstant : ℕ → Type 0 where
+  constant-struct-new : GCConstant 0
+  constant-struct-new-default : GCConstant 1
+  constant-array-new : GCConstant 6
+  constant-array-new-default : GCConstant 7
+  constant-array-new-fixed : GCConstant 8
+  constant-any-convert-extern : GCConstant 26
+  constant-extern-convert-any : GCConstant 27
+  constant-ref-i31 : GCConstant 28
+
+pub gc-constant-sound : (op : ℕ) → gc-constant op ≡ true → GCConstant op
+gc-constant-sound op accepted = elim (dec_lt op 6) [
+  | yes small ↦ elim (dec_lt op 1) [
+    | yes z ↦ let e : op ≡ 0 = omega in rw e constant-struct-new
+    | no nz ↦ let e : op ≡ 1 = grind in rw e constant-struct-new-default
+  ]
+  | no large ↦ elim (dec_lt op 26) [
+    | yes array ↦ elim (dec_lt op 7) [
+      | yes first ↦ let e : op ≡ 6 = omega in rw e constant-array-new
+      | no rest ↦ elim (dec_lt op 8) [
+        | yes middle ↦ let e : op ≡ 7 = omega in rw e constant-array-new-default
+        | no last ↦ let e : op ≡ 8 = grind in rw e constant-array-new-fixed
+      ]
+    ]
+    | no high ↦ elim (dec_lt op 27) [
+      | yes first ↦ let e : op ≡ 26 = omega in rw e constant-any-convert-extern
+      | no rest ↦ elim (dec_lt op 28) [
+        | yes middle ↦ let e : op ≡ 27 = omega in rw e constant-extern-convert-any
+        | no last ↦ let e : op ≡ 28 = grind in rw e constant-ref-i31
+      ]
+    ]
+  ]
+]
+
+pub gc-constant-complete : {op : ℕ} → GCConstant op → gc-constant op ≡ true
+gc-constant-complete constant-struct-new = refl
+gc-constant-complete constant-struct-new-default = refl
+gc-constant-complete constant-array-new = refl
+gc-constant-complete constant-array-new-default = refl
+gc-constant-complete constant-array-new-fixed = refl
+gc-constant-complete constant-any-convert-extern = refl
+gc-constant-complete constant-extern-convert-any = refl
+gc-constant-complete constant-ref-i31 = refl
+
+pub gc-constant-iff : (op : ℕ) → (gc-constant op ≡ true) ↔ GCConstant op
+gc-constant-iff op = (gc-constant-sound op, gc-constant-complete)
+
+abbrev pub catch-kind : ℕ → ℕ
+catch-kind mode = cond (ltb mode 4) mode 4
+
+abbrev pub catch-tagged : ℕ → Bool
+catch-tagged mode = ltb mode 2
+
+abbrev pub catch-reference : ℕ → Bool
+catch-reference mode = eqb mode 1 || eqb mode 3
+
+abbrev pub handles-tag : ℕ → ℕ → ℕ → Bool
+handles-tag mode expected actual = cond (catch-tagged mode) (eqb expected actual) true
+
+abbrev pub handler-depth : ℕ → ℕ → ℕ → Bool → ℕ
+handler-depth level outer target dispatch = level - outer + target + cond dispatch 1 0
+
+abbrev pub exception-check : List ℕ → Bool → List ℕ
+exception-check prefix cast =
+    let tested = prefix ++ [ 69 ] in
+    cond cast ((((tested ++ [ 4 ]) ++ [ 64 ]) ++ [ 0 ]) ++ [ 11 ]) (tested ++ [ 69 ])
+
+pub data ExceptionCheck : List ℕ → ℕ → Option ℕ → Type 0 where
+  test-exception : (op : ℕ) (f : ℕ → ℕ) → UnaryOp op i32 i32 f → (n : ℕ)
+      → ExceptionCheck [ op, op ] n (some (f (f n)))
+  cast-exception : (op : ℕ) (f : ℕ → ℕ) → UnaryOp op i32 i32 f → (n : ℕ)
+      → ExceptionCheck [ op, 4, 64, 0, 11 ] n (cond (eqb (f n) 0) (some n) none)
+
+pub exception-check-sound : (cast : Bool) (identity : ℕ)
+    → ExceptionCheck (exception-check [] cast) identity
+        (cond (eqb identity 0) (cond cast none (some 0)) (some (cond cast identity 1)))
+exception-check-sound cast identity = go cast (eqb identity 0) refl
+  where
+    go : (c z : Bool) → eqb identity 0 ≡ z → ExceptionCheck (exception-check [] c) identity
+        (cond z (cond c none (some 0)) (some (cond c identity 1)))
+    go false true h = rw h at (test-exception 69 (λ n. cond (eqb n 0) 1 0) eqz32 identity)
+    go false false h = rw h at (test-exception 69 (λ n. cond (eqb n 0) 1 0) eqz32 identity)
+    go true true h = rw h at (cast-exception 69 (λ n. cond (eqb n 0) 1 0) eqz32 identity)
+    go true false h = rw h at (cast-exception 69 (λ n. cond (eqb n 0) 1 0) eqz32 identity)
+
+pub data CatchKind : ℕ → Bool → Bool → Type 0 where
+  catch : CatchKind 0 true false
+  catch-ref : CatchKind 1 true true
+  catch-all : CatchKind 2 false false
+  catch-all-ref : CatchKind 3 false true
+
+catch-classified : (mode : ℕ) → catch-kind mode < 4
+    → CatchKind mode (catch-tagged mode) (catch-reference mode)
+catch-classified zero _ = catch
+catch-classified (suc zero) _ = catch-ref
+catch-classified (suc (suc zero)) _ = catch-all
+catch-classified (suc (suc (suc zero))) _ = catch-all-ref
+catch-classified (suc (suc (suc (suc n)))) bound = absurd grind
+
+pub catch-kind-iff : (mode : ℕ) (tagged ref : Bool)
+    → ((catch-kind mode < 4) × (catch-tagged mode ≡ tagged) × (catch-reference mode ≡ ref))
+    ↔ CatchKind mode tagged ref
+catch-kind-iff mode tagged ref =
+    (λ h. rw (← h.1, ← h.2) (catch-classified mode h.0), classify)
+  where
+    classify : {m : ℕ} {t r : Bool} → CatchKind m t r
+        → (catch-kind m < 4) × (catch-tagged m ≡ t) × (catch-reference m ≡ r)
+    classify catch = (omega, refl, refl)
+    classify catch-ref = (omega, refl, refl)
+    classify catch-all = (omega, refl, refl)
+    classify catch-all-ref = (omega, refl, refl)
+
+abbrev pub mark-initialized : Option ℕ → ℕ → Option ℕ
+mark-initialized none depth = some depth
+mark-initialized (some first) _ = some first
+
+abbrev pub restore-initialized : Option ℕ → ℕ → Option ℕ
+restore-initialized none _ = none
+restore-initialized (some first) outer = cond (ltb outer first) none (some first)
+
+pub mark-available : (prior : Option ℕ) (depth : ℕ)
+    → (first : ℕ) × (mark-initialized prior depth ≡ some first)
+mark-available none depth = (depth, refl)
+mark-available (some first) _ = (first, refl)
+
+pub mark-preserves : (first depth : ℕ) → mark-initialized (some first) depth ≡ some first
+mark-preserves first depth = refl
+
+pub restore-preserves : (first outer : ℕ)
+    → first ≤ outer → restore-initialized (some first) outer ≡ some first
+restore-preserves first outer bound = grind
+
+pub restore-nested : (prior : Option ℕ) (outer inner : ℕ)
+    → ((first : ℕ) → prior ≡ some first → first ≤ outer)
+    → outer < inner → restore-initialized (mark-initialized prior inner) outer ≡ prior
+restore-nested none outer inner bound nested = grind
+restore-nested (some first) outer inner bound nested = restore-preserves first outer (bound first refl)
+
+abbrev pub Declared : List (List ℕ) → ℕ → Type 0
+Declared refs index =
+    (a b : ℕ) × (xs : List ℕ) × (get_elem? refs a ≡ some xs) × (get_elem? xs b ≡ some (index + 1))
+
+abbrev pub address-type : Bool → Scalar
+address-type false = i32
+address-type true = i64
+
+pub data WidthAt (c : Context) : ℕ → Bool → Type 0 where
+  width-first : c.memory ≡ true → WidthAt c 0 c.wide
+  width-next : {i : ℕ} {wide : Bool} → get_elem? c.extra i ≡ some wide → WidthAt c (suc i) wide
 
 abbrev pub memory-type : ℕ → Scalar
 memory-type op =
@@ -45,16 +580,16 @@ memory-type op =
         || eqb op 46
         || eqb op 47
         || eqb op 59)
-      i32 i64
+      i32 (cond (eqb op 42 || eqb op 56) f32 (cond (eqb op 43 || eqb op 57) f64 i64))
 
 abbrev pub memory-exponent : ℕ → ℕ
 memory-exponent op = cond (eqb op 40 || eqb op 54) 2 (
-    cond (eqb op 41 || eqb op 55) 3 (
+    cond (eqb op 41 || eqb op 55 || eqb op 43 || eqb op 57) 3 (
       cond (eqb op 44 || eqb op 45 || eqb op 58 || eqb op 48 || eqb op 49 || eqb op 60) 0
         (cond (eqb op 46 || eqb op 47 || eqb op 59 || eqb op 50 || eqb op 51 || eqb op 61) 1 2)))
 
 abbrev pub is-memory : ℕ → Bool
-is-memory op = eqb op 40 || eqb op 41 || (ltb 43 op && ltb op 56) || (ltb 57 op && ltb op 63)
+is-memory op = ltb 39 op && ltb op 63
 
 pub data MemArg : ℕ → List ℕ → ℕ → List ℕ → Type 0 where
   aligned : {exponent flags offset : ℕ} {bytes middle rest : List ℕ}
@@ -62,7 +597,6 @@ pub data MemArg : ℕ → List ℕ → ℕ → List ℕ → Type 0 where
       → flags < 64
       → flags ≤ exponent
       → Unsigned64 10 middle offset rest
-      → offset < 4294967296
       → MemArg exponent bytes offset rest
   indexed : {exponent flags offset : ℕ} {bytes middle indexed rest : List ℕ}
       → Unsigned 5 bytes flags middle
@@ -71,20 +605,748 @@ pub data MemArg : ℕ → List ℕ → ℕ → List ℕ → Type 0 where
       → Unsigned 5 middle 0 indexed
       → flags % 64 ≤ exponent
       → Unsigned64 10 indexed offset rest
-      → offset < 4294967296
       → MemArg exponent bytes offset rest
+
+pub data ExtraArg : ℕ → List ℕ → ℕ → ℕ → List ℕ → Type 0 where
+  indexed-extra : {exponent flags i offset : ℕ} {bytes middle indexed rest : List ℕ}
+      → Unsigned 5 bytes flags middle
+      → 63 < flags
+      → flags < 128
+      → Unsigned 5 middle (suc i) indexed
+      → flags % 64 ≤ exponent
+      → Unsigned64 10 indexed offset rest
+      → ExtraArg exponent bytes i offset rest
+
+abbrev pub block-type : Option Scalar → ℕ
+block-type none = 64
+block-type (some i32) = 127
+block-type (some i64) = 126
+block-type (some f32) = 125
+block-type (some f64) = 124
+block-type (some v128) = 123
+block-type (some funcref) = 112
+block-type (some externref) = 111
+block-type (some bottom) = 256
+
+pub data NullHeap : ℕ → Scalar → Type 0 where
+  heap-func : NullHeap 112 funcref
+  heap-extern : NullHeap 111 externref
+  heap-nofunc : NullHeap 115 funcref
+  heap-noextern : NullHeap 114 externref
+
+pub heap-reference : {byte : ℕ} {ty : Scalar} → NullHeap byte ty → reference ty ≡ true
+heap-reference heap-func = refl
+heap-reference heap-extern = refl
+heap-reference heap-nofunc = refl
+heap-reference heap-noextern = refl
+
+pub heap-unique : {byte : ℕ} {a b : Scalar} → NullHeap byte a → NullHeap byte b → a ≡ b
+heap-unique heap-func heap-func = refl
+heap-unique heap-extern heap-extern = refl
+heap-unique heap-nofunc heap-nofunc = refl
+heap-unique heap-noextern heap-noextern = refl
+
+pub data AbstractSub : ℕ → ℕ → Type 0 where
+  sub-refl : {a : ℕ} → 105 ≤ a → a ≤ 116 → AbstractSub a a
+  sub-trans : {a b c : ℕ} → AbstractSub a b → AbstractSub b c → AbstractSub a c
+  sub-eq-any : AbstractSub 109 110
+  sub-i31-eq : AbstractSub 108 109
+  sub-struct-eq : AbstractSub 107 109
+  sub-array-eq : AbstractSub 106 109
+  sub-none : {a : ℕ} → AbstractSub a 110 → AbstractSub 113 a
+  sub-noextern : {a : ℕ} → AbstractSub a 111 → AbstractSub 114 a
+  sub-nofunc : {a : ℕ} → AbstractSub a 112 → AbstractSub 115 a
+  sub-noexn : {a : ℕ} → AbstractSub a 105 → AbstractSub 116 a
+
+abbrev pub null-family : ℕ → ℕ
+null-family a =
+    cond (eqb a 105 || eqb a 116) 105
+      (cond (eqb a 112 || eqb a 115) 112
+        (cond (eqb a 111 || eqb a 114) 111
+          (cond ((ltb 105 a && ltb a 111) || eqb a 113) 110 0)))
+
+pub abstract-null-family : {a b : ℕ} → AbstractSub a b → null-family a ≡ null-family b
+abstract-null-family (sub-refl lo hi) = refl
+abstract-null-family (sub-trans p q) = abstract-null-family p ∙ abstract-null-family q
+abstract-null-family sub-eq-any = refl
+abstract-null-family sub-i31-eq = refl
+abstract-null-family sub-struct-eq = refl
+abstract-null-family sub-array-eq = refl
+abstract-null-family (sub-none p) = sym (abstract-null-family p)
+abstract-null-family (sub-noextern p) = sym (abstract-null-family p)
+abstract-null-family (sub-nofunc p) = sym (abstract-null-family p)
+abstract-null-family (sub-noexn p) = sym (abstract-null-family p)
+
+abbrev pub abstract-sub : ℕ → ℕ → Bool
+abstract-sub a b =
+    (eqb a b && ltb 104 a && ltb a 117)
+    || (ltb 105 a && ltb a 110 && ltb 108 b && ltb b 111)
+    || (eqb a 113 && ltb 105 b && ltb b 111)
+    || (eqb a 114 && eqb b 111)
+    || (eqb a 115 && eqb b 112)
+    || (eqb a 116 && eqb b 105)
+
+abstract-trans : (a b c : ℕ)
+    → abstract-sub a b ≡ true → abstract-sub b c ≡ true → abstract-sub a c ≡ true
+abstract-trans a b c p q = grind
+
+pub abstract-complete : {a b : ℕ} → AbstractSub a b → abstract-sub a b ≡ true
+abstract-complete (sub-refl lo hi) = grind
+abstract-complete (sub-trans {a} {b} {c} p q) =
+    abstract-trans a b c (abstract-complete p) (abstract-complete q)
+abstract-complete sub-eq-any = refl
+abstract-complete sub-i31-eq = refl
+abstract-complete sub-struct-eq = refl
+abstract-complete sub-array-eq = refl
+abstract-complete (sub-none p) = grind (abstract-complete p)
+abstract-complete (sub-noextern p) = grind (abstract-complete p)
+abstract-complete (sub-nofunc p) = grind (abstract-complete p)
+abstract-complete (sub-noexn p) = grind (abstract-complete p)
+
+sub-target : {a b c : ℕ} → AbstractSub a b → c ≡ b → AbstractSub a c
+sub-target p e = rw e p
+
+below-eq : (a : ℕ) → 106 ≤ a → a ≤ 109 → AbstractSub a 109
+below-eq a lo hi = elim (ℕ_discrete a 106) [
+    yes e ↦ rw e sub-array-eq
+  | no n ↦ elim (ℕ_discrete a 107) [
+      yes e ↦ rw e sub-struct-eq
+    | no m ↦ elim (ℕ_discrete a 108) [
+        yes e ↦ rw e sub-i31-eq
+      | no k ↦ sub-target (sub-refl omega omega) grind ] ] ]
+
+below-any : (a : ℕ) → 106 ≤ a → a ≤ 110 → AbstractSub a 110
+below-any a lo hi = elim (ℕ_discrete a 110) [
+    yes e ↦ rw e (sub-refl omega omega)
+  | no n ↦ sub-trans (below-eq a lo grind) sub-eq-any ]
+
+pub abstract-sound : (a b : ℕ) → abstract-sub a b ≡ true → AbstractSub a b
+abstract-sound a b p = elim (ℕ_discrete a b) [
+    yes e ↦ rw e (sub-refl grind grind)
+  | no ne ↦ elim (ℕ_discrete a 113) [
+      yes e ↦ rw e (sub-none (below-any b grind grind))
+    | no n ↦ elim (ℕ_discrete a 114) [
+        yes e ↦ rw e (sub-target (sub-noextern (sub-refl omega omega)) grind)
+      | no m ↦ elim (ℕ_discrete a 115) [
+          yes e ↦ rw e (sub-target (sub-nofunc (sub-refl omega omega)) grind)
+        | no k ↦ elim (ℕ_discrete a 116) [
+            yes e ↦ rw e (sub-target (sub-noexn (sub-refl omega omega)) grind)
+          | no j ↦ elim (ℕ_discrete b 109) [
+              yes e ↦ rw e (below-eq a grind grind)
+            | no i ↦ sub-target (below-any a grind grind) grind ] ] ] ] ] ]
+
+abbrev pub tag-test : ℕ → ℕ → Bool → Bool
+tag-test zero y b = b
+tag-test (suc x) y b = abstract-sub (suc x) y
+
+pub data TagTest : ℕ → ℕ → Bool → Type 0 where
+  tag-null : {y : ℕ} → TagTest 0 y true
+  tag-nonnull : {x y : ℕ} {b : Bool} → AbstractSub (suc x) y → TagTest (suc x) y b
+
+pub tag-test-sound : (x y : ℕ) (b : Bool) → tag-test x y b ≡ true → TagTest x y b
+tag-test-sound zero y b p = rw p tag-null
+tag-test-sound (suc x) y b p = tag-nonnull (abstract-sound (suc x) y p)
+
+pub tag-test-complete : {x y : ℕ} {b : Bool} → TagTest x y b → tag-test x y b ≡ true
+tag-test-complete tag-null = refl
+tag-test-complete (tag-nonnull p) = abstract-complete p
+
+abbrev pub cast-branch : Bool → Bool → Bool
+cast-branch fail matched = cond fail (not matched) matched
+
+pub cast-branch-iff : (x y : ℕ) (b fail : Bool)
+    → (cast-branch fail (tag-test x y b) ≡ true) ↔ cond fail (¬ TagTest x y b) (TagTest x y b)
+cast-branch-iff x y b false = (tag-test-sound x y b, tag-test-complete)
+cast-branch-iff x y b true = (λ p t. clash p (tag-test-complete t), λ p. miss (tag-test x y b) refl p)
+  where
+    clash : not (tag-test x y b) ≡ true → tag-test x y b ≡ true → ⊥
+    clash p q = grind_qf
+    miss : (v : Bool) → tag-test x y b ≡ v → ¬ TagTest x y b → not v ≡ true
+    miss false e p = refl
+    miss true e p = absurd (p (tag-test-sound x y b e))
+
+pub data MixedSub : Bool → ℕ → ℕ → Type 0 where
+  mixed-func : {a : ℕ} → AbstractSub 112 a → MixedSub true 112 a
+  mixed-struct : {a : ℕ} → AbstractSub 107 a → MixedSub true 107 a
+  mixed-array : {a : ℕ} → AbstractSub 106 a → MixedSub true 106 a
+  mixed-nofunc : {f : ℕ} → MixedSub true f 112 → MixedSub false f 115
+  mixed-none : {f : ℕ} → MixedSub true f 110 → MixedSub false f 113
+
+abbrev pub mixed-sub : Bool → ℕ → ℕ → Bool
+mixed-sub true f a = (eqb f 112 || eqb f 107 || eqb f 106) && abstract-sub f a
+mixed-sub false f a =
+    (eqb f 112 && eqb a 115) || ((eqb f 107 || eqb f 106) && eqb a 113)
+
+pub mixed-complete : {concrete : Bool} {f a : ℕ}
+    → MixedSub concrete f a → mixed-sub concrete f a ≡ true
+mixed-complete (mixed-func p) = abstract-complete p
+mixed-complete (mixed-struct p) = abstract-complete p
+mixed-complete (mixed-array p) = abstract-complete p
+mixed-complete (mixed-nofunc p) = grind (mixed-complete p)
+mixed-complete (mixed-none p) = grind (mixed-complete p)
+
+pub mixed-sound : (concrete : Bool) (f a : ℕ)
+    → mixed-sub concrete f a ≡ true → MixedSub concrete f a
+mixed-sound true f a p = elim (ℕ_discrete f 112) [
+    yes e ↦ rw e (mixed-func (abstract-sound 112 a grind))
+  | no n ↦ elim (ℕ_discrete f 107) [
+      yes e ↦ rw e (mixed-struct (abstract-sound 107 a grind))
+    | no m ↦ let e : f ≡ 106 = grind in rw e (mixed-array (abstract-sound 106 a grind)) ] ]
+mixed-sound false f a p = elim (ℕ_discrete f 112) [
+    yes e ↦ let h : a ≡ 115 = grind in rw (e, h) (mixed-nofunc (mixed-func (sub-refl omega omega)))
+  | no n ↦ let h : a ≡ 113 = grind in rw h (mixed-none (elim (ℕ_discrete f 107) [
+      yes e ↦ rw e (mixed-struct (sub-trans sub-struct-eq sub-eq-any))
+    | no m ↦ let e : f ≡ 106 = grind in rw e (mixed-array (sub-trans sub-array-eq sub-eq-any)) ])) ]
+
+pub mixed-sub-iff : (concrete : Bool) (f a : ℕ)
+    → (mixed-sub concrete f a ≡ true) ↔ MixedSub concrete f a
+mixed-sub-iff concrete f a = (mixed-sound concrete f a, mixed-complete)
+
+pub data StorageSub : ℕ → Bool → ℕ → Bool → Type 0 where
+  storage-pack : {a : ℕ} → 119 ≤ a → a ≤ 120 → StorageSub a false a false
+  storage-vec : StorageSub 123 false 123 false
+  storage-num : {a : ℕ} → 124 ≤ a → a ≤ 127 → StorageSub a false a false
+  storage-nonnull : {a b : ℕ} → AbstractSub a b → StorageSub a false b false
+  storage-null : {a b : ℕ} {na : Bool} → AbstractSub a b → StorageSub a na b true
+
+abbrev pub storage-sub : ℕ → Bool → ℕ → Bool → Bool
+storage-sub a _ b true = abstract-sub a b
+storage-sub _ true _ false = false
+storage-sub a false b false =
+    (eqb a b && (eqb a 119 || eqb a 120 || (ltb 122 a && ltb a 128))) || abstract-sub a b
+
+pub storage-complete : {a b : ℕ} {na nb : Bool}
+    → StorageSub a na b nb → storage-sub a na b nb ≡ true
+storage-complete (storage-pack lo hi) = grind
+storage-complete storage-vec = refl
+storage-complete (storage-num lo hi) = grind
+storage-complete (storage-nonnull p) = grind (abstract-complete p)
+storage-complete (storage-null p) = abstract-complete p
+
+pub storage-sound : (a : ℕ) (na : Bool) (b : ℕ) (nb : Bool)
+    → storage-sub a na b nb ≡ true → StorageSub a na b nb
+storage-sound a na b true p = storage-null (abstract-sound a b p)
+storage-sound a true b false p = absurd cc
+storage-sound a false b false p = elim (dec_lt a 117) [
+    yes h ↦ storage-nonnull (abstract-sound a b grind)
+  | no n ↦ let e : b ≡ a = grind in rw e (elim (dec_lt a 123) [
+      yes h ↦ storage-pack grind grind
+    | no m ↦ elim (ℕ_discrete a 123) [
+        yes v ↦ rw v storage-vec
+      | no k ↦ storage-num grind grind ] ]) ]
+
+abbrev pub tag-word : ℕ → ℕ → ℕ → ℕ
+tag-word payload index tag = payload * 4294967296 + index * 256 + tag
+
+abbrev pub runtime-tag : ℕ → Bool
+runtime-tag x = eqb x 106 || eqb x 107 || eqb x 108 || eqb x 110 || eqb x 112
+
+abbrev pub tag-scan : ℕ → (ℕ → Bool) → Bool
+tag-scan x f =
+    (eqb x 0 && f 0) || (eqb x 106 && f 106) || (eqb x 107 && f 107)
+    || (eqb x 108 && f 108) || (eqb x 110 && f 110) || (eqb x 112 && f 112)
+
+tag-scan-hit : (x : ℕ) (f : ℕ → Bool) → runtime-tag x ≡ true → tag-scan x f ≡ f x
+tag-scan-hit x f h = grind
+
+abbrev pub viewed-tag : ℕ → ℕ → ℕ
+viewed-tag x family = cond (not (eqb x 0) && eqb family 111) 111 x
+
+abbrev pub word-match : ℕ → ℕ → Bool → Bool
+word-match w y b = tag-scan (w % 256) (λ x. tag-test (viewed-tag x (null-family y)) y b)
+
+pub data RefTestCast (w a : ℕ) (na : Bool) (y : ℕ) (b : Bool) : ℕ → Option ℕ → Type 0 where
+  ref-match : StorageSub a na y b → RefTestCast w a na y b 1 (some w)
+  ref-miss : ¬ StorageSub a na y b → RefTestCast w a na y b 0 none
+
+abbrev pub WordSteps : ℕ → ℕ → Bool → ℕ → Bool → Type 0
+WordSteps w a na y b = RefTestCast w a na y b
+    (cond (word-match w y b) 1 0) (cond (word-match w y b) (some w) none)
+
+word-steps : (w a : ℕ) (na : Bool) (y : ℕ) (b : Bool)
+    → word-match w y b ≡ storage-sub a na y b → WordSteps w a na y b
+word-steps w a na y b e = go (word-match w y b) e
+  where
+    go : (v : Bool) → v ≡ storage-sub a na y b
+        → RefTestCast w a na y b (cond v 1 0) (cond v (some w) none)
+    go true p = ref-match (storage-sound a na y b (sym p))
+    go false p = ref-miss (λ s. let bad : false ≡ true = p ∙ storage-complete s in cc)
+
+nonnull-match : (x y : ℕ) (b : Bool) → 0 < x → x ≤ 112
+    → tag-test x y b ≡ storage-sub x false y b
+nonnull-match zero y b lo hi = absurd omega
+nonnull-match (suc x) y true lo hi = refl
+nonnull-match (suc x) y false lo hi = grind
+
+pub nonnull-tag-iff : (x y : ℕ) (b : Bool) → 0 < x → x ≤ 112
+    → TagTest x y b ↔ StorageSub x false y b
+nonnull-tag-iff x y b lo hi =
+    let e = nonnull-match x y b lo hi in
+    (λ t. storage-sound x false y b (sym e ∙ tag-test-complete t),
+     λ s. tag-test-sound x y b (e ∙ storage-complete s))
+
+tag-view : (x a : ℕ) → runtime-tag x ≡ true → (a ≡ x) ⊎ ((a ≡ 111) × (x ≢ 112))
+    → viewed-tag x (null-family a) ≡ a
+tag-view x a hx (inl direct) = grind
+tag-view x a hx (inr external) = rw external.0 grind
+
+pub tagged-ref-steps : (payload index x a y : ℕ) (b : Bool)
+    → payload < 4294967296 → index < 4096 → runtime-tag x ≡ true
+    → (a ≡ x) ⊎ ((a ≡ 111) × (x ≢ 112)) → null-family a ≡ null-family y
+    → (tag-word payload index x < 18446744073709551616)
+      × WordSteps (tag-word payload index x) a false y b
+tagged-ref-steps payload index x a y b hp hi hx ha family =
+    let bound : x ≤ 112 = grind in
+    let low : tag-word payload index x % 256 ≡ x = omega in
+    let actual = tag-view x a hx ha in
+    let view : viewed-tag x (null-family y) ≡ a = rw (← family) actual in
+    (omega, word-steps (tag-word payload index x) a false y b
+      (rw (low, tag-scan-hit x (λ t. tag-test (viewed-tag t (null-family y)) y b) hx, view)
+        (nonnull-match a y b grind grind)))
+
+abbrev pub family-bottom : ℕ → ℕ
+family-bottom family = cond (eqb family 105) 116
+    (cond (eqb family 111) 114 (cond (eqb family 112) 115 113))
+
+pub null-ref-steps : (family y : ℕ) (b : Bool)
+    → 105 ≤ y → y ≤ 116 → family ≡ null-family y
+    → WordSteps 0 (family-bottom family) true y b
+null-ref-steps family y false lo hi same = word-steps 0 (family-bottom family) true y false refl
+null-ref-steps family y true lo hi same =
+    let sub : AbstractSub (family-bottom family) y = abstract-sound _ y grind in
+    word-steps 0 (family-bottom family) true y true (sym (abstract-complete sub))
+
+pub data PackedStorage : ℕ → Type 0 where
+  packed-i16 : PackedStorage 119
+  packed-i8 : PackedStorage 120
+
+abbrev pub packed-storage : ℕ → Bool
+packed-storage a = eqb a 119 || eqb a 120
+
+pub packed-storage-sound : (a : ℕ) → packed-storage a ≡ true → PackedStorage a
+packed-storage-sound a p = elim (ℕ_discrete a 119) [
+    yes e ↦ rw e packed-i16
+  | no n ↦ let e : a ≡ 120 = grind in rw e packed-i8 ]
+
+pub packed-storage-complete : {a : ℕ} → PackedStorage a → packed-storage a ≡ true
+packed-storage-complete packed-i16 = refl
+packed-storage-complete packed-i8 = refl
+
+abbrev pub array-bytes : ℕ → Bool → ℕ
+array-bytes n wide = cond wide (2 * n) n
+
+pub array-guard-iff : (n index count : ℕ)
+    → ((index ≤ n) × (count ≤ n - index)) ↔ (index + count ≤ n)
+array-guard-iff n index count = (λ h. omega (h.0, h.1), λ h. (omega, omega))
+
+pub array-bytes-add : (index count : ℕ) (wide : Bool)
+    → array-bytes (index + count) wide ≡ array-bytes index wide + array-bytes count wide
+array-bytes-add index count false = refl
+array-bytes-add index count true = omega
+
+pub array-span-iff : (base n index count : ℕ) (wide : Bool)
+    → (base + array-bytes index wide + array-bytes count wide ≤ base + array-bytes n wide)
+    ↔ (index + count ≤ n)
+array-span-iff base n index count false = (λ h. omega, λ h. omega)
+array-span-iff base n index count true = (λ h. omega, λ h. omega)
+
+pub array-span-bound : (base n index count : ℕ) (wide : Bool)
+    → index ≤ n → count ≤ n - index → base + array-bytes n wide ≤ 65536
+    → (base ≤ base + array-bytes index wide)
+    × (base + array-bytes index wide + array-bytes count wide ≤ base + array-bytes n wide)
+    × (base + array-bytes index wide + array-bytes count wide ≤ 65536)
+array-span-bound base n index count wide start size allocated =
+    let fits = (array-span-iff base n index count wide).1 ((array-guard-iff n index count).0 (start, size)) in
+    (omega, fits, omega fits)
+
+pub adjacent-arrays-disjoint : (base n m i j : ℕ) (wide other : Bool)
+    → i < array-bytes n wide → j < array-bytes m other
+    → base + i ≢ base + array-bytes n wide + j
+adjacent-arrays-disjoint base n m i j wide other left right same = absurd omega
+
+pub array-elem-range-iff : (start count capacity : ℕ)
+    → (segment-range (4 * start) (4 * count) (4 * capacity) (4 * capacity) ≡ 0)
+    ↔ (start + count ≤ capacity)
+array-elem-range-iff start count capacity = (λ ok. grind, λ fits. grind)
+
+abbrev pub array-init-elem : List ℕ → List ℕ → ℕ → ℕ → ℕ → List ℕ
+array-init-elem dst segment d s n =
+    take d dst ++ (take n (drop s segment) ++ drop (d + n) dst)
+
+elem-slice-length : (segment : List ℕ) (s n : ℕ) → s + n ≤ length segment
+    → length (take n (drop s segment)) ≡ n
+elem-slice-length segment s n fits =
+    length-take_of_le n (drop s segment) (omega (length-drop s segment))
+
+pub array-init-elem-length : (dst segment : List ℕ) (d s n : ℕ)
+    → d + n ≤ length dst → s + n ≤ length segment
+    → length (array-init-elem dst segment d s n) ≡ length dst
+array-init-elem-length dst segment d s n hd hs =
+    rw (length-append, length-append, length-take_of_le d dst omega,
+        elem-slice-length segment s n hs, length-drop) omega
+
+pub array-init-elem-read : (dst segment : List ℕ) (d s n i : ℕ)
+    → d + n ≤ length dst → s + n ≤ length segment → i < n
+    → get_or (array-init-elem dst segment d s n) (d + i) 0 ≡ get_or segment (s + i) 0
+array-init-elem-read dst segment d s n i hd hs hi =
+    let prefix = length-take_of_le d dst omega in
+    let slice = take n (drop s segment) in
+    let rest = drop (d + n) dst in
+    let offset : d + i - length (take d dst) ≡ i = omega in
+    get_or-append_right (take d dst) (slice ++ rest) 0 (d + i) omega
+    ∙ ap (λ k. get_or (slice ++ rest) k 0) offset
+    ∙ get_or-append slice rest 0 i (omega (elem-slice-length segment s n hs))
+    ∙ get_or-take n (drop s segment) i 0 hi
+    ∙ get_or-drop s segment i 0
+
+pub array-init-elem-outside : (dst segment : List ℕ) (d s n j : ℕ)
+    → d + n ≤ length dst → s + n ≤ length segment → (j < d) ⊎ (d + n ≤ j)
+    → get_or (array-init-elem dst segment d s n) j 0 ≡ get_or dst j 0
+array-init-elem-outside dst segment d s n j hd hs (inl before) =
+    get_or-append (take d dst) (take n (drop s segment) ++ drop (d + n) dst) 0 j
+        (omega (length-take_of_le d dst omega))
+    ∙ get_or-take d dst j 0 before
+array-init-elem-outside dst segment d s n j hd hs (inr after) =
+    let prefix = length-take_of_le d dst omega in
+    let copied = elem-slice-length segment s n hs in
+    let slice = take n (drop s segment) in
+    let rest = drop (d + n) dst in
+    let k = j - length (take d dst) in
+    get_or-append_right (take d dst) (slice ++ rest) 0 j omega
+    ∙ get_or-append_right slice rest 0 k omega
+    ∙ get_or-drop (d + n) dst (k - length slice) 0
+    ∙ ap (λ index. get_or dst index 0) omega
+
+abbrev pub allocated-array : (ℕ → Option ℕ) → ℕ → Type 0
+allocated-array lengths addr = (0 < addr) × ((size : ℕ) × (lengths addr ≡ some size))
+
+pub array-init-elem-reuse : (lengths : ℕ → Option ℕ) (segment left right : List ℕ)
+    → ((addr : ℕ) → Mem addr segment → allocated-array lengths addr)
+    → (d s n i e t m j : ℕ)
+    → d + n ≤ length left → s + n ≤ length segment → i < n
+    → e + m ≤ length right → t + m ≤ length segment → j < m → s + i ≡ t + j
+    → (addr : ℕ) × allocated-array lengths addr
+        × (get_or (array-init-elem left segment d s n) (d + i) 0 ≡ addr)
+        × (get_or (array-init-elem right segment e t m) (e + j) 0 ≡ addr)
+array-init-elem-reuse lengths segment left right allocated d s n i e t m j hd hs hi he ht hj same-slot =
+    (get_or segment (s + i) 0,
+     allocated _ (get_or-mem segment 0 {n = s + i} omega),
+     array-init-elem-read left segment d s n i hd hs hi,
+     array-init-elem-read right segment e t m j he ht hj
+        ∙ ap (λ k. get_or segment k 0) (sym same-slot))
+
+pub array-length-does-not-identify : (size : ℕ)
+    → (lengths : ℕ → Option ℕ) × (a : ℕ) × (b : ℕ)
+        × (0 < a) × (0 < b) × (a ≢ b)
+        × (lengths a ≡ some size) × (lengths b ≡ some size)
+array-length-does-not-identify size =
+    (λ addr. cond (eqb addr 4 || eqb addr 8) (some size) none,
+     4, 8, omega, omega, (λ equal. absurd omega), refl, refl)
+
+pub data UnpackStorage : ℕ → ℕ → Type 0 where
+  unpack-packed : {a : ℕ} → PackedStorage a → UnpackStorage a 127
+  unpack-value : {a : ℕ} → (PackedStorage a → ⊥) → UnpackStorage a a
+
+abbrev pub unpack-storage : ℕ → ℕ
+unpack-storage a = cond (packed-storage a) 127 a
+
+pub unpack-storage-sound : (a : ℕ) → UnpackStorage a (unpack-storage a)
+unpack-storage-sound a = go (packed-storage a) refl
+  where
+    go : (b : Bool) → packed-storage a ≡ b → UnpackStorage a (cond b 127 a)
+    go true p = unpack-packed (packed-storage-sound a p)
+    go false p = unpack-value (λ h. grind (packed-storage-complete h))
+
+pub unpack-storage-complete : {a b : ℕ} → UnpackStorage a b → unpack-storage a ≡ b
+unpack-storage-complete (unpack-packed p) = rw (packed-storage-complete p) refl
+unpack-storage-complete (unpack-value {a} n) = go (packed-storage a) refl
+  where
+    go : (b : Bool) → packed-storage a ≡ b → cond b 127 a ≡ a
+    go true p = absurd (n (packed-storage-sound a p))
+    go false p = refl
+
+pub data ReadableStorage : ℕ → Bool → Type 0 where
+  read-plain : {a : ℕ} → a ≡ unpack-storage a → ReadableStorage a false
+  read-extended : {a : ℕ} → (a ≡ unpack-storage a → ⊥) → ReadableStorage a true
+
+abbrev pub readable-storage : ℕ → Bool → Bool
+readable-storage a true = packed-storage a
+readable-storage a false = cond (packed-storage a) false true
+
+pub readable-storage-sound : (a : ℕ) (extended : Bool)
+    → readable-storage a extended ≡ true → ReadableStorage a extended
+readable-storage-sound a true p = read-extended grind
+readable-storage-sound a false p = read-plain grind
+
+pub readable-storage-complete : {a : ℕ} {extended : Bool}
+    → ReadableStorage a extended → readable-storage a extended ≡ true
+readable-storage-complete (read-plain p) = grind
+readable-storage-complete (read-extended n) = grind
+
+pub data DefaultStorage : ℕ → Bool → Type 0 where
+  default-packed : {a : ℕ} {nullable : Bool} → PackedStorage a → DefaultStorage a nullable
+  default-constant : {a : ℕ} {nullable : Bool} → 123 ≤ a → a ≤ 127 → DefaultStorage a nullable
+  default-null : {a : ℕ} → 105 ≤ a → a ≤ 116 → DefaultStorage a true
+
+abbrev pub default-storage : ℕ → Bool → Bool
+default-storage a nullable =
+    packed-storage a || (ltb 122 a && ltb a 128) || (nullable && ltb 104 a && ltb a 117)
+
+pub default-storage-sound : (a : ℕ) (nullable : Bool)
+    → default-storage a nullable ≡ true → DefaultStorage a nullable
+default-storage-sound a nullable p = elim (dec_lt a 117) [
+    yes h ↦ let e : nullable ≡ true = grind in rw e (default-null grind grind)
+  | no n ↦ elim (dec_lt a 123) [
+      yes k ↦ default-packed (packed-storage-sound a grind)
+    | no m ↦ default-constant grind grind ] ]
+
+pub default-storage-complete : {a : ℕ} {nullable : Bool}
+    → DefaultStorage a nullable → default-storage a nullable ≡ true
+default-storage-complete (default-packed p) = grind (packed-storage-complete p)
+default-storage-complete (default-constant lo hi) = grind
+default-storage-complete (default-null lo hi) = grind
+
+abbrev pub data-storage : ℕ → Bool
+data-storage a = default-storage a false
+
+pub data-storage-iff : (a : ℕ) → (data-storage a ≡ true)
+    ↔ ((123 ≤ unpack-storage a) × (unpack-storage a ≤ 127))
+data-storage-iff a = grind
+
+abbrev pub reference-operand : ℕ → Bool → Bool → Bool
+reference-operand byte nullable true = storage-sub byte nullable 109 true
+reference-operand byte _ false = ltb 104 byte && ltb byte 117
+
+abbrev pub ReferenceOperand : ℕ → Bool → Bool → Type 0
+ReferenceOperand byte nullable true = StorageSub byte nullable 109 true
+ReferenceOperand byte nullable false =
+    (heap : ℕ) × (105 ≤ heap) × (heap ≤ 116) × StorageSub byte nullable heap true
+
+pub reference-operand-sound : (byte : ℕ) (nullable equality : Bool)
+    → reference-operand byte nullable equality ≡ true → ReferenceOperand byte nullable equality
+reference-operand-sound byte nullable true p = storage-sound byte nullable 109 true p
+reference-operand-sound byte nullable false p =
+    (byte, grind, grind, storage-null (sub-refl grind grind))
+
+pub reference-operand-complete : {byte : ℕ} {nullable equality : Bool}
+    → ReferenceOperand byte nullable equality → reference-operand byte nullable equality ≡ true
+reference-operand-complete {equality = true} p = storage-complete p
+reference-operand-complete {equality = false} p = grind (storage-complete p.3)
+
+abbrev pub cast-nullable : Bool → Bool → Bool → Bool
+cast-nullable false source target = source && not target
+cast-nullable true source target = target
+
+pub data CastEdges : Bool → Bool → Bool → Bool → Bool → Type 0 where
+  cast-nonnull : {source : Bool} → CastEdges false source false false source
+  cast-null : {source : Bool} → CastEdges false source true true false
+  cast-fail-nonnull : {source : Bool} → CastEdges true source false source false
+  cast-fail-null : {source : Bool} → CastEdges true source true false true
+
+pub cast-nullable-sound : (fail source target : Bool)
+    → CastEdges fail source target
+        (cast-nullable (not fail) source target) (cast-nullable fail source target)
+cast-nullable-sound false false false = cast-nonnull
+cast-nullable-sound false true false = cast-nonnull
+cast-nullable-sound false false true = cast-null
+cast-nullable-sound false true true = cast-null
+cast-nullable-sound true false false = cast-fail-nonnull
+cast-nullable-sound true true false = cast-fail-nonnull
+cast-nullable-sound true false true = cast-fail-null
+cast-nullable-sound true true true = cast-fail-null
+
+pub cast-nullable-complete : {fail source target taken fallthrough : Bool}
+    → CastEdges fail source target taken fallthrough
+    → (cast-nullable (not fail) source target ≡ taken)
+    × (cast-nullable fail source target ≡ fallthrough)
+cast-nullable-complete cast-nonnull = grind_qf
+cast-nullable-complete cast-null = grind_qf
+cast-nullable-complete cast-fail-nonnull = grind_qf
+cast-nullable-complete cast-fail-null = grind_qf
+
+pub cast-nullable-partition : {fail source target taken fallthrough : Bool}
+    → CastEdges fail source target taken fallthrough
+    → (target ≡ true → source ≡ true)
+    → ((taken || fallthrough) ≡ source) × ((taken && fallthrough) ≡ false)
+cast-nullable-partition cast-nonnull sub = grind_qf
+cast-nullable-partition cast-null sub = (sym (sub refl), refl)
+cast-nullable-partition cast-fail-nonnull sub = grind_qf
+cast-nullable-partition cast-fail-null sub = (sym (sub refl), refl)
+
+pub data FieldSub : ℕ → Bool → Bool → ℕ → Bool → Bool → Type 0 where
+  field-const : {a b : ℕ} {na nb : Bool}
+      → StorageSub a na b nb → FieldSub a na false b nb false
+  field-var : {a b : ℕ} {na nb : Bool}
+      → StorageSub a na b nb → StorageSub b nb a na → FieldSub a na true b nb true
+
+abbrev pub field-sub : ℕ → Bool → Bool → ℕ → Bool → Bool → Bool
+field-sub a na false b nb false = storage-sub a na b nb
+field-sub a na true b nb true = storage-sub a na b nb && storage-sub b nb a na
+field-sub _ _ _ _ _ _ = false
+
+pub field-complete : {a b : ℕ} {na ma nb mb : Bool}
+    → FieldSub a na ma b nb mb → field-sub a na ma b nb mb ≡ true
+field-complete (field-const p) = storage-complete p
+field-complete (field-var p q) = rw (storage-complete p, storage-complete q) refl
+
+pub field-sound : (a : ℕ) (na ma : Bool) (b : ℕ) (nb mb : Bool)
+    → field-sub a na ma b nb mb ≡ true → FieldSub a na ma b nb mb
+field-sound a na false b nb false p = field-const (storage-sound a na b nb p)
+field-sound a na false b nb true p = absurd cc
+field-sound a na true b nb false p = absurd cc
+field-sound a na true b nb true p =
+    let both = (and-eq-true_iff (storage-sub a na b nb) (storage-sub b nb a na)).0 p in
+    field-var (storage-sound a na b nb both.0) (storage-sound b nb a na both.1)
+
+pub heap-func-sub : {byte : ℕ} → NullHeap byte funcref → AbstractSub byte 112
+heap-func-sub heap-func = sub-refl omega omega
+heap-func-sub heap-nofunc = sub-nofunc (sub-refl omega omega)
+
+pub heap-extern-sub : {byte : ℕ} → NullHeap byte externref → AbstractSub byte 111
+heap-extern-sub heap-extern = sub-refl omega omega
+heap-extern-sub heap-noextern = sub-noextern (sub-refl omega omega)
+
+pub sub-heap-func : {byte : ℕ} → AbstractSub byte 112 → NullHeap byte funcref
+sub-heap-func {byte} p = elim (ℕ_discrete byte 112) [
+    yes e ↦ rw e heap-func
+  | no n ↦ let e : byte ≡ 115 = grind (abstract-complete p) in rw e heap-nofunc ]
+
+pub sub-heap-extern : {byte : ℕ} → AbstractSub byte 111 → NullHeap byte externref
+sub-heap-extern {byte} p = elim (ℕ_discrete byte 111) [
+    yes e ↦ rw e heap-extern
+  | no n ↦ let e : byte ≡ 114 = grind (abstract-complete p) in rw e heap-noextern ]
+
+pub data Written : List ℕ → Scalar → List ℕ → Type 0 where
+  written-short : {ty : Scalar} {rest : List ℕ} → Written (block-type (some ty) ∷ rest) ty rest
+  written-func : {rest : List ℕ} → Written (99 ∷ 112 ∷ rest) funcref rest
+  written-extern : {rest : List ℕ} → Written (99 ∷ 111 ∷ rest) externref rest
+
+after-type : List ℕ → List ℕ
+after-type [] = []
+after-type (b ∷ rest) = cond (eqb b 99) (drop 1 rest) rest
+
+written-after : {bytes rest : List ℕ} {ty : Scalar} → Written bytes ty rest → after-type bytes ≡ rest
+unfolding after-type
+written-after (written-short {ty = i32}) = refl
+written-after (written-short {ty = i64}) = refl
+written-after (written-short {ty = f32}) = refl
+written-after (written-short {ty = f64}) = refl
+written-after (written-short {ty = v128}) = refl
+written-after (written-short {ty = funcref}) = refl
+written-after (written-short {ty = externref}) = refl
+written-after (written-short {ty = bottom}) = refl
+written-after written-func = refl
+written-after written-extern = refl
+
+pub written-rest : {bytes rest tail : List ℕ} {ty ty' : Scalar}
+    → Written bytes ty rest → Written bytes ty' tail → rest ≡ tail
+written-rest a b = sym (written-after a) ∙ written-after b
+
+abbrev pub inline : Option Scalar → Signature
+inline ty = record { parameters = []; results = results-of ty }
+
+pub data Header (types : List Signature) : List ℕ → Signature → List ℕ → Type 0 where
+  short-header : {ty : Option Scalar} {body : List ℕ}
+      → Header types (block-type ty ∷ body) (inline ty) body
+  nullable-header : {bytes body : List ℕ} {ty : Scalar}
+      → Written bytes ty body
+      → Header types bytes (inline (some ty)) body
+  indexed-header : {idx : ℕ} {bytes body : List ℕ} {f : Signature}
+      → BlockIndex 5 bytes idx body
+      → get_elem? types idx ≡ some f
+      → Header types bytes f body
+
+pub data ScalarArg : ℕ → List ℕ → ℕ → ℕ → List ℕ → Type 0 where
+  implicit-arg : {exponent flags offset : ℕ} {bytes middle rest : List ℕ}
+      → Unsigned 5 bytes flags middle
+      → flags < 64
+      → flags ≤ exponent
+      → Unsigned64 10 middle offset rest
+      → ScalarArg exponent bytes 0 offset rest
+  explicit-arg : {exponent flags i offset : ℕ} {bytes middle indexed rest : List ℕ}
+      → Unsigned 5 bytes flags middle
+      → 63 < flags
+      → flags < 128
+      → Unsigned 5 middle i indexed
+      → flags % 64 ≤ exponent
+      → Unsigned64 10 indexed offset rest
+      → ScalarArg exponent bytes i offset rest
+
+pub data VArg : ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ → Type 0 where
+  vplain : {k mem offset : ℕ} {bytes rest : List ℕ}
+      → (k < 84) ⊎ (91 < k)
+      → ScalarArg (vmem-exponent k) bytes mem offset rest
+      → VArg k 0 mem offset bytes rest
+  vlane : {k i mem offset : ℕ} {bytes rest : List ℕ}
+      → 84 ≤ k
+      → k < 92
+      → ScalarArg (vmem-exponent k) bytes mem offset (i ∷ rest)
+      → i < 256
+      → VArg k i mem offset bytes rest
 
 pub data Step (c : Context) : List ℕ → List Scalar → List Scalar → List ℕ → Type 0 where
   trap : {before after : List Scalar} {rest : List ℕ} → Step c (0 ∷ rest) before after rest
+  nop : {s : List Scalar} {rest : List ℕ} → Step c (1 ∷ rest) s s rest
+  throw-tag : {before after : List Scalar} {bytes rest : List ℕ} {index t : ℕ} {f : Signature}
+      → Unsigned 5 bytes index rest
+      → get_elem? c.tags index ≡ some t
+      → get_elem? c.types t ≡ some f
+      → f.results ≡ []
+      → Step c (8 ∷ bytes) (push f.parameters before) after rest
   leave : {before after : List Scalar} {rest : List ℕ}
       → Step c (15 ∷ rest) (push c.results before) after rest
   discard : {ty : Scalar} {s : List Scalar} {rest : List ℕ} → Step c (26 ∷ rest) (ty ∷ s) s rest
+  typed-select : {ty : Scalar} {s : List Scalar} {bytes more rest : List ℕ}
+      → Unsigned 5 bytes 1 more
+      → Written more ty rest
+      → Step c (28 ∷ bytes) (i32 ∷ ty ∷ ty ∷ s) (ty ∷ s) rest
   select : {ty : Scalar} {s : List Scalar} {rest : List ℕ}
+      → reference ty ≡ false
       → Step c (27 ∷ rest) (i32 ∷ ty ∷ ty ∷ s) (ty ∷ s) rest
+  select-bottom : {ty : Scalar} {s : List Scalar} {rest : List ℕ}
+      → Step c (27 ∷ rest) (i32 ∷ bottom ∷ bottom ∷ s) (ty ∷ s) rest
+  ref-null : {byte : ℕ} {ty : Scalar} {s : List Scalar} {rest : List ℕ}
+      → NullHeap byte ty
+      → Step c (208 ∷ byte ∷ rest) s (ty ∷ s) rest
+  ref-is-null : {ty : Scalar} {s : List Scalar} {rest : List ℕ}
+      → reference ty ≡ true
+      → Step c (209 ∷ rest) (ty ∷ s) (i32 ∷ s) rest
+  ref-func : {bytes rest : List ℕ} {index : ℕ} {s : List Scalar}
+      → Unsigned 5 bytes index rest
+      → index < length c.functions
+      → Declared c.refs index
+      → Step c (210 ∷ bytes) s (funcref ∷ s) rest
+  ref-as-non-null : {ty : Scalar} {s : List Scalar} {rest : List ℕ}
+      → reference ty ≡ true
+      → Step c (212 ∷ rest) (ty ∷ s) (ty ∷ s) rest
+  ref-as-non-null-bottom : {ty : Scalar} {s : List Scalar} {rest : List ℕ}
+      → Step c (212 ∷ rest) (bottom ∷ s) (ty ∷ s) rest
   call : {bytes rest : List ℕ} {index : ℕ} {f : Signature} {s : List Scalar}
       → Unsigned 5 bytes index rest
       → get_elem? c.functions index ≡ some f
       → Step c (16 ∷ bytes) (reverse f.parameters ++ s) (push f.results s) rest
+  tail-call : {bytes rest : List ℕ} {index : ℕ} {f : Signature} {s after : List Scalar}
+      → Unsigned 5 bytes index rest
+      → get_elem? c.functions index ≡ some f
+      → f.results ≡ c.results
+      → Step c (18 ∷ bytes) (reverse f.parameters ++ s) after rest
+  indirect : {bytes mid rest : List ℕ} {typeIndex tableIndex : ℕ} {f : Signature} {t : Table}
+      {s : List Scalar}
+      → Unsigned 5 bytes typeIndex mid
+      → Unsigned 5 mid tableIndex rest
+      → get_elem? c.types typeIndex ≡ some f
+      → get_elem? c.tables tableIndex ≡ some t
+      → t.external ≡ false
+      → Step c (17 ∷ bytes) (address-type t.wide ∷ (reverse f.parameters ++ s)) (push f.results s) rest
+  tail-indirect : {bytes mid rest : List ℕ} {typeIndex tableIndex : ℕ} {f : Signature} {t : Table}
+      {s after : List Scalar}
+      → Unsigned 5 bytes typeIndex mid
+      → Unsigned 5 mid tableIndex rest
+      → get_elem? c.types typeIndex ≡ some f
+      → get_elem? c.tables tableIndex ≡ some t
+      → t.external ≡ false
+      → f.results ≡ c.results
+      → Step c (19 ∷ bytes) (address-type t.wide ∷ (reverse f.parameters ++ s)) after rest
   get : {bytes rest : List ℕ} {index : ℕ} {ty : Scalar} {s : List Scalar}
       → Unsigned 5 bytes index rest
       → get_elem? c.locals index ≡ some ty
@@ -100,6 +1362,13 @@ pub data Step (c : Context) : List ℕ → List Scalar → List Scalar → List 
   const : {bytes rest : List ℕ} {value : ℕ} {s : List Scalar}
       → Signed32 5 bytes value rest
       → Step c (65 ∷ bytes) s (i32 ∷ s) rest
+  truncate : {op code : ℕ} {rest : List ℕ} {s : List Scalar}
+      → TruncOp op code
+      → Step c (op ∷ rest) (sat-input code ∷ s) (sat-result code ∷ s) rest
+  truncate-sat : {code : ℕ} {bytes rest : List ℕ} {s : List Scalar}
+      → Unsigned 5 bytes code rest
+      → code < 8
+      → Step c (252 ∷ bytes) (sat-input code ∷ s) (sat-result code ∷ s) rest
   unary-op : {op : ℕ} {a b : Scalar} {f : ℕ → ℕ} {rest : List ℕ} {s : List Scalar}
       → UnaryOp op a b f
       → Step c (op ∷ rest) (a ∷ s) (b ∷ s) rest
@@ -122,6 +1391,66 @@ pub data Step (c : Context) : List ℕ → List Scalar → List Scalar → List 
   const64 : {bytes rest : List ℕ} {value : ℕ} {s : List Scalar}
       → Signed64 10 bytes value rest
       → Step c (66 ∷ bytes) s (i64 ∷ s) rest
+  float32 : {bytes rest : List ℕ} {value : ℕ} {s : List Scalar}
+      → Float32 bytes value rest
+      → Step c (67 ∷ bytes) s (f32 ∷ s) rest
+  float64 : {bytes rest : List ℕ} {value : ℕ} {s : List Scalar}
+      → Float64 bytes value rest
+      → Step c (68 ∷ bytes) s (f64 ∷ s) rest
+  vector-const : {bytes tail rest : List ℕ} {value : ℕ} {s : List Scalar}
+      → Unsigned 5 bytes 12 tail
+      → Vector128 tail value rest
+      → Step c (253 ∷ bytes) s (v128 ∷ s) rest
+  vector-shuffle : {bytes more rest : List ℕ} {p : ℕ} {s : List Scalar}
+      → Unsigned 5 bytes 13 more
+      → Vector128 more p rest
+      → shuffle-ok p ≡ true
+      → Step c (253 ∷ bytes) (v128 ∷ v128 ∷ s) (v128 ∷ s) rest
+  vector-select : {bytes rest : List ℕ} {s : List Scalar}
+      → Unsigned 5 bytes 82 rest
+      → Step c (253 ∷ bytes) (v128 ∷ v128 ∷ v128 ∷ s) (v128 ∷ s) rest
+  lane-get : {bytes rest : List ℕ} {k i : ℕ} {s : List Scalar}
+      → Unsigned 5 bytes k (i ∷ rest)
+      → 21 ≤ k
+      → k < 35
+      → i < lane-limit k
+      → replacing k ≡ false
+      → Step c (253 ∷ bytes) (v128 ∷ s) (lane-type k ∷ s) rest
+  lane-put : {bytes rest : List ℕ} {k i : ℕ} {s : List Scalar}
+      → Unsigned 5 bytes k (i ∷ rest)
+      → 21 ≤ k
+      → k < 35
+      → i < lane-limit k
+      → replacing k ≡ true
+      → Step c (253 ∷ bytes) (lane-type k ∷ v128 ∷ s) (v128 ∷ s) rest
+  vector-op : {bytes rest : List ℕ} {k : ℕ} {s : List Scalar}
+      → Unsigned 5 bytes k rest
+      → VectorOp k
+      → vector-single k ≡ false
+      → Step c (253 ∷ bytes) (vector-right k ∷ v128 ∷ s) (v128 ∷ s) rest
+  vector-unary : {bytes rest : List ℕ} {k : ℕ} {s : List Scalar}
+      → Unsigned 5 bytes k rest
+      → VectorOp k
+      → vector-single k ≡ true
+      → Step c (253 ∷ bytes) (vector-input k ∷ s) (vector-output k ∷ s) rest
+  relaxed-one : {bytes rest : List ℕ} {k : ℕ} {s : List Scalar}
+      → Unsigned 5 bytes k rest
+      → 256 ≤ k
+      → k < 276
+      → relaxed-arity k ≡ 1
+      → Step c (253 ∷ bytes) (v128 ∷ s) (v128 ∷ s) rest
+  relaxed-two : {bytes rest : List ℕ} {k : ℕ} {s : List Scalar}
+      → Unsigned 5 bytes k rest
+      → 256 ≤ k
+      → k < 276
+      → relaxed-arity k ≡ 2
+      → Step c (253 ∷ bytes) (v128 ∷ v128 ∷ s) (v128 ∷ s) rest
+  relaxed-three : {bytes rest : List ℕ} {k : ℕ} {s : List Scalar}
+      → Unsigned 5 bytes k rest
+      → 256 ≤ k
+      → k < 276
+      → relaxed-arity k ≡ 3
+      → Step c (253 ∷ bytes) (v128 ∷ v128 ∷ v128 ∷ s) (v128 ∷ s) rest
   global-get : {bytes rest : List ℕ} {index : ℕ} {g : GlobalType} {s : List Scalar}
       → Unsigned 5 bytes index rest
       → get_elem? c.globals index ≡ some g
@@ -131,48 +1460,179 @@ pub data Step (c : Context) : List ℕ → List Scalar → List Scalar → List 
       → get_elem? c.globals index ≡ some g
       → g.mutable ≡ true
       → Step c (36 ∷ bytes) (g.scalar ∷ s) s rest
+  table-get : {bytes rest : List ℕ} {idx : ℕ} {t : Table} {s : List Scalar}
+      → Unsigned 5 bytes idx rest
+      → get_elem? c.tables idx ≡ some t
+      → Step c (37 ∷ bytes) (address-type t.wide ∷ s) (table-type t ∷ s) rest
+  table-set : {bytes rest : List ℕ} {idx : ℕ} {t : Table} {s : List Scalar}
+      → Unsigned 5 bytes idx rest
+      → get_elem? c.tables idx ≡ some t
+      → Step c (38 ∷ bytes) (table-type t ∷ address-type t.wide ∷ s) s rest
+  table-grow : {bytes more rest : List ℕ} {idx : ℕ} {t : Table} {s : List Scalar}
+      → Unsigned 5 bytes 15 more
+      → Unsigned 5 more idx rest
+      → get_elem? c.tables idx ≡ some t
+      → Step c (252 ∷ bytes) (address-type t.wide ∷ table-type t ∷ s) (address-type t.wide ∷ s) rest
+  table-size : {bytes middle rest : List ℕ} {idx : ℕ} {t : Table} {s : List Scalar}
+      → Unsigned 5 bytes 16 middle
+      → Unsigned 5 middle idx rest
+      → get_elem? c.tables idx ≡ some t
+      → Step c (252 ∷ bytes) s (address-type t.wide ∷ s) rest
+  table-fill : {bytes more rest : List ℕ} {idx : ℕ} {t : Table} {s : List Scalar}
+      → Unsigned 5 bytes 17 more
+      → Unsigned 5 more idx rest
+      → get_elem? c.tables idx ≡ some t
+      → Step c (252 ∷ bytes)
+          (address-type t.wide ∷ table-type t ∷ address-type t.wide ∷ s) s rest
+  table-init : {bytes more tail rest : List ℕ} {idx dst : ℕ} {t : Table} {s : List Scalar}
+      → Unsigned 5 bytes 12 more
+      → Unsigned 5 more idx tail
+      → Unsigned 5 tail dst rest
+      → get_elem? c.tables dst ≡ some t
+      → get_elem? c.element-types idx ≡ some t.external
+      → Step c (252 ∷ bytes) (i32 ∷ i32 ∷ address-type t.wide ∷ s) s rest
+  elem-drop : {bytes more rest : List ℕ} {idx : ℕ} {external : Bool} {s : List Scalar}
+      → Unsigned 5 bytes 13 more
+      → Unsigned 5 more idx rest
+      → get_elem? c.element-types idx ≡ some external
+      → Step c (252 ∷ bytes) s s rest
+  table-copy : {bytes more tail rest : List ℕ} {dst src : ℕ} {dt st : Table} {s : List Scalar}
+      → Unsigned 5 bytes 14 more
+      → Unsigned 5 more dst tail
+      → Unsigned 5 tail src rest
+      → get_elem? c.tables dst ≡ some dt
+      → get_elem? c.tables src ≡ some st
+      → dt.external ≡ st.external
+      → Step c (252 ∷ bytes)
+          (address-type (dt.wide && st.wide) ∷ address-type st.wide ∷ address-type dt.wide ∷ s)
+          s rest
+  vload : {k mem offset : ℕ} {wide : Bool} {bytes more rest : List ℕ} {s : List Scalar}
+      → WidthAt c mem wide
+      → Unsigned 5 bytes k more
+      → vload-code k ≡ true
+      → VArg k 0 mem offset more rest
+      → (wide ≡ true) ⊎ (offset < 4294967296)
+      → Step c (253 ∷ bytes) (address-type wide ∷ s) (v128 ∷ s) rest
+  vload-lane : {k i mem offset : ℕ} {wide : Bool} {bytes more rest : List ℕ} {s : List Scalar}
+      → WidthAt c mem wide
+      → Unsigned 5 bytes k more
+      → 84 ≤ k
+      → k < 88
+      → VArg k i mem offset more rest
+      → i < vmem-lanes k
+      → (wide ≡ true) ⊎ (offset < 4294967296)
+      → Step c (253 ∷ bytes) (v128 ∷ address-type wide ∷ s) (v128 ∷ s) rest
+  vstore : {k i mem offset : ℕ} {wide : Bool} {bytes more rest : List ℕ} {s : List Scalar}
+      → WidthAt c mem wide
+      → Unsigned 5 bytes k more
+      → vstore-code k ≡ true
+      → VArg k i mem offset more rest
+      → i < vmem-lanes k
+      → (wide ≡ true) ⊎ (offset < 4294967296)
+      → Step c (253 ∷ bytes) (v128 ∷ address-type wide ∷ s) s rest
   load : {op offset : ℕ} {bytes rest : List ℕ} {s : List Scalar}
       → c.memory ≡ true
       → is-memory op ≡ true
       → op < 54
       → MemArg (memory-exponent op) bytes offset rest
-      → Step c (op ∷ bytes) (i32 ∷ s) (memory-type op ∷ s) rest
+      → (c.wide ≡ true) ⊎ (offset < 4294967296)
+      → Step c (op ∷ bytes) (address-type c.wide ∷ s) (memory-type op ∷ s) rest
   store : {op offset : ℕ} {bytes rest : List ℕ} {s : List Scalar}
       → c.memory ≡ true
       → is-memory op ≡ true
       → 53 < op
       → MemArg (memory-exponent op) bytes offset rest
-      → Step c (op ∷ bytes) (memory-type op ∷ i32 ∷ s) s rest
+      → (c.wide ≡ true) ⊎ (offset < 4294967296)
+      → Step c (op ∷ bytes) (memory-type op ∷ address-type c.wide ∷ s) s rest
+  load-extra : {op i offset : ℕ} {wide : Bool} {bytes rest : List ℕ} {s : List Scalar}
+      → get_elem? c.extra i ≡ some wide
+      → is-memory op ≡ true
+      → op < 54
+      → ExtraArg (memory-exponent op) bytes i offset rest
+      → (wide ≡ true) ⊎ (offset < 4294967296)
+      → Step c (op ∷ bytes) (address-type wide ∷ s) (memory-type op ∷ s) rest
+  store-extra : {op i offset : ℕ} {wide : Bool} {bytes rest : List ℕ} {s : List Scalar}
+      → get_elem? c.extra i ≡ some wide
+      → is-memory op ≡ true
+      → 53 < op
+      → ExtraArg (memory-exponent op) bytes i offset rest
+      → (wide ≡ true) ⊎ (offset < 4294967296)
+      → Step c (op ∷ bytes) (memory-type op ∷ address-type wide ∷ s) s rest
   memory-size : {bytes rest : List ℕ} {s : List Scalar}
       → c.memory ≡ true
       → Unsigned 5 bytes 0 rest
-      → Step c (63 ∷ bytes) s (i32 ∷ s) rest
+      → Step c (63 ∷ bytes) s (address-type c.wide ∷ s) rest
   memory-grow : {bytes rest : List ℕ} {s : List Scalar}
       → c.memory ≡ true
       → Unsigned 5 bytes 0 rest
-      → Step c (64 ∷ bytes) (i32 ∷ s) (i32 ∷ s) rest
+      → Step c (64 ∷ bytes) (address-type c.wide ∷ s) (address-type c.wide ∷ s) rest
+  size-extra : {bytes rest : List ℕ} {i : ℕ} {wide : Bool} {s : List Scalar}
+      → Unsigned 5 bytes (suc i) rest
+      → get_elem? c.extra i ≡ some wide
+      → Step c (63 ∷ bytes) s (address-type wide ∷ s) rest
+  grow-extra : {bytes rest : List ℕ} {i : ℕ} {wide : Bool} {s : List Scalar}
+      → Unsigned 5 bytes (suc i) rest
+      → get_elem? c.extra i ≡ some wide
+      → Step c (64 ∷ bytes) (address-type wide ∷ s) (address-type wide ∷ s) rest
+  memory-init : {bytes first second rest : List ℕ} {s : List Scalar} {index n : ℕ}
+      → c.memory ≡ true
+      → Unsigned 5 bytes 8 first
+      → Unsigned 5 first index second
+      → Unsigned 5 second 0 rest
+      → c.declared ≡ some n
+      → index < n
+      → Step c (252 ∷ bytes) (i32 ∷ i32 ∷ address-type c.wide ∷ s) s rest
+  data-drop : {bytes first rest : List ℕ} {s : List Scalar} {index n : ℕ}
+      → Unsigned 5 bytes 9 first
+      → Unsigned 5 first index rest
+      → c.declared ≡ some n
+      → index < n
+      → Step c (252 ∷ bytes) s s rest
   memory-copy : {bytes first second rest : List ℕ} {s : List Scalar}
       → c.memory ≡ true
       → Unsigned 5 bytes 10 first
       → Unsigned 5 first 0 second
       → Unsigned 5 second 0 rest
-      → Step c (252 ∷ bytes) (i32 ∷ i32 ∷ i32 ∷ s) s rest
+      → Step c
+          (252 ∷ bytes)
+          (address-type c.wide ∷ address-type c.wide ∷ address-type c.wide ∷ s)
+          s rest
   memory-fill : {bytes first rest : List ℕ} {s : List Scalar}
       → c.memory ≡ true
       → Unsigned 5 bytes 11 first
       → Unsigned 5 first 0 rest
-      → Step c (252 ∷ bytes) (i32 ∷ i32 ∷ i32 ∷ s) s rest
-
-abbrev pub block-type : Option Scalar → ℕ
-block-type none = 64
-block-type (some i32) = 127
-block-type (some i64) = 126
-block-type (some f32) = 125
+      → Step c (252 ∷ bytes) (address-type c.wide ∷ i32 ∷ address-type c.wide ∷ s) s rest
+  copy-indexed : {bytes first second rest : List ℕ} {s : List Scalar} {dst src : ℕ} {dw sw : Bool}
+      → Unsigned 5 bytes 10 first
+      → Unsigned 5 first dst second
+      → Unsigned 5 second src rest
+      → WidthAt c dst dw
+      → WidthAt c src sw
+      → Step c (252 ∷ bytes)
+          (address-type (dw && sw) ∷ address-type sw ∷ address-type dw ∷ s) s rest
+  fill-extra : {bytes first rest : List ℕ} {s : List Scalar} {i : ℕ} {wide : Bool}
+      → Unsigned 5 bytes 11 first
+      → Unsigned 5 first (suc i) rest
+      → get_elem? c.extra i ≡ some wide
+      → Step c (252 ∷ bytes) (address-type wide ∷ i32 ∷ address-type wide ∷ s) s rest
+  init-extra : {bytes first second rest : List ℕ} {s : List Scalar} {index i n : ℕ} {wide : Bool}
+      → Unsigned 5 bytes 8 first
+      → Unsigned 5 first index second
+      → Unsigned 5 second (suc i) rest
+      → get_elem? c.extra i ≡ some wide
+      → c.declared ≡ some n
+      → index < n
+      → Step c (252 ∷ bytes) (i32 ∷ i32 ∷ address-type wide ∷ s) s rest
 
 abbrev pub same : Scalar → Scalar → Bool
 same i32 i32 = true
 same i64 i64 = true
 same f32 f32 = true
+same f64 f64 = true
+same v128 v128 = true
+same funcref funcref = true
+same externref externref = true
+same bottom bottom = true
 same _ _ = false
 
 abbrev pub starts : List Scalar → List Scalar → Bool
@@ -186,6 +1646,93 @@ fallthrough _ _ = none
 
 abbrev pub Labels : Type 0
 Labels = List (List Scalar)
+
+pub data SingleTargets (ls : Labels) : List ℕ → ℕ → Type 0 where
+  single-default : {d : ℕ} {t : Scalar} → get_elem? ls d ≡ some [ t ] → SingleTargets ls [] d
+  single-entry : {i d : ℕ} {xs : List ℕ} {t : Scalar}
+      → get_elem? ls i ≡ some [ t ]
+      → SingleTargets ls xs d
+      → SingleTargets ls (i ∷ xs) d
+
+pub data TableTypes (ls : Labels) (ty : List Scalar) : List ℕ → ℕ → Type 0 where
+  default-type : {d : ℕ} → get_elem? ls d ≡ some ty → TableTypes ls ty [] d
+  entry-type : {i d : ℕ} {xs : List ℕ}
+      → get_elem? ls i ≡ some ty
+      → TableTypes ls ty xs d
+      → TableTypes ls ty (i ∷ xs) d
+  mixed-type :
+      {xs : List ℕ} {d : ℕ} → ty ≡ [ bottom ] → SingleTargets ls xs d → TableTypes ls ty xs d
+
+pub selected-type : {ls : Labels} {ty : List Scalar} {xs : List ℕ} {d : ℕ}
+    → TableTypes ls ty xs d
+    → (i : ℕ) → (ty ≡ [ bottom ] → ⊥)
+    → get_elem? ls (get_or xs i d) ≡ some ty
+selected-type (default-type g) _ _ = g
+selected-type (entry-type g _) zero _ = g
+selected-type (entry-type _ ts) (suc i) h = selected-type ts i h
+selected-type (mixed-type e _) _ h = absurd (h e)
+
+abbrev pub narrow-null : Bool → Bool → Bool
+narrow-null actual expected = not actual || expected
+
+pub narrow-null-iff : (actual expected : Bool)
+    → (narrow-null actual expected ≡ true) ↔ (actual ≡ true → expected ≡ true)
+narrow-null-iff actual expected = grind_qf
+
+abbrev pub NarrowRef : Type 0
+NarrowRef = Option ℕ × Bool
+
+abbrev pub NarrowSub : NarrowRef → NarrowRef → Type 0
+NarrowSub a t = (narrow-null a.1 t.1 ≡ true) × ((a.0 ≡ t.0) ⊎ (t.0 ≡ none))
+
+abbrev pub NarrowValue : Option ℕ → NarrowRef → Type 0
+NarrowValue none t = t.1 ≡ true
+NarrowValue (some k) t = (some k ≡ t.0) ⊎ (t.0 ≡ none)
+
+pub narrow-widen : (v : Option ℕ) (a t : NarrowRef)
+    → NarrowSub a t → NarrowValue v a → NarrowValue v t
+narrow-widen none a t bound h = (narrow-null-iff a.1 t.1).0 bound.0 h
+narrow-widen (some k) a t bound h = elim bound.1 [
+    inl e ↦ elim h [ inl p ↦ inl (p ∙ e) | inr p ↦ inr (sym e ∙ p) ]
+  | inr e ↦ inr e ]
+
+pub narrow-funcref : (t : NarrowRef) → NarrowSub t (none, true)
+narrow-funcref t = ((narrow-null-iff t.1 true).1 (λ _. refl), inr refl)
+
+abbrev pub NarrowLabels : Type 0
+NarrowLabels = List (NarrowRef ⊎ List Scalar)
+
+abbrev pub erase-narrow : NarrowLabels → Labels
+erase-narrow [] = []
+erase-narrow (inl t ∷ ls) = [ funcref ] ∷ erase-narrow ls
+erase-narrow (inr ts ∷ ls) = ts ∷ erase-narrow ls
+
+erase-narrow-at : (ls : NarrowLabels) (i : ℕ) (t : NarrowRef)
+    → get_elem? ls i ≡ some (inl t) → get_elem? (erase-narrow ls) i ≡ some [ funcref ]
+erase-narrow-at [] i t h = absurd cc
+erase-narrow-at (inl a ∷ ls) zero t h = refl
+erase-narrow-at (inr ts ∷ ls) zero t h = absurd cc
+erase-narrow-at (inl a ∷ ls) (suc i) t h = erase-narrow-at ls i t h
+erase-narrow-at (inr ts ∷ ls) (suc i) t h = erase-narrow-at ls i t h
+
+abbrev pub NarrowTargets : NarrowLabels → NarrowRef → List ℕ → ℕ → Type 0
+NarrowTargets ls a xs d = (i : ℕ) → (t : NarrowRef)
+    × (get_elem? ls (get_or xs i d) ≡ some (inl t)) × NarrowSub a t
+
+pub narrow-table : (ls : NarrowLabels) (a : NarrowRef) (xs : List ℕ) (d : ℕ)
+    → NarrowTargets ls a xs d → TableTypes (erase-narrow ls) [ funcref ] xs d
+narrow-table ls a [] d targets = default-type (erase-narrow-at ls d (targets 0).0 (targets 0).1)
+narrow-table ls a (x ∷ xs) d targets =
+    entry-type (erase-narrow-at ls x (targets 0).0 (targets 0).1)
+      (narrow-table ls a xs d (λ i. targets (suc i)))
+
+pub narrow-selected : (ls : NarrowLabels) (a : NarrowRef) (xs : List ℕ) (d : ℕ)
+    → (targets : NarrowTargets ls a xs d) (i : ℕ) (v : Option ℕ) → NarrowValue v a
+    → NarrowValue v (targets i).0 × NarrowValue v (none, true)
+narrow-selected ls a xs d targets i v h =
+    let t = (targets i).0 in
+    let accepted = narrow-widen v a t (targets i).2 h in
+    (accepted, narrow-widen v t (none, true) (narrow-funcref t) accepted)
 
 pub data Expression (c : Context)
     : Labels → ℕ → List ℕ → List Scalar → List Scalar → List ℕ → Type 0 where
@@ -208,89 +1755,206 @@ pub data Expression (c : Context)
       → fallthrough (get_elem? ls depth) before ≡ some middle
       → Expression c ls stop tail middle after rest
       → Expression c ls stop (13 ∷ bytes) before after rest
-  block :
-      {ls : Labels} {stop : ℕ} {ty : Option Scalar} {bytes tail rest : List ℕ}
+  br-table :
+      {ls : Labels} {stop d : ℕ} {ty : List Scalar} {bytes xs tail rest : List ℕ}
+      {before middle after : List Scalar}
+      → BrTable bytes xs d tail
+      → TableTypes ls ty xs d
+      → Expression c ls stop tail middle after rest
+      → Expression c ls stop (14 ∷ bytes) (i32 ∷ push ty before) after rest
+  open-block :
+      {ls : Labels} {stop : ℕ} {f : Signature} {bytes body tail rest : List ℕ}
+      {before after : List Scalar}
+      → Header c.types bytes f body
+      → Expression c (f.results ∷ ls) 11 body (push f.parameters []) (push f.results []) tail
+      → Expression c ls stop tail (push f.results before) after rest
+      → Expression c ls stop (2 ∷ bytes) (push f.parameters before) after rest
+  open-loop :
+      {ls : Labels} {stop : ℕ} {f : Signature} {bytes body tail rest : List ℕ}
+      {before after : List Scalar}
+      → Header c.types bytes f body
+      → Expression c (f.parameters ∷ ls) 11 body (push f.parameters []) (push f.results []) tail
+      → Expression c ls stop tail (push f.results before) after rest
+      → Expression c ls stop (3 ∷ bytes) (push f.parameters before) after rest
+  open-if :
+      {ls : Labels} {stop : ℕ} {f : Signature} {bytes body tail rest : List ℕ}
+      {before after : List Scalar}
+      → Header c.types bytes f body
+      → f.parameters ≡ f.results
+      → Expression c (f.results ∷ ls) 11 body (push f.parameters []) (push f.results []) tail
+      → Expression c ls stop tail (push f.results before) after rest
+      → Expression c ls stop (4 ∷ bytes) (i32 ∷ push f.parameters before) after rest
+  open-else :
+      {ls : Labels} {stop : ℕ} {f : Signature} {bytes body other tail rest : List ℕ}
+      {before after : List Scalar}
+      → Header c.types bytes f body
+      → Expression c (f.results ∷ ls) 5 body (push f.parameters []) (push f.results []) other
+      → Expression c (f.results ∷ ls) 11 other (push f.parameters []) (push f.results []) tail
+      → Expression c ls stop tail (push f.results before) after rest
+      → Expression c ls stop (4 ∷ bytes) (i32 ∷ push f.parameters before) after rest
+
+pub block :
+      {c : Context} {ls : Labels} {stop : ℕ} {ty : Option Scalar} {bytes tail rest : List ℕ}
       {before after : List Scalar}
       → Expression c (results-of ty ∷ ls) 11 bytes [] (push (results-of ty) []) tail
       → Expression c ls stop tail (push (results-of ty) before) after rest
       → Expression c ls stop (2 ∷ block-type ty ∷ bytes) before after rest
-  loop :
-      {ls : Labels} {stop : ℕ} {ty : Option Scalar} {bytes tail rest : List ℕ}
+block {ty} {before} = open-block {before = before} (short-header {ty = ty})
+
+pub loop :
+      {c : Context} {ls : Labels} {stop : ℕ} {ty : Option Scalar} {bytes tail rest : List ℕ}
       {before after : List Scalar}
       → Expression c ([] ∷ ls) 11 bytes [] (push (results-of ty) []) tail
       → Expression c ls stop tail (push (results-of ty) before) after rest
       → Expression c ls stop (3 ∷ block-type ty ∷ bytes) before after rest
-  if-then : {ls : Labels} {stop : ℕ} {bytes tail rest : List ℕ} {before after : List Scalar}
+loop {ty} {before} = open-loop {before = before} (short-header {ty = ty})
+
+pub if-then : {c : Context} {ls : Labels} {stop : ℕ} {bytes tail rest : List ℕ} {before after : List Scalar}
       → Expression c ([] ∷ ls) 11 bytes [] [] tail
       → Expression c ls stop tail before after rest
       → Expression c ls stop (4 ∷ 64 ∷ bytes) (i32 ∷ before) after rest
-  if-else :
-      {ls : Labels} {stop : ℕ} {ty : Option Scalar} {bytes other tail rest : List ℕ}
+if-then {before} = open-if {before = before} (short-header {ty = none}) refl
+
+pub if-else :
+      {c : Context} {ls : Labels} {stop : ℕ} {ty : Option Scalar} {bytes other tail rest : List ℕ}
       {before after : List Scalar}
       → Expression c (results-of ty ∷ ls) 5 bytes [] (push (results-of ty) []) other
       → Expression c (results-of ty ∷ ls) 11 other [] (push (results-of ty) []) tail
       → Expression c ls stop tail (push (results-of ty) before) after rest
       → Expression c ls stop (4 ∷ block-type ty ∷ bytes) (i32 ∷ before) after rest
+if-else {ty} {before} = open-else {before = before} (short-header {ty = ty})
 
 abbrev pub Body : Context → List ℕ → Type 0
 Body c bytes = Expression c [ c.results ] 11 bytes [] (push c.results []) []
 
-pub data Partial (c : Context) (ls : Labels) (start : List ℕ) : List Scalar → List ℕ → Type 0 where
-  begun : Partial c ls start [] start
+pub data Partial (c : Context) (ls : Labels) (start : List ℕ) (initial : List Scalar)
+    : List Scalar → List ℕ → Type 0 where
+  begun : Partial c ls start initial initial start
   stepped : {here tail : List ℕ} {s s' : List Scalar}
-      → Partial c ls start s here
+      → Partial c ls start initial s here
       → Step c here s s' tail
-      → Partial c ls start s' tail
+      → Partial c ls start initial s' tail
   branched : {depth : ℕ} {ty : List Scalar} {bytes tail : List ℕ} {s s' : List Scalar}
-      → Partial c ls start (push ty s) (12 ∷ bytes)
+      → Partial c ls start initial (push ty s) (12 ∷ bytes)
       → Unsigned 5 bytes depth tail
       → get_elem? ls depth ≡ some ty
-      → Partial c ls start s' tail
+      → Partial c ls start initial s' tail
   branched-if : {depth : ℕ} {ty : List Scalar} {bytes tail : List ℕ} {s : List Scalar}
-      → Partial c ls start (i32 ∷ push ty s) (13 ∷ bytes)
+      → Partial c ls start initial (i32 ∷ push ty s) (13 ∷ bytes)
       → Unsigned 5 bytes depth tail
       → get_elem? ls depth ≡ some ty
-      → Partial c ls start (push ty s) tail
-  blocked : {ty : Option Scalar} {inner tail : List ℕ} {s : List Scalar}
-      → Partial c ls start s (2 ∷ block-type ty ∷ inner)
-      → Expression c (results-of ty ∷ ls) 11 inner [] (push (results-of ty) []) tail
-      → Partial c ls start (push (results-of ty) s) tail
-  looped : {ty : Option Scalar} {inner tail : List ℕ} {s : List Scalar}
-      → Partial c ls start s (3 ∷ block-type ty ∷ inner)
-      → Expression c ([] ∷ ls) 11 inner [] (push (results-of ty) []) tail
-      → Partial c ls start (push (results-of ty) s) tail
-  if-thened : {inner tail : List ℕ} {s : List Scalar}
-      → Partial c ls start (i32 ∷ s) (4 ∷ 64 ∷ inner)
-      → Expression c ([] ∷ ls) 11 inner [] [] tail
-      → Partial c ls start s tail
-  if-elsed : {ty : Option Scalar} {inner other tail : List ℕ} {s : List Scalar}
-      → Partial c ls start (i32 ∷ s) (4 ∷ block-type ty ∷ inner)
-      → Expression c (results-of ty ∷ ls) 5 inner [] (push (results-of ty) []) other
-      → Expression c (results-of ty ∷ ls) 11 other [] (push (results-of ty) []) tail
-      → Partial c ls start (push (results-of ty) s) tail
+      → Partial c ls start initial (push ty s) tail
+  branched-table : {d : ℕ} {ty : List Scalar} {bytes xs tail : List ℕ} {s s' : List Scalar}
+      → Partial c ls start initial (i32 ∷ push ty s) (14 ∷ bytes)
+      → BrTable bytes xs d tail
+      → TableTypes ls ty xs d
+      → Partial c ls start initial s' tail
+  blocked : {f : Signature} {bytes body tail : List ℕ} {s : List Scalar}
+      → Partial c ls start initial (push f.parameters s) (2 ∷ bytes)
+      → Header c.types bytes f body
+      → Expression c (f.results ∷ ls) 11 body (push f.parameters []) (push f.results []) tail
+      → Partial c ls start initial (push f.results s) tail
+  looped : {f : Signature} {bytes body tail : List ℕ} {s : List Scalar}
+      → Partial c ls start initial (push f.parameters s) (3 ∷ bytes)
+      → Header c.types bytes f body
+      → Expression c (f.parameters ∷ ls) 11 body (push f.parameters []) (push f.results []) tail
+      → Partial c ls start initial (push f.results s) tail
+  if-thened : {f : Signature} {bytes body tail : List ℕ} {s : List Scalar}
+      → Partial c ls start initial (i32 ∷ push f.parameters s) (4 ∷ bytes)
+      → Header c.types bytes f body
+      → f.parameters ≡ f.results
+      → Expression c (f.results ∷ ls) 11 body (push f.parameters []) (push f.results []) tail
+      → Partial c ls start initial (push f.results s) tail
+  if-elsed : {f : Signature} {bytes body other tail : List ℕ} {s : List Scalar}
+      → Partial c ls start initial (i32 ∷ push f.parameters s) (4 ∷ bytes)
+      → Header c.types bytes f body
+      → Expression c (f.results ∷ ls) 5 body (push f.parameters []) (push f.results []) other
+      → Expression c (f.results ∷ ls) 11 other (push f.parameters []) (push f.results []) tail
+      → Partial c ls start initial (push f.results s) tail
 
 same-self : (ty : Scalar) → same ty ty ≡ true
 same-self i32 = refl
 same-self i64 = refl
 same-self f32 = refl
+same-self f64 = refl
+same-self v128 = refl
+same-self funcref = refl
+same-self externref = refl
+same-self bottom = refl
 
 starts-self : (ts s : List Scalar) → starts ts (ts ++ s) ≡ true
 starts-self [] _ = refl
 starts-self (t ∷ ts) s = rw (same-self t, starts-self ts s) refl
 
-pub falls-through : (ty s : List Scalar) → fallthrough (some ty) (i32 ∷ push ty s) ≡ some (push ty s)
+pub falls-through :
+    (ty s : List Scalar) → fallthrough (some ty) (i32 ∷ push ty s) ≡ some (push ty s)
 falls-through ty s = rw (starts-self (reverse ty) s) refl
 
-pub close : {c : Context} {ls : Labels} {stop : ℕ} {start here rest : List ℕ}
+pub close :
+    {c : Context} {ls : Labels} {stop : ℕ} {initial : List Scalar} {start here rest : List ℕ}
     {s after : List Scalar}
-    → Partial c ls start s here
+    → Partial c ls start initial s here
     → Expression c ls stop here s after rest
-    → Expression c ls stop start [] after rest
+    → Expression c ls stop start initial after rest
 close begun e = e
 close (stepped p st) e = close p (next st e)
 close (branched p u g) e = close p (br u g e)
 close (branched-if {ty = ty} {s = s} p u g) e = close p (br-if u (rw g (falls-through ty s)) e)
-close (blocked p inner) e = close p (block inner e)
-close (looped p inner) e = close p (loop inner e)
-close (if-thened p inner) e = close p (if-then inner e)
-close (if-elsed p first second) e = close p (if-else first second e)
+close (branched-table p u ts) e = close p (br-table u ts e)
+close (blocked {s = s} p h inner) e = close p (open-block {before = s} h inner e)
+close (looped {s = s} p h inner) e = close p (open-loop {before = s} h inner e)
+close (if-thened {s = s} p h equal inner) e = close p (open-if {before = s} h equal inner e)
+close (if-elsed {s = s} p h first second) e = close p (open-else {before = s} h first second e)
+
+pub array-init-elem-lookup : (dst segment : List ℕ) (d s n i : ℕ)
+    → d + n ≤ length dst → s + n ≤ length segment → i < n
+    → (addr : ℕ) × (get_elem? segment (s + i) ≡ some addr)
+        × (get_elem? (take n (drop s segment)) i ≡ some addr)
+        × (get_elem? (array-init-elem dst segment d s n) (d + i) ≡ some addr)
+array-init-elem-lookup dst segment d s n i hd hs hi =
+    (get_or segment (s + i) 0,
+     get_elem?-eq-get_or segment 0 {n = s + i} omega,
+     get_elem?-eq-get_or (take n (drop s segment)) 0 {n = i} (omega (elem-slice-length segment s n hs))
+        ∙ ap some (get_or-take n (drop s segment) i 0 hi ∙ get_or-drop s segment i 0),
+     get_elem?-eq-get_or (array-init-elem dst segment d s n) 0 {n = d + i}
+        (omega (array-init-elem-length dst segment d s n hd hs))
+        ∙ ap some (array-init-elem-read dst segment d s n i hd hs hi))
+
+pub array-init-elem-lookup-outside : (dst segment : List ℕ) (d s n j : ℕ)
+    → d + n ≤ length dst → s + n ≤ length segment → (j < d) ⊎ (d + n ≤ j)
+    → get_elem? (array-init-elem dst segment d s n) j ≡ get_elem? dst j
+array-init-elem-lookup-outside dst segment d s n j hd hs outside =
+    let result = array-init-elem dst segment d s n in
+    let size = array-init-elem-length dst segment d s n hd hs in
+    elim (dec_lt j (length dst)) [
+      yes inside ↦ get_elem?-eq-get_or result 0 {n = j} omega
+        ∙ ap some (array-init-elem-outside dst segment d s n j hd hs outside)
+        ∙ sym (get_elem?-eq-get_or dst 0 inside)
+    | no past ↦ get_elem?-eq-none result {n = j} omega ∙ sym (get_elem?-eq-none dst {n = j} omega) ]
+
+abbrev pub struct-read : ℕ → Bool → ℕ → ℕ
+struct-read storage signed bits =
+    let modulus = cond (eqb storage 120) 256 (cond (eqb storage 119) 65536 4294967296) in
+    let low = bits % modulus in
+    cond (signed && leb (modulus / 2) low) (4294967296 - modulus + low) low
+
+abbrev pub struct-write : List ℕ → ℕ → ℕ → List ℕ
+struct-write fields slot bits = array-init-elem fields [ bits ] slot 0 1
+
+pub struct-read-after-write : (fields : List ℕ) (slot bits storage : ℕ) (signed : Bool)
+    → slot < length fields
+    → struct-read storage signed (get_or (struct-write fields slot bits) slot 0)
+        ≡ struct-read storage signed bits
+struct-read-after-write fields slot bits storage signed bound =
+    ap (struct-read storage signed)
+       (ap (λ i. get_or (struct-write fields slot bits) i 0) (show-offset slot)
+        ∙ array-init-elem-read fields [ bits ] slot 0 1 0 omega omega omega)
+  where
+    show-offset : (i : ℕ) → i ≡ i + 0
+    show-offset i = omega
+
+pub struct-other-field : (fields : List ℕ) (slot other bits : ℕ)
+    → slot < length fields → other ≢ slot
+    → get_elem? (struct-write fields slot bits) other ≡ get_elem? fields other
+struct-other-field fields slot other bits bound distinct =
+    array-init-elem-lookup-outside fields [ bits ] slot 0 1 other omega omega omega

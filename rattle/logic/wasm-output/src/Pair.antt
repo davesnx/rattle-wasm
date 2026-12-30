@@ -17,7 +17,7 @@ from RattleWasm.Machine use Invocation, Store, callee, here, invocation, later
 from RattleWasm.Module use
     Decodes, FunctionType, Module, Valid, code-entry, context, decodes, done, function,
     function-export, function-type, index, item, resolved-none, resolved-one, section, typed-none,
-    typed-one, value-type, vector
+    typed-one, uncounted, value-type, vector
 from RattleWasm.Numeric use BinaryOp as WasmOp, Scalar, add64, extend-s, ne64, sub64, wrap
 from RattleWasm.Typing use
     Body, Context, Expression, Signature, binary-op, end, get, i32, i64, if-then, leave,
@@ -56,6 +56,8 @@ pair-module = record {
   types = [ binary, binary ];
   functions = [ 0, 1 ];
   memory = none;
+  extra = [];
+  tables = [];
   globals = [];
   exports = [
     record { name = add-name; target = function 0 },
@@ -65,7 +67,11 @@ pair-module = record {
     record { locals = declared-locals; code = checked 124 },
     record { locals = declared-locals; code = checked 125 },
   ];
+  elements = [];
   segments = [];
+  declared = none;
+  tags = [];
+  initializer = none;
 }
 
 abbrev sections : List ℕ
@@ -104,7 +110,7 @@ pair-decodes =
             (item (code-entry (byte omega) omega declared-twice) done))))
 
 abbrev inside : Context
-inside = context [ binary, binary ] binary declared-locals
+inside = record (context [ binary, binary ] binary declared-locals) { refs = [ [], [ 1, 2 ], [] ] }
 
 overflow : {rest : List ℕ} → Expression inside [ [], [ i32 ] ] 11 (0 ∷ 11 ∷ rest) [] [] rest
 overflow = then trap end
@@ -131,13 +137,23 @@ pub pair-valid : Valid pair-module
 pair-valid = record {
   functions = [ binary, binary ];
   resolved = resolved-one refl (resolved-one refl resolved-none);
-  bodies = typed-one (checked-body add64) (typed-one (checked-body sub64) typed-none);
+  bodies = typed-one refl (checked-body add64) (typed-one refl (checked-body sub64) typed-none);
   exported = refl;
   placed = refl;
+  element-bounds = λ _ _ _ _ h _. grind h;
+  starting = λ _ h. grind h;
+  counted = uncounted;
 }
 
 abbrev empty : Store
-empty = record { globals = []; memory = [] }
+empty = record {
+  globals = [];
+  memory = [];
+  extra = [];
+  dropped = [];
+  tables = [];
+  dropped-elements = [];
+}
 
 -- The MIR that each body above was emitted from: `a op b`, faulting on overflow.
 abbrev pub pair-function : BinaryOp → Function

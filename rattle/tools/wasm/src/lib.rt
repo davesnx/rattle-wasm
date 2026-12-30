@@ -8,15 +8,24 @@
 mod binary;
 mod execute;
 mod memory;
+mod subtyping;
+mod text;
 mod validate;
 
 use binary::Reader;
-pub use execute::{Fault, Instance, Value};
+pub use execute::{DEFAULT_BUDGET, Fault, Instance, Value};
+pub use subtyping::{check_reexports, check_typed_imports, ReferenceTrap};
+pub use text::{check_module_tokens, check_text_tokens};
 pub use validate::check_arm;
 
 ghost { from RattleWasm.Binary use Signed32, Signed64, Unsigned, Unsigned64 };
-ghost { from RattleWasm.Module use Decodes, Index, Valid, Vector, magic };
-ghost { from RattleWasm.Machine use Callee, Exported };
+ghost { from RattleWasm.Module use Decodes, ElementEntry, Index, Module as Model, TableDeclaration, TableEntry, Vector, magic, only-passive as only_passive };
+ghost { from RattleWasm.Module use ElementValue, ElementIndex, ElementOffset, TagEntry, FinalFunction, FunctionPrefix, FunctionType };
+ghost { from RattleWasm.Typing use Written, externref, funcref, Signature as ModelSignature };
+ghost { from RattleWasm.Typing use segment-range as segment_range };
+ghost { from RattleWasm.Machine use Callee, Exported, remap-memory as remap_memory, private-function as private_function };
+ghost { from RattleWasm.Machine use global-slot as global_slot };
+ghost { from RattleWasm.CoreValid use CoreDistinctNames, ValidWithNames };
 ghost { from native.List use get_elem? };
 ghost { from std.List use map };
 
@@ -47,6 +56,10 @@ pub fn unsigned(input: &mut &[u8], left: u8) -> Option<u32>
 #[total]
 fn unsigned64(input: &mut &[u8], left: u8) -> Option<u64>
     ensures { (value : ℕ) → result ≡ Some value → Unsigned64 left input.old.now value input.new.now }
+    ensures complete {
+        (value : ℕ) (rest : List ℕ) → Unsigned64 left input.old.now value rest
+          → (result ≡ Some value) × (input.new.now ≡ rest)
+    }
 {
     let (first, tail) = input.split_first()?;
     let byte = *first as u64;
@@ -70,6 +83,10 @@ fn unsigned64(input: &mut &[u8], left: u8) -> Option<u64>
 #[total]
 pub fn signed32(input: &mut &[u8], left: u8) -> Option<u32>
     ensures { (value : ℕ) → result ≡ Some value → Signed32 left input.old.now value input.new.now }
+    ensures complete {
+        (value : ℕ) (rest : List ℕ) → Signed32 left input.old.now value rest
+          → (result ≡ Some value) × (input.new.now ≡ rest)
+    }
 {
     let (first, tail) = input.split_first()?;
     let byte = *first as u32;
@@ -99,6 +116,10 @@ pub fn signed32(input: &mut &[u8], left: u8) -> Option<u32>
 #[total]
 pub fn signed64(input: &mut &[u8], left: u8) -> Option<u64>
     ensures { (value : ℕ) → result ≡ Some value → Signed64 left input.old.now value input.new.now }
+    ensures complete {
+        (value : ℕ) (rest : List ℕ) → Signed64 left input.old.now value rest
+          → (result ≡ Some value) × (input.new.now ≡ rest)
+    }
 {
     let (first, tail) = input.split_first()?;
     let byte = *first as u64;
@@ -152,6 +173,10 @@ pub enum ValueType {
     I32,
     I64,
     F32,
+    F64,
+    V128,
+    FuncRef,
+    ExternRef,
 }
 
 #[derive(Drop)]
@@ -169,42 +194,431 @@ pub struct Export<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     Function(usize),
+    Table(usize),
     Memory,
     Global(usize),
+    ExtraMemory(usize),
+    Tag(usize),
+}
+
+#[derive(Clone, Copy)]
+struct Table {
+    external: bool,
+    wide: bool,
+    minimum: u64,
+    maximum: Option<u64>,
+    initial: u64,
+}
+
+impl<'a> Reader<'a> {
+    fn table(&mut self, type_count: usize) -> Result<Table, Error>
+        ensures {
+            elim result [
+              | Ok t ↦ TableEntry self.old.bytes.now (specs.table-of t) self.new.bytes.now
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let external = self.element_type(type_count)?;
+        let offset = self.offset();
+        let flags = self.byte()?;
+        if flags > 1 {
+            if flags < 4 || flags > 5 {
+                return Err(Error {
+                    kind: Kind::Malformed,
+                    offset,
+                });
+            }
+            let minimum = self.unsigned64()?;
+            if flags == 4 {
+                return Ok(Table {
+                    external,
+                    wide: true,
+                    minimum,
+                    maximum: None,
+                    initial: 0,
+                });
+            }
+            let maximum = self.unsigned64()?;
+            if minimum > maximum {
+                return Err(Error {
+                    kind: Kind::Invalid,
+                    offset,
+                });
+            }
+            return Ok(Table {
+                external,
+                wide: true,
+                minimum,
+                maximum: Some(maximum),
+                initial: 0,
+            });
+        }
+        let minimum = self.unsigned64()?;
+        if flags == 0 {
+            if minimum > 4294967295 {
+                return Err(Error {
+                    kind: Kind::Invalid,
+                    offset,
+                });
+            }
+            return Ok(Table {
+                external,
+                wide: false,
+                minimum,
+                maximum: None,
+                initial: 0,
+            });
+        }
+        let maximum = self.unsigned64()?;
+        if minimum > maximum || maximum > 4294967295 {
+            return Err(Error {
+                kind: Kind::Invalid,
+                offset,
+            });
+        }
+        Ok(Table {
+            external,
+            wide: false,
+            minimum,
+            maximum: Some(maximum),
+            initial: 0,
+        })
+    }
+
+    fn table_declaration(
+        &mut self,
+        type_count: usize,
+        functions: usize,
+        imports: &[Global],
+    ) -> Result<Table, Error>
+        ensures {
+            elim result [
+              | Ok t ↦ TableDeclaration functions self.old.bytes.now (specs.table-of t) self.new.bytes.now
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let bytes = self.bytes;
+        let prefix = self.byte()?;
+        if prefix != 0x40 {
+            self.bytes = bytes;
+            self.check_table_default(type_count, false)?;
+            return self.table(type_count);
+        }
+        let offset = self.offset();
+        let reserved = self.byte()?;
+        if reserved != 0 {
+            return Err(Error {
+                kind: Kind::Malformed,
+                offset,
+            });
+        }
+        self.check_table_default(type_count, true)?;
+        let mut table = self.table(type_count)?;
+        let ty = if table.external {
+            ValueType::ExternRef
+        } else {
+            ValueType::FuncRef
+        };
+        let offset = self.offset();
+        if matches!(self.bytes.first(), Some(&0x23)) {
+            self.global_init(ty, imports)?;
+            return Err(Error {
+                kind: Kind::Unsupported,
+                offset,
+            });
+        }
+        let bits = self.initializer(ty)?;
+        if bits > functions as u128 {
+            return Err(Error {
+                kind: Kind::Invalid,
+                offset,
+            });
+        }
+        table.initial = bits as u64;
+        Ok(table)
+    }
 }
 
 #[derive(Clone, Copy)]
 struct Limits {
     minimum: usize,
     maximum: usize,
+    wide: bool,
+    bounded: bool,
 }
 
 #[derive(Clone, Copy)]
 struct Global {
     mutable: bool,
     ty: ValueType,
-    bits: u64,
+    bits: u128,
 }
 
 #[derive(Clone, Copy)]
 struct Segment<'a> {
-    address: u32,
+    idx: usize,
+    address: Option<u64>,
     bytes: &'a [u8],
 }
 
+#[derive(Drop)]
+struct Element {
+    active: Option<usize>,
+    offset: u64,
+    external: bool,
+    passive: bool,
+    entries: Vec<u64>,
+}
+
+impl<'a> Reader<'a> {
+    fn element_offset(
+        &mut self,
+        tables: &[Table],
+        globals: &[Global],
+        index: usize,
+    ) -> Result<(u64, bool), Error>
+        ensures {
+            elim result [
+              | Ok pair ↦ ElementOffset (map specs.table-of tables.now) (map specs.global-of globals.now) index pair.1
+                  self.old.bytes.now pair.0 self.new.bytes.now
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let Some(table) = tables.get(index) else {
+            return Err(self.error(Kind::Invalid))
+        };
+        let ty = if table.wide {
+            ValueType::I64
+        } else {
+            ValueType::I32
+        };
+        let address = self.global_init(ty, globals)?;
+        if address > u64::MAX as u128 {
+            return Err(self.error(Kind::Invalid));
+        }
+        Ok((address as u64, table.external))
+    }
+
+    fn element_type(&mut self, type_count: usize) -> Result<bool, Error>
+        ensures {
+            elim result [
+              | Ok external ↦ Written self.old.bytes.now (cond external externref funcref) self.new.bytes.now
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let offset = self.offset();
+        self.check_heap_index(type_count)?;
+        match self.value_type()? {
+            ValueType::FuncRef => Ok(false),
+            ValueType::ExternRef => Ok(true),
+            _ => Err(Error {
+                kind: Kind::Malformed,
+                offset,
+            }),
+        }
+    }
+
+    fn element_indices(&mut self, functions: usize) -> Result<Vec<u64>, Error>
+        ensures {
+            elim result [
+              | Ok xs ↦ Vector (ElementIndex functions) self.old.bytes.now xs self.new.bytes.now
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let count = self.count(MAX_ENTRIES)?;
+        let mut entries = Vec::new();
+        for entry in 0..count {
+            let offset = self.offset();
+            let index = self.index()?;
+            if index >= functions {
+                return Err(Error {
+                    kind: Kind::Invalid,
+                    offset,
+                });
+            }
+            entries.push(index as u64 + 1);
+        }
+        Ok(entries)
+    }
+
+    fn element_expressions(
+        &mut self,
+        functions: usize,
+        external: bool,
+        globals: &[Global],
+    ) -> Result<Vec<u64>, Error>
+        ensures {
+            elim result [
+              | Ok xs ↦ Vector (ElementValue functions (map specs.global-of globals.now) (cond external externref funcref))
+                  self.old.bytes.now xs self.new.bytes.now
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let ty = if external {
+            ValueType::ExternRef
+        } else {
+            ValueType::FuncRef
+        };
+        let count = self.count(MAX_ENTRIES)?;
+        let mut entries = Vec::new();
+        for entry in 0..count {
+            let offset = self.offset();
+            let bits = self.global_init(ty, globals)?;
+            if bits > functions as u128 || bits > 0x1_0000_0000 {
+                return Err(Error {
+                    kind: Kind::Invalid,
+                    offset,
+                });
+            }
+            entries.push(bits as u64);
+        }
+        Ok(entries)
+    }
+
+    fn element(
+        &mut self,
+        functions: usize,
+        tables: &[Table],
+        globals: &[Global],
+        type_count: usize,
+    ) -> Result<Element, Error>
+        ensures {
+            elim result [
+              | Ok e ↦ ElementEntry functions (map specs.table-of tables.now) (map specs.global-of globals.now)
+                  self.old.bytes.now (specs.element-of e) self.new.bytes.now
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let start = self.offset();
+        let flags = self.index()?;
+        match flags {
+            0 | 4 => {
+                let (offset, external) = self.element_offset(tables, globals, 0)?;
+                if external {
+                    return Err(Error {
+                        kind: Kind::Invalid,
+                        offset: start,
+                    });
+                }
+                let entries = if flags == 0 {
+                    self.element_indices(functions)?
+                } else {
+                    self.element_expressions(functions, false, globals)?
+                };
+                Ok(Element {
+                    active: Some(0),
+                    offset,
+                    external: false,
+                    passive: false,
+                    entries,
+                })
+            }
+            1 | 3 => {
+                let offset = self.offset();
+                if self.byte()? != 0 {
+                    return Err(Error {
+                        kind: Kind::Malformed,
+                        offset,
+                    });
+                }
+                let entries = self.element_indices(functions)?;
+                Ok(Element {
+                    active: None,
+                    offset: 0,
+                    external: false,
+                    passive: flags == 1,
+                    entries,
+                })
+            }
+            2 => {
+                let index = self.index()?;
+                let (offset, external) = self.element_offset(tables, globals, index)?;
+                let kind_offset = self.offset();
+                if self.byte()? != 0 {
+                    return Err(Error {
+                        kind: Kind::Malformed,
+                        offset: kind_offset,
+                    });
+                }
+                if external {
+                    return Err(Error {
+                        kind: Kind::Invalid,
+                        offset: start,
+                    });
+                }
+                let entries = self.element_indices(functions)?;
+                Ok(Element {
+                    active: Some(index),
+                    offset,
+                    external: false,
+                    passive: false,
+                    entries,
+                })
+            }
+            5 | 7 => {
+                let external = self.element_type(type_count)?;
+                let entries = self.element_expressions(functions, external, globals)?;
+                Ok(Element {
+                    active: None,
+                    offset: 0,
+                    external,
+                    passive: flags == 5,
+                    entries,
+                })
+            }
+            6 => {
+                let index = self.index()?;
+                let (offset, external) = self.element_offset(tables, globals, index)?;
+                if self.element_type(type_count)? != external {
+                    return Err(Error {
+                        kind: Kind::Invalid,
+                        offset: start,
+                    });
+                }
+                let entries = self.element_expressions(functions, external, globals)?;
+                Ok(Element {
+                    active: Some(index),
+                    offset,
+                    external,
+                    passive: false,
+                    entries,
+                })
+            }
+            _ => Err(Error {
+                kind: Kind::Malformed,
+                offset: start,
+            }),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
-pub enum Op {
+pub enum Annotation {
+    Inline(Option<ValueType>),
+    Indexed(usize),
+}
+
+#[derive(Clone, Copy)]
+pub enum Op<'a> {
     Unreachable,
-    Block(Option<ValueType>),
-    Loop(Option<ValueType>),
-    If(Option<ValueType>),
+    Nop,
+    Block(Annotation),
+    Loop(Annotation),
+    If(Annotation),
     Else,
     End,
     Br(usize),
     BrIf(usize),
     Return,
     Call(usize),
-    Select,
+    Select(Option<ValueType>),
     LocalGet(usize),
     LocalSet(usize),
     LocalTee(usize),
@@ -214,12 +628,12 @@ pub enum Op {
         ty: ValueType,
         width: usize,
         signed: bool,
-        offset: u32,
+        offset: u64,
     },
     Store {
         ty: ValueType,
         width: usize,
-        offset: u32,
+        offset: u64,
     },
     MemorySize,
     MemoryGrow,
@@ -273,18 +687,145 @@ pub enum Op {
     F32ConvertI32S,
     I32ReinterpretF32,
     I32Extend8S,
+    I32GtS,
+    I32LeS,
+    I32GeS,
+    I64LtS,
+    I64GtS,
+    I64LeS,
+    I64GeS,
+    I32Popcnt,
+    I64Popcnt,
+    I32Extend16S,
+    I64Extend8S,
+    I64Extend16S,
+    I64Extend32S,
+    I32ShrS,
+    I32Rotl,
+    I32Rotr,
+    I64ShrS,
+    I64Rotl,
+    I64Rotr,
+    I32DivS,
+    I32RemS,
+    I64DivS,
+    I64RemS,
+    F32Const(u32),
+    F32Eq,
+    F32Ne,
+    F32Lt,
+    F32Gt,
+    F32Le,
+    F32Ge,
+    F32Abs,
+    F32Neg,
+    F32ReinterpretI32,
+    F32Copysign,
+    F32Ceil,
+    F32Floor,
+    F32Trunc,
+    F32Nearest,
+    F32Sqrt,
+    F32Add,
+    F32Sub,
+    F32Mul,
+    F32Div,
+    F32Min,
+    F32Max,
+    F64Const(u64),
+    F64Eq,
+    F64Ne,
+    F64Lt,
+    F64Gt,
+    F64Le,
+    F64Ge,
+    F64Abs,
+    F64Neg,
+    F64Ceil,
+    F64Floor,
+    F64Trunc,
+    F64Nearest,
+    F64Sqrt,
+    F64ReinterpretI64,
+    I64ReinterpretF64,
+    F64Copysign,
+    F64Add,
+    F64Sub,
+    F64Mul,
+    F64Div,
+    F64Min,
+    F64Max,
+    F32ConvertI32U,
+    F32ConvertI64S,
+    F32ConvertI64U,
+    F32DemoteF64,
+    F64ConvertI32S,
+    F64ConvertI32U,
+    F64ConvertI64S,
+    F64ConvertI64U,
+    F64PromoteF32,
+    Saturate(usize),
+    Truncate(usize),
+    V128Const(u128),
+    Vector(usize),
+    Lane(usize, u8),
+    Shuffle(u128),
+    Bitselect,
+    VectorLoad(usize, u64, usize),
+    VectorLoadLane(usize, u64, u8, usize),
+    VectorStore(usize, u64, u8, usize),
+    Relaxed(usize),
+    BrTable(&'a [u8], usize, usize),
+    ReturnCall(usize),
+    MemoryInit(usize),
+    DataDrop(usize),
+    RefNull(ValueType),
+    RefIsNull,
+    TableGet(usize),
+    TableSet(usize),
+    TableSize(usize),
+    TableFill(usize),
+    TableCopy(usize, usize),
+    TableGrow(usize),
+    TableInit(usize, usize),
+    ElemDrop(usize),
+    CallIndirect(usize, usize),
+    ReturnCallIndirect(usize, usize),
+    ExtraLoad {
+        ty: ValueType,
+        width: usize,
+        signed: bool,
+        offset: u64,
+        memory: usize,
+    },
+    ExtraStore {
+        ty: ValueType,
+        width: usize,
+        offset: u64,
+        memory: usize,
+    },
+    ExtraSize(usize),
+    ExtraGrow(usize),
+    IndexedCopy(usize, usize),
+    ExtraFill(usize),
+    ExtraInit(usize, usize),
+    RefFunc(usize),
+    Throw(usize),
+    RefAsNonNull,
 }
 
 #[derive(Clone, Copy)]
-pub struct Instruction {
+pub struct Instruction<'a> {
     pub offset: usize,
-    pub op: Op,
+    pub op: Op<'a>,
 }
 
 #[derive(Clone, Copy)]
 pub struct Jump {
     pub alternate: Option<usize>,
     pub after: usize,
+    pub inputs: usize,
+    pub outputs: usize,
 }
 
 #[derive(Drop)]
@@ -292,7 +833,7 @@ struct Body<'a> {
     ty: usize,
     locals: Vec<ValueType>,
     encoded: &'a [u8],
-    code: Vec<Instruction>,
+    code: Vec<Instruction<'a>>,
     jumps: Vec<Jump>,
 }
 
@@ -301,10 +842,2701 @@ pub struct Module<'a> {
     types: Vec<Signature>,
     functions: Vec<usize>,
     memory: Option<Limits>,
+    extra: Vec<Limits>,
     globals: Vec<Global>,
     data: Vec<Segment<'a>>,
     exports: Vec<Export<'a>>,
     bodies: Vec<Body<'a>>,
+    declared: Option<usize>,
+    tables: Vec<Table>,
+    elements: Vec<Element>,
+    initializer: Option<usize>,
+    tags: Vec<usize>,
+}
+
+fn link_numeric(ty: ValueType) -> bool
+    ensures { result ≡ specs.link-numeric ty }
+{
+    match ty {
+        ValueType::FuncRef => return false,
+        ValueType::ExternRef => return false,
+        ValueType::I32 => return true,
+        ValueType::I64 => return true,
+        ValueType::F32 => return true,
+        ValueType::F64 => return true,
+        ValueType::V128 => return true,
+    }
+}
+
+fn link_types(types: &[ValueType]) -> bool
+    ensures { result ≡ specs.link-types types.now }
+{
+    for &ty in types {
+        if !link_numeric(ty) {
+            return false;
+        }
+    }
+    true
+}
+
+fn link_annotation(ty: Option<ValueType>) -> bool
+    ensures { result ≡ specs.link-annotation ty }
+{
+    match ty {
+        Some(value) => return link_numeric(value),
+        None => return true,
+    }
+}
+
+fn link_header(header: Annotation) -> bool
+    ensures { result ≡ specs.link-header header }
+{
+    match header {
+        Annotation::Inline(ty) => link_annotation(ty),
+        Annotation::Indexed(_) => false,
+    }
+}
+
+fn link_op(op: Op<'_>) -> bool
+    ensures { result ≡ true → specs.link-op op ≡ true }
+{
+    match op {
+        Op::Unreachable => return true,
+        Op::Nop => return true,
+        Op::Block(ty) => return link_header(ty),
+        Op::Loop(ty) => return link_header(ty),
+        Op::If(ty) => return link_header(ty),
+        Op::Else => return true,
+        Op::End => return true,
+        Op::Br(_) => return true,
+        Op::BrIf(_) => return true,
+        Op::BrTable(_, _, _) => return true,
+        Op::Return => return true,
+        Op::Select(ty) => return link_annotation(ty),
+        Op::LocalGet(_) => return true,
+        Op::LocalSet(_) => return true,
+        Op::LocalTee(_) => return true,
+        Op::Drop => return true,
+        Op::I32Const(_) => return true,
+        Op::I64Const(_) => return true,
+        Op::F32Const(_) => return true,
+        Op::F64Const(_) => return true,
+        Op::V128Const(_) => return true,
+        Op::I32Eqz => return true,
+        Op::I32Eq => return true,
+        Op::I32Ne => return true,
+        Op::I32LtS => return true,
+        Op::I32LtU => return true,
+        Op::I32GtS => return true,
+        Op::I32GtU => return true,
+        Op::I32LeS => return true,
+        Op::I32LeU => return true,
+        Op::I32GeS => return true,
+        Op::I32GeU => return true,
+        Op::I64Eqz => return true,
+        Op::I64Eq => return true,
+        Op::I64Ne => return true,
+        Op::I64LtS => return true,
+        Op::I64LtU => return true,
+        Op::I64GtS => return true,
+        Op::I64GtU => return true,
+        Op::I64LeS => return true,
+        Op::I64LeU => return true,
+        Op::I64GeS => return true,
+        Op::I64GeU => return true,
+        Op::I32Clz => return true,
+        Op::I32Ctz => return true,
+        Op::I32Popcnt => return true,
+        Op::I32Add => return true,
+        Op::I32Sub => return true,
+        Op::I32Mul => return true,
+        Op::I32DivS => return true,
+        Op::I32DivU => return true,
+        Op::I32RemS => return true,
+        Op::I32RemU => return true,
+        Op::I32And => return true,
+        Op::I32Or => return true,
+        Op::I32Xor => return true,
+        Op::I32Shl => return true,
+        Op::I32ShrS => return true,
+        Op::I32ShrU => return true,
+        Op::I32Rotl => return true,
+        Op::I32Rotr => return true,
+        Op::I64Clz => return true,
+        Op::I64Ctz => return true,
+        Op::I64Popcnt => return true,
+        Op::I64Add => return true,
+        Op::I64Sub => return true,
+        Op::I64Mul => return true,
+        Op::I64DivS => return true,
+        Op::I64DivU => return true,
+        Op::I64RemS => return true,
+        Op::I64RemU => return true,
+        Op::I64And => return true,
+        Op::I64Or => return true,
+        Op::I64Xor => return true,
+        Op::I64Shl => return true,
+        Op::I64ShrS => return true,
+        Op::I64ShrU => return true,
+        Op::I64Rotl => return true,
+        Op::I64Rotr => return true,
+        Op::I32WrapI64 => return true,
+        Op::I64ExtendI32S => return true,
+        Op::I64ExtendI32U => return true,
+        Op::I32Extend8S => return true,
+        Op::I32Extend16S => return true,
+        Op::I64Extend8S => return true,
+        Op::I64Extend16S => return true,
+        Op::I64Extend32S => return true,
+        Op::F32Eq => return true,
+        Op::F32Ne => return true,
+        Op::F32Lt => return true,
+        Op::F32Gt => return true,
+        Op::F32Le => return true,
+        Op::F32Ge => return true,
+        Op::F32Abs => return true,
+        Op::F32Neg => return true,
+        Op::F32Copysign => return true,
+        Op::F32Ceil => return true,
+        Op::F32Floor => return true,
+        Op::F32Trunc => return true,
+        Op::F32Nearest => return true,
+        Op::F32Sqrt => return true,
+        Op::F32Add => return true,
+        Op::F32Sub => return true,
+        Op::F32Mul => return true,
+        Op::F32Div => return true,
+        Op::F32Min => return true,
+        Op::F32Max => return true,
+        Op::F64Eq => return true,
+        Op::F64Ne => return true,
+        Op::F64Lt => return true,
+        Op::F64Gt => return true,
+        Op::F64Le => return true,
+        Op::F64Ge => return true,
+        Op::F64Abs => return true,
+        Op::F64Neg => return true,
+        Op::F64Copysign => return true,
+        Op::F64Ceil => return true,
+        Op::F64Floor => return true,
+        Op::F64Trunc => return true,
+        Op::F64Nearest => return true,
+        Op::F64Sqrt => return true,
+        Op::F64Add => return true,
+        Op::F64Sub => return true,
+        Op::F64Mul => return true,
+        Op::F64Div => return true,
+        Op::F64Min => return true,
+        Op::F64Max => return true,
+        Op::F32ConvertI32S => return true,
+        Op::F32ConvertI32U => return true,
+        Op::F32ConvertI64S => return true,
+        Op::F32ConvertI64U => return true,
+        Op::F32DemoteF64 => return true,
+        Op::F64ConvertI32S => return true,
+        Op::F64ConvertI32U => return true,
+        Op::F64ConvertI64S => return true,
+        Op::F64ConvertI64U => return true,
+        Op::F64PromoteF32 => return true,
+        Op::I32ReinterpretF32 => return true,
+        Op::F32ReinterpretI32 => return true,
+        Op::I64ReinterpretF64 => return true,
+        Op::F64ReinterpretI64 => return true,
+        Op::Saturate(_) => return true,
+        Op::Truncate(_) => return true,
+        Op::Vector(_) => return true,
+        Op::Lane(_, _) => return true,
+        Op::Shuffle(_) => return true,
+        Op::Bitselect => return true,
+        Op::Relaxed(_) => return true,
+        _ => false,
+    }
+}
+
+fn link_code(code: &[Instruction<'_>]) -> bool
+    ensures { result ≡ true → specs.link-code code.now ≡ true }
+{
+    for ins in code {
+        if !link_op(ins.op) {
+            return false;
+        }
+    }
+    true
+}
+
+fn resolve<'a>(
+    provider: &Module<'a>,
+    name: &str,
+    expected: &Signature,
+) -> Result<(usize, &'a [u8]), Error>
+    ensures {
+        elim result [
+          | Ok found ↦ specs.ResolvedImport provider.now name.now expected.now found.0 found.1.now
+          | Err e ↦ (e.kind ≡ types.Unsupported) × (e.offset ≡ 0)
+        ]
+    }
+{
+    let error = Error {
+        kind: Kind::Unsupported,
+        offset: 0,
+    };
+    let Some(index) = provider.export(name) else {
+        return Err(error);
+    };
+    let Some(actual) = provider.signature(index) else {
+        return Err(error);
+    };
+    let Some(body) = provider.bodies.get(index) else {
+        return Err(error);
+    };
+    let actual_params = actual.parameters.as_slice();
+    let actual_results = actual.results.as_slice();
+    let expected_params = expected.parameters.as_slice();
+    let expected_results = expected.results.as_slice();
+    let params = execute::same_types(actual_params, expected_params);
+    let results = execute::same_types(actual_results, expected_results);
+    let inputs = link_types(expected_params);
+    let outputs = link_types(expected_results);
+    if !params {
+        return Err(error);
+    }
+    if !results {
+        return Err(error);
+    }
+    if !inputs {
+        return Err(error);
+    }
+    if !outputs {
+        return Err(error);
+    }
+    if body.locals.len() != expected.parameters.len() {
+        return Err(error);
+    }
+    let code = body.code.as_slice();
+    if !link_code(code) {
+        return Err(error);
+    }
+    Ok((index, body.encoded))
+}
+
+fn resolve_global(provider: &Module<'_>, name: &str, expected: ValueType) -> Result<u128, Error>
+    ensures {
+        elim result [
+          | Ok bits ↦ specs.ResolvedGlobal provider.now name.now expected bits
+          | Err e ↦ (e.kind ≡ types.Unsupported) × (e.offset ≡ 0)
+        ]
+    }
+{
+    let error = Error {
+        kind: Kind::Unsupported,
+        offset: 0,
+    };
+    for export in &provider.exports {
+        if export.name == name {
+            if let Target::Global(index) = export.target {
+                let Some(g) = provider.globals.get(index) else {
+                    return Err(error);
+                };
+                if g.mutable {
+                    return Err(error);
+                }
+                if g.ty != expected {
+                    return Err(error);
+                }
+                if !link_numeric(expected) {
+                    return Err(error);
+                }
+                prove! {
+                    (g.now.mutable ≡ false) × (g.now.ty ≡ expected)
+                    × (specs.link-numeric expected ≡ true)
+                };
+                return Ok(g.bits);
+            }
+            return Err(error);
+        }
+    }
+    Err(error)
+}
+
+fn emit_index(out: &mut Vec<u8>, mut n: usize) {
+    while n >= 128 {
+        out.push((n % 128) as u8 | 128);
+        n /= 128;
+    }
+    out.push(n as u8);
+}
+
+fn prepend_entries(
+    out: &mut Vec<u8>,
+    id: u8,
+    count: usize,
+    added: &[u8],
+    original: &[u8],
+    limit: Error,
+) -> Result<(), Error> {
+    if count > MAX_ENTRIES {
+        return Err(limit);
+    }
+    let mut payload = Vec::new();
+    emit_index(&mut payload, count);
+    payload.extend_from_slice(added);
+    payload.extend_from_slice(original);
+    if payload.len() > MAX_BYTES {
+        return Err(limit);
+    }
+    out.push(id);
+    emit_index(out, payload.len());
+    out.extend_from_slice(&payload);
+    Ok(())
+}
+
+fn emit_integer(out: &mut Vec<u8>, mut bits: u64, wide: bool) {
+    let continued = if wide { 9 } else { 4 };
+    for _ in 0..continued {
+        out.push(128 | (bits % 128) as u8);
+        bits >>= 7;
+    }
+    let last = (bits % 256) as u8;
+    out.push(if wide {
+        if last == 0 { 0 } else { 127 }
+    } else if last >= 8 {
+        last | 112
+    } else {
+        last
+    });
+}
+
+fn emit_global(out: &mut Vec<u8>, ty: ValueType, bits: u128, flag: u8) -> Result<(), Error> {
+    match ty {
+        ValueType::I32 => {
+            out.extend_from_slice(&[0x7f, flag, 0x41]);
+            emit_integer(out, (bits % 4294967296) as u64, false);
+        }
+        ValueType::I64 => {
+            out.extend_from_slice(&[0x7e, flag, 0x42]);
+            emit_integer(out, (bits % 18446744073709551616) as u64, true);
+        }
+        ValueType::F32 => {
+            out.extend_from_slice(&[0x7d, flag, 0x43]);
+            out.extend_from_slice(&((bits % 4294967296) as u32).to_le_bytes());
+        }
+        ValueType::F64 => {
+            out.extend_from_slice(&[0x7c, flag, 0x44]);
+            out.extend_from_slice(&((bits % 18446744073709551616) as u64).to_le_bytes());
+        }
+        ValueType::V128 => {
+            out.extend_from_slice(&[0x7b, flag, 0xfd, 0x0c]);
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        _ => return Err(Error {
+            kind: Kind::Unsupported,
+            offset: 0,
+        }),
+    }
+    out.push(11);
+    Ok(())
+}
+
+fn selected_memory(provider: &Module<'_>, target: Target) -> Result<(usize, Limits), Error>
+    ensures {
+        elim result [
+          | Ok pair ↦ specs.SelectedMemory provider.now target pair.0 pair.1
+          | Err e ↦ (e.kind ≡ types.Unsupported) × (e.offset ≡ 0)
+        ]
+    }
+{
+    let error = Error {
+        kind: Kind::Unsupported,
+        offset: 0,
+    };
+    match target {
+        Target::Memory => {
+            let Some(actual) = provider.memory else {
+                return Err(error);
+            };
+            return Ok((0, actual));
+        }
+        Target::ExtraMemory(i) => {
+            let Some(actual) = provider.extra.get(i) else {
+                return Err(error);
+            };
+            return Ok((i + 1, *actual));
+        }
+        _ => return Err(error),
+    }
+}
+
+fn resolve_memory(
+    provider: &Module<'_>,
+    name: &str,
+    expected: Limits,
+) -> Result<(usize, Limits), Error>
+    ensures {
+        elim result [
+          | Ok pair ↦ specs.ResolvedMemory provider.now name.now expected pair.0 pair.1
+          | Err e ↦ (e.kind ≡ types.Unsupported) × (e.offset ≡ 0)
+        ]
+    }
+{
+    let error = Error {
+        kind: Kind::Unsupported,
+        offset: 0,
+    };
+    if provider.data.len() != 0 {
+        return Err(error);
+    }
+    for export in &provider.exports {
+        if export.name == name {
+            if let Ok(pair) = selected_memory(provider, export.target) {
+                let actual = pair.1;
+                if actual.wide != expected.wide {
+                    return Err(error);
+                }
+                if actual.minimum < expected.minimum {
+                    return Err(error);
+                }
+                if expected.bounded {
+                    if !actual.bounded {
+                        return Err(error);
+                    }
+                    if actual.maximum > expected.maximum {
+                        return Err(error);
+                    }
+                }
+                prove! {
+                    (length provider.now.data ≡ 0)
+                    × specs.SelectedMemory provider.now export.now.target pair.0 actual
+                    × specs.MemoryMatches actual expected
+                };
+                return Ok(pair);
+            }
+            return Err(error);
+        }
+    }
+    Err(error)
+}
+
+fn emit_memory(out: &mut Vec<u8>, limits: Limits) {
+    out.push(match (limits.wide, limits.bounded) {
+        (false, false) => 0,
+        (false, true) => 1,
+        (true, false) => 4,
+        (true, true) => 5,
+    });
+    emit_index(out, limits.minimum);
+    if limits.bounded {
+        emit_index(out, limits.maximum);
+    }
+}
+
+fn selected_table(provider: &Module<'_>, target: Target) -> Result<(usize, Table), Error>
+    ensures {
+        elim result [
+          | Ok pair ↦ specs.SelectedTable provider.now target pair.0 pair.1
+          | Err e ↦ (e.kind ≡ types.Unsupported) × (e.offset ≡ 0)
+        ]
+    }
+{
+    let error = Error {
+        kind: Kind::Unsupported,
+        offset: 0,
+    };
+    match target {
+        Target::Table(i) => {
+            let Some(actual) = provider.tables.get(i) else {
+                return Err(error);
+            };
+            return Ok((i, *actual));
+        }
+        _ => return Err(error),
+    }
+}
+
+fn resolve_table(
+    provider: &Module<'_>,
+    name: &str,
+    expected: Table,
+) -> Result<(usize, Table), Error>
+    ensures {
+        elim result [
+          | Ok pair ↦ specs.ResolvedTable provider.now name.now expected pair.0 pair.1
+          | Err e ↦ (e.kind ≡ types.Unsupported) × (e.offset ≡ 0)
+        ]
+    }
+{
+    let error = Error {
+        kind: Kind::Unsupported,
+        offset: 0,
+    };
+    if provider.elements.len() != 0 {
+        return Err(error);
+    }
+    for export in &provider.exports {
+        if export.name == name {
+            if let Ok(pair) = selected_table(provider, export.target) {
+                if pair.1.initial != 0 || !compatible_table(pair.1, expected) {
+                    return Err(error);
+                }
+                prove! {
+                    (length provider.now.elements ≡ 0)
+                    × specs.SelectedTable provider.now export.now.target pair.0 pair.1
+                };
+                return Ok(pair);
+            }
+            return Err(error);
+        }
+    }
+    Err(error)
+}
+
+fn emit_table(out: &mut Vec<u8>, table: Table) {
+    out.push(if table.external { 0x6f } else { 0x70 });
+    out.push(match (table.wide, table.maximum) {
+        (false, None) => 0,
+        (false, Some(_)) => 1,
+        (true, None) => 4,
+        (true, Some(_)) => 5,
+    });
+    emit_index(out, table.minimum as usize);
+    if let Some(maximum) = table.maximum {
+        emit_index(out, maximum as usize);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ImportStatus {
+    Compatible,
+    Unknown,
+    Incompatible,
+}
+
+fn compatible_table(actual: Table, expected: Table) -> bool
+    ensures {
+        (result ≡ true → specs.TableMatches actual expected)
+        × (specs.TableMatches actual expected → result ≡ true)
+    }
+{
+    if actual.external != expected.external
+        || actual.wide != expected.wide
+        || actual.minimum < expected.minimum
+    {
+        return false;
+    }
+    match expected.maximum {
+        None => true,
+        Some(limit) => match actual.maximum {
+            Some(maximum) => maximum <= limit,
+            None => false,
+        },
+    }
+}
+
+fn compatible_signature(actual: &Signature, expected: &Signature) -> bool
+    ensures {
+        (result ≡ true → specs.signature actual.now ≡ specs.signature expected.now)
+        × (specs.signature actual.now ≡ specs.signature expected.now → result ≡ true)
+    }
+{
+    let inputs = execute::same_types(actual.parameters.as_slice(), expected.parameters.as_slice());
+    let outputs = execute::same_types(actual.results.as_slice(), expected.results.as_slice());
+    inputs && outputs
+}
+
+fn compatible_memory(actual: Limits, expected: Limits) -> bool
+    ensures {
+        (result ≡ true → specs.MemoryMatches actual expected)
+        × (specs.MemoryMatches actual expected → result ≡ true)
+    }
+{
+    actual.wide == expected.wide
+        && actual.minimum >= expected.minimum
+        && (!expected.bounded || (actual.bounded && actual.maximum <= expected.maximum))
+}
+
+fn check_descriptor(
+    section: &mut Reader<'_>,
+    types: &[Signature],
+    provider: &Module<'_>,
+    target: Option<Target>,
+) -> Result<bool, Error> {
+    let offset = section.offset();
+    let malformed = Error {
+        kind: Kind::Malformed,
+        offset,
+    };
+    let invalid = Error {
+        kind: Kind::Invalid,
+        offset,
+    };
+    let kind = section.byte()?;
+    let compatible = match kind {
+        0 | 4 => {
+            if kind == 4 && section.byte()? != 0 {
+                return Err(malformed);
+            }
+            let expected = types.get(section.index()?).ok_or(invalid)?;
+            if kind == 4 && !expected.results.is_empty() {
+                return Err(invalid);
+            }
+            let actual = match target {
+                Some(Target::Function(index)) if kind == 0 => provider.signature(index),
+                Some(Target::Tag(index)) if kind == 4 => {
+                    provider
+                        .types
+                        .get(*provider.tags.get(index).ok_or(invalid)?)
+                }
+                _ => None,
+            };
+            match actual {
+                Some(sig) => compatible_signature(sig, expected),
+                None => false,
+            }
+        }
+        1 => {
+            let expected = section.table(types.len())?;
+            match target {
+                Some(Target::Table(index)) => compatible_table(
+                    *provider.tables.get(index).ok_or(invalid)?,
+                    expected,
+                ),
+                _ => false,
+            }
+        }
+        2 => {
+            let expected = Module::memory_entry(section)?;
+            match target {
+                Some(t) => match selected_memory(provider, t) {
+                    Ok((_, actual)) => compatible_memory(actual, expected),
+                    Err(_) => false,
+                },
+                None => false,
+            }
+        }
+        3 => {
+            section.check_heap_index(types.len())?;
+            let ty = section.value_type()?;
+            let flag = section.byte()?;
+            if flag > 1 {
+                return Err(malformed);
+            }
+            match target {
+                Some(Target::Global(index)) => {
+                    let global = provider.globals.get(index).ok_or(invalid)?;
+                    global.ty == ty && global.mutable == (flag == 1)
+                }
+                _ => false,
+            }
+        }
+        _ => return Err(malformed),
+    };
+    Ok(compatible)
+}
+
+pub fn check_imports(
+    bytes: &[u8],
+    namespace: &str,
+    provider: &Module<'_>,
+) -> Result<ImportStatus, Error> {
+    check_imports_from(bytes, &[(namespace, provider)])
+}
+
+fn find_provider<'a, 'b>(
+    providers: &[(&str, &'a Module<'b>)],
+    name: &str,
+) -> Option<&'a Module<'b>> {
+    let mut selected = None;
+    for &(namespace, provider) in providers {
+        if name == namespace {
+            if selected.is_some() {
+                return None;
+            }
+            selected = Some(provider);
+        }
+    }
+    selected
+}
+
+fn consumer(bytes: &[u8]) -> Result<(Module<'_>, Reader<'_>, usize), Error> {
+    let (mut prefix, section, count, mut input) = consumer_prefix(bytes)?;
+    if !input.bytes.is_empty() {
+        prefix.check_consumer(&mut input)?;
+    }
+    Ok((prefix, section, count))
+}
+
+fn consumer_prefix(bytes: &[u8]) -> Result<(Module<'_>, Reader<'_>, usize, Reader<'_>), Error> {
+    let limit = Error {
+        kind: Kind::Limit,
+        offset: 0,
+    };
+    if bytes.len() > MAX_BYTES {
+        return Err(limit);
+    }
+    let mut input = Reader {
+        bytes,
+        end: bytes.len(),
+    };
+    input.take(8)?;
+    while !input.bytes.is_empty() {
+        let offset = input.offset();
+        let id = input.byte()?;
+        let mut section = input.window()?;
+        if id == 0 {
+            section.name()?;
+            continue;
+        }
+        if id == 1 {
+            continue;
+        }
+        if id != 2 {
+            return Err(Error {
+                kind: Kind::Unsupported,
+                offset,
+            });
+        }
+        let mut prefix = Module::validate(bytes.get(..offset).ok_or(limit)?)?;
+        let count = section.count(MAX_ENTRIES)?;
+        let mut descriptors = Reader {
+            bytes: section.bytes,
+            end: section.end,
+        };
+        prefix.check_imports(&mut descriptors, count)?;
+        return Ok((prefix, section, count, input));
+    }
+    Ok((
+        Module::validate(bytes)?,
+        input,
+        0,
+        Reader { bytes: &[], end: 0 },
+    ))
+}
+
+fn export_target(provider: &Module<'_>, field: &str) -> Option<Target>
+    ensures {
+        elim result [
+          | Some target ↦ specs.ExportedMemoryTarget (map specs.export-of provider.now.exports)
+                field.now (specs.extern target)
+          | None ↦ ⊤
+        ]
+    }
+{
+    for export in &provider.exports {
+        if export.name == field {
+            return Some(export.target);
+        }
+    }
+    None
+}
+
+pub fn check_imports_from(
+    bytes: &[u8],
+    providers: &[(&str, &Module<'_>)],
+) -> Result<ImportStatus, Error> {
+    for &(_, provider) in providers {
+        if provider.initializer.is_some() {
+            return Err(Error {
+                kind: Kind::Unsupported,
+                offset: 0,
+            });
+        }
+    }
+    let (module, mut section, count) = consumer(bytes)?;
+    let mut status = ImportStatus::Compatible;
+    for _ in 0..count {
+        let name = section.name()?;
+        let field = section.name()?;
+        let provider = find_provider(providers, name).ok_or(section.error(Kind::Unsupported))?;
+        let found = export_target(provider, field);
+        let compatible = check_descriptor(&mut section, module.types.as_slice(), provider, found)?;
+        if status == ImportStatus::Compatible {
+            if found.is_none() {
+                status = ImportStatus::Unknown;
+            } else if !compatible {
+                status = ImportStatus::Incompatible;
+            }
+        }
+    }
+    section.finish()?;
+    Ok(status)
+}
+
+fn segment_result(offset: u64, size: usize, low: u128, high: u128) -> u8
+    ensures { result ≡ segment_range offset size low high }
+{
+    let end = offset as u128 + size as u128;
+    if end <= low {
+        0
+    } else if end > high {
+        1
+    } else {
+        2
+    }
+}
+
+pub fn check_segment_bounds(
+    bytes: &[u8],
+    namespace: &str,
+    provider: &Module<'_>,
+    may_have_grown: bool,
+) -> Result<Option<Fault>, Error> {
+    let unsupported = Error {
+        kind: Kind::Unsupported,
+        offset: 0,
+    };
+    let (module, mut section, count) = consumer(bytes)?;
+    if module.initializer.is_some() || provider.initializer.is_some() {
+        return Err(unsupported);
+    }
+    let mut tables = Vec::new();
+    let mut memories = Vec::new();
+    for _ in 0..count {
+        if section.name()? != namespace {
+            return Err(unsupported);
+        }
+        let target = export_target(provider, section.name()?).ok_or(unsupported)?;
+        match section.byte()? {
+            1 => {
+                let expected = section.table(module.types.len())?;
+                let (_, actual) = selected_table(provider, target)?;
+                if !compatible_table(actual, expected) {
+                    return Err(unsupported);
+                }
+                tables.push(actual);
+            }
+            2 => {
+                let expected = Module::memory_entry(&mut section)?;
+                let (_, actual) = selected_memory(provider, target)?;
+                if !compatible_memory(actual, expected) {
+                    return Err(unsupported);
+                }
+                memories.push(actual);
+            }
+            _ => return Err(unsupported),
+        }
+    }
+    section.finish()?;
+    for (index, segment) in module.elements.iter().enumerate() {
+        let Some(slot) = segment.active else { continue };
+        let (table, grown) = match tables.get(slot) {
+            Some(table) => (*table, may_have_grown),
+            None => (*module.tables.get(slot).ok_or(unsupported)?, false),
+        };
+        let high = if grown {
+            table
+                .maximum
+                .unwrap_or(if table.wide { u64::MAX } else { 4294967295 })
+        } else {
+            table.minimum
+        };
+        match segment_result(
+            segment.offset,
+            segment.entries.len(),
+            table.minimum as u128,
+            high as u128,
+        ) {
+            0 => {}
+            1 => return Ok(Some(Fault::ElementBounds(index))),
+            _ => return Err(unsupported),
+        }
+    }
+    for (index, segment) in module.data.iter().enumerate() {
+        let Some(address) = segment.address else {
+            continue
+        };
+        let (memory, grown) = match memories.get(segment.idx) {
+            Some(memory) => (*memory, may_have_grown),
+            None if segment.idx == 0 => (module.memory.ok_or(unsupported)?, false),
+            None => (
+                *module.extra.get(segment.idx - 1).ok_or(unsupported)?,
+                false,
+            ),
+        };
+        let high = if grown {
+            memory.maximum
+        } else {
+            memory.minimum
+        };
+        match segment_result(
+            address,
+            segment.bytes.len(),
+            memory.minimum as u128 * 65536,
+            high as u128 * 65536,
+        ) {
+            0 => {}
+            1 => return Ok(Some(Fault::DataBounds(index))),
+            _ => return Err(unsupported),
+        }
+    }
+    Ok(None)
+}
+
+fn mapped_memory(slots: &[usize], compacted: usize, old: usize) -> Option<usize>
+    ensures {
+        elim result [
+          | Some new ↦ new ≡ remap_memory slots.now compacted old
+          | None ↦ ⊤
+        ]
+    }
+{
+    if let Some(&slot) = slots.get(old) {
+        return Some(slot);
+    }
+    compacted.checked_add(old.saturating_sub(slots.len()))
+}
+
+fn copy_consumed(out: &mut Vec<u8>, before: &[u8], after: &[u8]) -> Result<(), Error> {
+    let limit = Error {
+        kind: Kind::Limit,
+        offset: 0,
+    };
+    let size = before.len().checked_sub(after.len()).ok_or(limit)?;
+    out.extend_from_slice(before.get(..size).ok_or(limit)?);
+    Ok(())
+}
+
+fn rewrite_memory(
+    out: &mut Vec<u8>,
+    input: &mut Reader<'_>,
+    slots: &[usize],
+    compacted: usize,
+) -> Result<(), Error> {
+    let index = input.index()?;
+    emit_index(
+        out,
+        mapped_memory(slots, compacted, index).ok_or(input.error(Kind::Limit))?,
+    );
+    Ok(())
+}
+
+fn rewrite_body(mut body: Reader<'_>, slots: &[usize], compacted: usize) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    let mut start = body.bytes;
+    for _ in 0..body.count(MAX_ENTRIES)? {
+        body.index()?;
+        body.value_type()?;
+    }
+    while !body.bytes.is_empty() {
+        let mut instruction = Reader {
+            bytes: body.bytes,
+            end: body.end,
+        };
+        body.op()?;
+        let copies = match instruction.byte()? {
+            0x3f | 0x40 => 1,
+            0x28..=0x3e => if instruction.index()? >= 64 { 1 } else { 0 },
+            0xfd => {
+                let code = instruction.index()?;
+                if (code < 12 || (code >= 84 && code <= 93)) && instruction.index()? >= 64 {
+                    1
+                } else {
+                    0
+                }
+            }
+            0xfc => match instruction.index()? {
+                8 => {
+                    instruction.index()?;
+                    1
+                }
+                10 => 2,
+                11 => 1,
+                _ => 0,
+            },
+            _ => 0,
+        };
+        if copies != 0 {
+            copy_consumed(&mut out, start, instruction.bytes)?;
+            for _ in 0..copies {
+                rewrite_memory(&mut out, &mut instruction, slots, compacted)?;
+            }
+            start = instruction.bytes;
+        }
+    }
+    out.extend_from_slice(start);
+    Ok(out)
+}
+
+fn rewrite_entries(
+    id: u8,
+    section: &mut Reader<'_>,
+    count: usize,
+    slots: &[usize],
+    compacted: usize,
+) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    for _ in 0..count {
+        let start = section.bytes;
+        if id == 10 {
+            let body = rewrite_body(section.window()?, slots, compacted)?;
+            emit_index(&mut out, body.len());
+            out.extend_from_slice(&body);
+        } else if id == 7 {
+            section.name()?;
+            if section.byte()? == 2 {
+                copy_consumed(&mut out, start, section.bytes)?;
+                rewrite_memory(&mut out, section, slots, compacted)?;
+            } else {
+                section.index()?;
+                copy_consumed(&mut out, start, section.bytes)?;
+            }
+        } else {
+            let mode = section.index()?;
+            let tail = if mode == 2 {
+                copy_consumed(&mut out, start, section.bytes)?;
+                rewrite_memory(&mut out, section, slots, compacted)?;
+                section.bytes
+            } else {
+                start
+            };
+            if mode != 1 {
+                loop {
+                    if matches!(section.op()?, Op::End) {
+                        break;
+                    }
+                }
+            }
+            section.window()?;
+            copy_consumed(&mut out, tail, section.bytes)?;
+        }
+    }
+    section.finish()?;
+    Ok(out)
+}
+
+fn private_target(base: usize, index: usize) -> Option<usize>
+    ensures {
+        elim result [
+          | Some target ↦ (target ≡ private_function base index) × (base ≤ target)
+          | None ↦ ⊤
+        ]
+    }
+{
+    base.checked_add(index)
+}
+
+fn relocated_global(slots: &[usize], index: usize) -> Option<usize>
+    ensures {
+        elim result [
+          | Some slot ↦ global_slot slots.now index ≡ Some slot
+          | None ↦ ⊤
+        ]
+    }
+{
+    let (&first, rest) = slots.split_first()?;
+    if first == index {
+        return Some(0);
+    }
+    relocated_global(rest, index)?.checked_add(1)
+}
+
+fn private_body(
+    out: &mut Vec<u8>,
+    body: &Body<'_>,
+    base: usize,
+    globals: &[usize],
+) -> Result<(), Error> {
+    let limit = Error {
+        kind: Kind::Limit,
+        offset: 0,
+    };
+    let mut input = Reader {
+        bytes: body.encoded,
+        end: body.encoded.len(),
+    };
+    let mut code = Vec::new();
+    code.push(0);
+    while !input.bytes.is_empty() {
+        let before = input.bytes;
+        let op = input.op()?;
+        match op {
+            Op::Call(index) => {
+                code.push(0x10);
+                emit_index(&mut code, private_target(base, index).ok_or(limit)?);
+            }
+            Op::ReturnCall(index) => {
+                code.push(0x12);
+                emit_index(&mut code, private_target(base, index).ok_or(limit)?);
+            }
+            Op::GlobalGet(index) => {
+                code.push(0x23);
+                emit_index(
+                    &mut code,
+                    relocated_global(globals, index).ok_or(input.error(Kind::Unsupported))?,
+                );
+            }
+            Op::GlobalSet(index) => {
+                code.push(0x24);
+                emit_index(
+                    &mut code,
+                    relocated_global(globals, index).ok_or(input.error(Kind::Unsupported))?,
+                );
+            }
+            _ => {
+                if !link_op(op) {
+                    return Err(input.error(Kind::Unsupported));
+                }
+                copy_consumed(&mut code, before, input.bytes)?;
+            }
+        }
+    }
+    emit_index(out, code.len());
+    out.extend_from_slice(&code);
+    if out.len() > MAX_BYTES {
+        return Err(limit);
+    }
+    Ok(())
+}
+
+fn private_functions(
+    provider: &Module<'_>,
+    types: &[Signature],
+    base: usize,
+    globals: &[usize],
+    declarations: &mut Vec<u8>,
+    definitions: &mut Vec<u8>,
+) -> Result<(), Error> {
+    let unsupported = Error {
+        kind: Kind::Unsupported,
+        offset: 0,
+    };
+    for body in &provider.bodies {
+        let signature = provider.types.get(body.ty).ok_or(unsupported)?;
+        if body.locals.len() != signature.parameters.len()
+            || !link_types(&signature.parameters)
+            || !link_types(&signature.results)
+        {
+            return Err(unsupported);
+        }
+        let mut ty = None;
+        for (i, candidate) in types.iter().enumerate() {
+            if compatible_signature(signature, candidate) {
+                ty = Some(i);
+                break;
+            }
+        }
+        emit_index(declarations, ty.ok_or(unsupported)?);
+        private_body(definitions, body, base, globals)?;
+    }
+    Ok(())
+}
+
+fn private_base<'a>(
+    name: &'a str,
+    provider: &Module<'_>,
+    types: &[Signature],
+    globals: &[usize],
+    bases: &mut Vec<(&'a str, usize)>,
+    original: usize,
+    count: &mut usize,
+    declarations: &mut Vec<u8>,
+    definitions: &mut Vec<u8>,
+) -> Result<usize, Error> {
+    for &(namespace, base) in bases.as_slice() {
+        if name == namespace {
+            return Ok(base);
+        }
+    }
+    if original == 0 {
+        return Err(Error {
+            kind: Kind::Unsupported,
+            offset: 0,
+        });
+    }
+    let limit = Error {
+        kind: Kind::Limit,
+        offset: 0,
+    };
+    let base = original.checked_add(*count).ok_or(limit)?;
+    *count = count.checked_add(provider.bodies.len()).ok_or(limit)?;
+    if original.checked_add(*count).ok_or(limit)? > MAX_ENTRIES {
+        return Err(limit);
+    }
+    private_functions(provider, types, base, globals, declarations, definitions)?;
+    bases.push((name, base));
+    Ok(base)
+}
+
+fn append_functions(
+    bytes: &[u8],
+    count: usize,
+    declarations: &[u8],
+    definitions: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let limit = Error {
+        kind: Kind::Limit,
+        offset: 0,
+    };
+    let mut input = Reader {
+        bytes,
+        end: bytes.len(),
+    };
+    let mut out = input.take(8)?.to_vec();
+    while !input.bytes.is_empty() {
+        let before = input.bytes;
+        let id = input.byte()?;
+        let mut section = input.window()?;
+        if id == 3 || id == 10 {
+            let total = section.count(MAX_ENTRIES)?.checked_add(count).ok_or(limit)?;
+            let extra = if id == 3 { declarations } else { definitions };
+            prepend_entries(&mut out, id, total, section.bytes, extra, limit)?;
+        } else {
+            copy_consumed(&mut out, before, input.bytes)?;
+        }
+    }
+    Ok(out)
+}
+
+fn merge_imports(
+    bytes: &[u8],
+    providers: &[(&str, &Module<'_>)],
+    fresh: bool,
+    global_slots: &[usize],
+) -> Result<Vec<u8>, Error> {
+    match merge_validated_imports(
+        bytes,
+        providers,
+        fresh,
+        global_slots,
+        global_slots.is_empty(),
+    ) {
+        Err(error) if error.kind == Kind::Unsupported && global_slots.is_empty() => {
+            for &(_, provider) in providers {
+                if provider.initializer.is_some()
+                    || !provider.elements.is_empty()
+                    || !provider.data.is_empty()
+                {
+                    return Err(error);
+                }
+            }
+            match subtyping::lower_exceptions(bytes, providers) {
+                Err(failure) if failure.kind == Kind::Unsupported => Err(error),
+                result => result,
+            }
+        }
+        result => result,
+    }
+}
+
+fn merge_validated_imports(
+    bytes: &[u8],
+    providers: &[(&str, &Module<'_>)],
+    fresh: bool,
+    global_slots: &[usize],
+    allow_lowering: bool,
+) -> Result<Vec<u8>, Error> {
+    let unsupported = Error {
+        kind: Kind::Unsupported,
+        offset: 0,
+    };
+    if fresh {
+        for &(_, provider) in providers {
+            if provider.initializer.is_some() {
+                return Err(unsupported);
+            }
+            for segment in &provider.elements {
+                let Some(index) = segment.active else {
+                    continue
+                };
+                let size = provider.tables.get(index).ok_or(unsupported)?.minimum as u128;
+                if segment_result(segment.offset, segment.entries.len(), size, size) != 0 {
+                    return Err(unsupported);
+                }
+            }
+            for segment in &provider.data {
+                let Some(address) = segment.address else {
+                    continue
+                };
+                let memory = if segment.idx == 0 {
+                    provider.memory.ok_or(unsupported)?
+                } else {
+                    *provider.extra.get(segment.idx - 1).ok_or(unsupported)?
+                };
+                let size = memory.minimum as u128 * 65536;
+                if segment_result(address, segment.bytes.len(), size, size) != 0 {
+                    return Err(unsupported);
+                }
+            }
+        }
+    }
+    let limit = Error {
+        kind: Kind::Limit,
+        offset: 0,
+    };
+    if bytes.len() > MAX_BYTES {
+        return Err(limit);
+    }
+    let mut input = Reader {
+        bytes,
+        end: bytes.len(),
+    };
+    let mut out = input.take(8)?.to_vec();
+    let mut declarations = Vec::new();
+    let mut definitions = Vec::new();
+    let mut private_declarations = Vec::new();
+    let mut private_definitions = Vec::new();
+    let mut private_count = 0usize;
+    let mut original_functions = None;
+    let mut tables = Vec::new();
+    let mut table_indices = Vec::new();
+    let mut memories = Vec::new();
+    let mut memory_indices = Vec::new();
+    let mut slots = Vec::new();
+    let mut data = Vec::new();
+    let mut data_count: usize = 0;
+    let mut globals = Vec::new();
+    let mut global_count = 0;
+    let mut imports = 0;
+    let mut last = 0;
+    while !input.bytes.is_empty() {
+        let offset = input.offset();
+        let id = input.byte()?;
+        let mut section = input.window()?;
+        let order = match id {
+            13 => 6,
+            6..=9 => id + 1,
+            12 => 11,
+            10 => 12,
+            11 => 13,
+            _ => id,
+        };
+        if id != 0 {
+            if order <= last {
+                return Err(Error {
+                    kind: Kind::Malformed,
+                    offset,
+                });
+            }
+            if imports != 0 && last < 3 && order > 3 {
+                prepend_entries(&mut out, 3, imports, &declarations, &[], limit)?;
+            }
+            if !table_indices.is_empty() && last < 4 && order > 4 {
+                prepend_entries(&mut out, 4, table_indices.len(), &tables, &[], limit)?;
+            }
+            if !memory_indices.is_empty() && last < 5 && order > 5 {
+                prepend_entries(&mut out, 5, memory_indices.len(), &memories, &[], limit)?;
+            }
+            if global_count != 0 && last < 7 && order > 7 {
+                prepend_entries(&mut out, 6, global_count, &globals, &[], limit)?;
+            }
+            if imports != 0 && last < 12 && order > 12 {
+                prepend_entries(&mut out, 10, imports, &definitions, &[], limit)?;
+            }
+            last = order;
+        }
+        if id == 2 {
+            let prefix = match Module::validate(bytes.get(..offset).ok_or(limit)?) {
+                Ok(module) => module,
+                Err(error) if allow_lowering && error.kind == Kind::Unsupported => {
+                    let translated = subtyping::lower(bytes)?;
+                    return merge_validated_imports(
+                        &translated,
+                        providers,
+                        fresh,
+                        global_slots,
+                        false,
+                    );
+                }
+                Err(error) => return Err(error),
+            };
+            let count = section.count(MAX_ENTRIES)?;
+            let mut resolved = Vec::new();
+            let mut bases = Vec::new();
+            for _ in 0..count {
+                let name = section.name()?;
+                let field = section.name()?;
+                let provider = find_provider(providers, name).ok_or(section.error(
+                    Kind::Unsupported,
+                ))?;
+                let kind_offset = section.offset();
+                let kind = section.byte()?;
+                if kind > 4 {
+                    return Err(Error {
+                        kind: Kind::Malformed,
+                        offset: kind_offset,
+                    });
+                }
+                if kind == 1 && fresh {
+                    let expected = section.table(prefix.types.len())?;
+                    let (index, table) = resolve_table(provider, field, expected)?;
+                    for &(namespace, previous) in &table_indices {
+                        if previous == index && namespace == name {
+                            return Err(section.error(Kind::Unsupported));
+                        }
+                    }
+                    table_indices.push((name, index));
+                    emit_table(&mut tables, table);
+                    continue;
+                }
+                if kind == 2 && fresh {
+                    let expected = Module::memory_entry(&mut section)?;
+                    let (memory, limits) = if provider.data.is_empty() {
+                        resolve_memory(provider, field, expected)?
+                    } else {
+                        let target = export_target(provider, field).ok_or(unsupported)?;
+                        let pair = selected_memory(provider, target)?;
+                        if !compatible_memory(pair.1, expected) {
+                            return Err(unsupported);
+                        }
+                        pair
+                    };
+                    let mut alias = None;
+                    for (slot, &(namespace, previous)) in memory_indices.iter().enumerate() {
+                        if previous == memory && namespace == name {
+                            alias = Some(slot);
+                            break;
+                        }
+                    }
+                    if let Some(slot) = alias {
+                        slots.push(slot);
+                        continue;
+                    }
+                    slots.push(memory_indices.len());
+                    for segment in &provider.data {
+                        if segment.idx != memory {
+                            continue;
+                        }
+                        let Some(address) = segment.address else {
+                            continue
+                        };
+                        data_count = data_count.checked_add(1).ok_or(limit)?;
+                        data.push(2);
+                        emit_index(&mut data, memory_indices.len());
+                        data.push(if limits.wide { 0x42 } else { 0x41 });
+                        emit_integer(&mut data, address, limits.wide);
+                        data.push(0x0b);
+                        emit_index(&mut data, segment.bytes.len());
+                        data.extend_from_slice(segment.bytes);
+                        if data.len() > MAX_BYTES {
+                            return Err(limit);
+                        }
+                    }
+                    memory_indices.push((name, memory));
+                    emit_memory(&mut memories, limits);
+                    continue;
+                }
+                if kind == 3 {
+                    section.check_heap_index(prefix.types.len())?;
+                    let ty = section.value_type()?;
+                    let mutability = section.offset();
+                    let flag = section.byte()?;
+                    if flag > 1 {
+                        return Err(Error {
+                            kind: Kind::Malformed,
+                            offset: mutability,
+                        });
+                    }
+                    if fresh && flag == 0 && ty == ValueType::FuncRef && global_slots.is_empty() {
+                        let Some(Target::Global(index)) = export_target(provider, field) else {
+                            return Err(unsupported);
+                        };
+                        let global = provider.globals.get(index).ok_or(unsupported)?;
+                        if global.mutable
+                            || global.ty != ty
+                            || global.bits > provider.functions.len() as u128
+                        {
+                            return Err(unsupported);
+                        }
+                        globals.extend_from_slice(b"\x70\0");
+                        if global.bits == 0 {
+                            globals.extend_from_slice(b"\xd0\x70");
+                        } else {
+                            if original_functions.is_none() {
+                                original_functions = Some(consumer(bytes)?.0.functions.len());
+                            }
+                            let base = private_base(
+                                name,
+                                provider,
+                                &prefix.types,
+                                global_slots,
+                                &mut bases,
+                                original_functions.ok_or(limit)?,
+                                &mut private_count,
+                                &mut private_declarations,
+                                &mut private_definitions,
+                            )?;
+                            globals.push(0xd2);
+                            emit_index(
+                                &mut globals,
+                                base.checked_add((global.bits - 1) as usize).ok_or(limit)?,
+                            );
+                        }
+                        globals.push(11);
+                        global_count = global_count.checked_add(1).ok_or(limit)?;
+                        continue;
+                    }
+                    let bits = if let Some(&index) = global_slots.get(global_count) {
+                        let source = provider.globals.get(index).ok_or(unsupported)?;
+                        if source.ty != ty || source.mutable != (flag == 1) {
+                            return Err(unsupported);
+                        }
+                        source.bits
+                    } else if flag != 0 {
+                        return Err(section.error(Kind::Unsupported));
+                    } else {
+                        resolve_global(provider, field, ty)?
+                    };
+                    emit_global(&mut globals, ty, bits, flag)?;
+                    global_count = global_count.checked_add(1).ok_or(limit)?;
+                    continue;
+                }
+                if kind != 0 {
+                    return Err(section.error(Kind::Unsupported));
+                }
+                imports = imports.checked_add(1).ok_or(limit)?;
+                let ty = section.index()?;
+                let sig = prefix.types.get(ty).ok_or(section.error(Kind::Invalid))?;
+                let index = provider.export(field).ok_or(unsupported)?;
+                for &(namespace, seen) in &resolved {
+                    if seen == index && namespace == name {
+                        return Err(section.error(Kind::Unsupported));
+                    }
+                }
+                resolved.push((name, index));
+                emit_index(&mut declarations, ty);
+                if let Ok((_, body)) = resolve(provider, field, sig) {
+                    emit_index(&mut definitions, body.len().checked_add(1).ok_or(limit)?);
+                    definitions.push(0);
+                    definitions.extend_from_slice(body);
+                } else {
+                    if !fresh
+                        || !compatible_signature(provider.signature(index).ok_or(unsupported)?, sig)
+                    {
+                        return Err(unsupported);
+                    }
+                    if original_functions.is_none() {
+                        original_functions = Some(consumer(bytes)?.0.functions.len());
+                    }
+                    let base = private_base(
+                        name,
+                        provider,
+                        &prefix.types,
+                        global_slots,
+                        &mut bases,
+                        original_functions.ok_or(limit)?,
+                        &mut private_count,
+                        &mut private_declarations,
+                        &mut private_definitions,
+                    )?;
+                    private_body(
+                        &mut definitions,
+                        provider.bodies.get(index).ok_or(unsupported)?,
+                        base,
+                        global_slots,
+                    )?;
+                }
+                if definitions.len() > MAX_BYTES {
+                    return Err(limit);
+                }
+            }
+            section.finish()?;
+            if slots.len() != memory_indices.len() {
+                consumer(bytes)?;
+            }
+        } else if slots.len() != memory_indices.len() && (id == 7 || id == 10 || id == 11) {
+            let count = section.count(MAX_ENTRIES)?;
+            let rewritten = rewrite_entries(id, &mut section, count, &slots, memory_indices.len())?;
+            let (extra, prefix) = match id {
+                10 => (imports, definitions.as_slice()),
+                11 => (data_count, data.as_slice()),
+                _ => (0, &[] as &[u8]),
+            };
+            prepend_entries(
+                &mut out,
+                id,
+                count.checked_add(extra).ok_or(limit)?,
+                prefix,
+                &rewritten,
+                limit,
+            )?;
+        } else if !table_indices.is_empty() && id == 4 {
+            let count = section
+                .count(MAX_ENTRIES)?
+                .checked_add(table_indices.len())
+                .ok_or(limit)?;
+            prepend_entries(&mut out, 4, count, &tables, section.bytes, limit)?;
+        } else if !memory_indices.is_empty() && id == 5 {
+            let count = section
+                .count(MAX_ENTRIES)?
+                .checked_add(memory_indices.len())
+                .ok_or(limit)?;
+            prepend_entries(&mut out, 5, count, &memories, section.bytes, limit)?;
+        } else if data_count != 0 && id == 12 {
+            return Err(unsupported);
+        } else if data_count != 0 && id == 11 {
+            let count = section
+                .count(MAX_ENTRIES)?
+                .checked_add(data_count)
+                .ok_or(limit)?;
+            prepend_entries(&mut out, 11, count, &data, section.bytes, limit)?;
+        } else if global_count != 0 && id == 6 {
+            let count = section
+                .count(MAX_ENTRIES)?
+                .checked_add(global_count)
+                .ok_or(limit)?;
+            prepend_entries(&mut out, 6, count, &globals, section.bytes, limit)?;
+        } else if imports != 0 && (id == 3 || id == 10) {
+            let count = section
+                .count(MAX_ENTRIES)?
+                .checked_add(imports)
+                .ok_or(limit)?;
+            let entries = if id == 3 { &declarations } else { &definitions };
+            prepend_entries(&mut out, id, count, entries, section.bytes, limit)?;
+        } else {
+            out.extend_from_slice(bytes.get(offset..input.offset()).ok_or(limit)?);
+        }
+    }
+    if imports != 0 && last < 3 {
+        prepend_entries(&mut out, 3, imports, &declarations, &[], limit)?;
+    }
+    if !table_indices.is_empty() && last < 4 {
+        prepend_entries(&mut out, 4, table_indices.len(), &tables, &[], limit)?;
+    }
+    if !memory_indices.is_empty() && last < 5 {
+        prepend_entries(&mut out, 5, memory_indices.len(), &memories, &[], limit)?;
+    }
+    if global_count != 0 && last < 7 {
+        prepend_entries(&mut out, 6, global_count, &globals, &[], limit)?;
+    }
+    if imports != 0 && last < 12 {
+        prepend_entries(&mut out, 10, imports, &definitions, &[], limit)?;
+    }
+    if data_count != 0 && last < 13 {
+        prepend_entries(&mut out, 11, data_count, &data, &[], limit)?;
+    }
+    if private_count != 0 {
+        return append_functions(
+            &out,
+            private_count,
+            &private_declarations,
+            &private_definitions,
+        );
+    }
+    Ok(out)
+}
+
+fn state_body(
+    body: &Body<'_>,
+    parameters: usize,
+    slots: &[Vec<usize>; 5],
+    types: usize,
+) -> Result<Vec<u8>, Error> {
+    let mut input = Reader {
+        bytes: body.encoded,
+        end: body.encoded.len(),
+    };
+    let mut code = Vec::new();
+    let locals = body
+        .locals
+        .get(parameters..)
+        .ok_or(input.error(Kind::Invalid))?;
+    emit_index(&mut code, locals.len());
+    for &ty in locals {
+        code.push(1);
+        code.push(match ty {
+            ValueType::I32 => 0x7f,
+            ValueType::I64 => 0x7e,
+            ValueType::F32 => 0x7d,
+            ValueType::F64 => 0x7c,
+            _ => return Err(input.error(Kind::Unsupported)),
+        });
+    }
+    while !input.bytes.is_empty() {
+        let before = input.bytes;
+        let op = input.op()?;
+        let error = input.error(Kind::Unsupported);
+        let mut raw = Reader {
+            bytes: before,
+            end: before.len(),
+        };
+        let byte = raw.byte()?;
+        let kind = match byte {
+            0x10 | 0x12 | 0xd2 => 0,
+            0x25 | 0x26 => 1,
+            0x3f | 0x40 => 2,
+            0x23 | 0x24 => 3,
+            0x08 => 4,
+            0x11 | 0x13 => {
+                code.push(byte);
+                emit_index(&mut code, types.checked_add(raw.index()?).ok_or(error)?);
+                emit_index(&mut code, *slots[1].get(raw.index()?).ok_or(error)?);
+                continue;
+            }
+            0x28..=0x3e => {
+                let align = raw.index()?;
+                let memory = if align >= 64 { raw.index()? } else { 0 };
+                code.push(byte);
+                emit_index(&mut code, align | 64);
+                emit_index(&mut code, *slots[2].get(memory).ok_or(error)?);
+                copy_consumed(&mut code, raw.bytes, input.bytes)?;
+                continue;
+            }
+            _ => {
+                if !link_op(op) && !matches!(op, Op::RefNull(_) | Op::RefIsNull) {
+                    return Err(error);
+                }
+                copy_consumed(&mut code, before, input.bytes)?;
+                continue;
+            }
+        };
+        code.push(byte);
+        emit_index(
+            &mut code,
+            *slots
+                .get(kind)
+                .ok_or(error)?
+                .get(raw.index()?)
+                .ok_or(error)?,
+        );
+    }
+    Ok(code)
+}
+
+fn state_handlers(bytes: &[u8], tags: &[usize]) -> Result<Vec<u8>, Error> {
+    let (mut module, _, _, mut input) = consumer_prefix(bytes)?;
+    let unsupported = input.error(Kind::Unsupported);
+    let mut aliases = Vec::new();
+    for tag in tags {
+        aliases.push(
+            tags.iter()
+                .position(|index| index == tag)
+                .ok_or(unsupported)?,
+        );
+    }
+    let imported = module.functions.len();
+    while !input.bytes.is_empty() {
+        let offset = input.offset();
+        let id = input.byte()?;
+        let mut section = input.window()?;
+        match id {
+            0 => continue,
+            3 => module.read_functions(&mut section)?,
+            7 => module.read_exports(&mut section)?,
+            9 => module.read_elements(&mut section)?,
+            10 => {
+                let mut code = Vec::new();
+                let count = section.count(MAX_ENTRIES)?;
+                for i in 0..count {
+                    let body = section.window()?;
+                    let mut reader = Reader {
+                        bytes: body.bytes,
+                        end: body.end,
+                    };
+                    let index = imported.checked_add(i).ok_or(unsupported)?;
+                    match validate::body(&module, index, &mut reader, MAX_LOCALS) {
+                        Ok(_) => {
+                            emit_index(&mut code, body.bytes.len());
+                            code.extend_from_slice(body.bytes);
+                        }
+                        Err(error) if error.kind == Kind::Unsupported => {
+                            let ty = *module.functions.get(index).ok_or(unsupported)?;
+                            let lowered = subtyping::state_handler(body, ty, &module, &aliases)?;
+                            emit_index(&mut code, lowered.len());
+                            code.extend_from_slice(&lowered);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                section.finish()?;
+                let mut out = bytes.get(..offset).ok_or(unsupported)?.to_vec();
+                prepend_entries(&mut out, 10, count, &code, &[], input.error(Kind::Limit))?;
+                out.extend_from_slice(input.bytes);
+                return Ok(out);
+            }
+            _ => return Err(unsupported),
+        }
+    }
+    Err(unsupported)
+}
+
+fn validate_linked(linked: Vec<u8>) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+          | Ok bytes ↦ (m : Model) × Decodes bytes m × ValidWithNames m
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    Module::validate(&linked)?;
+    Ok(linked)
+}
+
+pub fn link_typed_tables(bytes: &[u8], namespace: &str, source: &[u8]) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+          | Ok linked ↦ (m : Model) × Decodes linked m × ValidWithNames m
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    validate_linked(subtyping::link_typed_tables(bytes, namespace, source)?)
+}
+
+pub fn link_state(inputs: &[(&str, &[u8])]) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+          | Ok linked ↦ (m : Model) × Decodes linked m × ValidWithNames m
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let unsupported = Error {
+        kind: Kind::Unsupported,
+        offset: 0,
+    };
+    let limit = Error {
+        kind: Kind::Limit,
+        offset: 0,
+    };
+    let mut sections: [Vec<u8>; 14] = [
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ];
+    let mut counts = [0usize; 14];
+    sections[1].extend_from_slice(&[0x60, 0, 0]);
+    counts[1] = 1;
+    let mut providers: Vec<(&str, Module<'_>, [Vec<usize>; 5])> = Vec::new();
+    let mut memories: Vec<Limits> = Vec::new();
+    let mut size = 0usize;
+    for (ordinal, &(namespace, bytes)) in inputs.iter().enumerate() {
+        size = size.checked_add(bytes.len()).ok_or(limit)?;
+        if size > MAX_BYTES || ordinal >= 128 {
+            return Err(limit);
+        }
+        let (mut module, mut imports, count, mut remaining) = match Module::validate(bytes) {
+            Ok(module) => (
+                module,
+                Reader { bytes: &[], end: 0 },
+                0,
+                Reader { bytes: &[], end: 0 },
+            ),
+            Err(error) if error.kind == Kind::Unsupported => consumer_prefix(bytes)?,
+            Err(error) => return Err(error),
+        };
+        let mut slots: [Vec<usize>; 5] = [
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ];
+        let mut init = vec![0u8];
+        for _ in 0..count {
+            let name = imports.name()?;
+            let field = imports.name()?;
+            let mut found = None;
+            for (key, provider, bindings) in &providers {
+                if *key == name {
+                    if found.is_some() {
+                        return Err(unsupported);
+                    }
+                    let target = export_target(provider, field).ok_or(unsupported)?;
+                    let (kind, index) = match target {
+                        Target::Function(i) => (0, i),
+                        Target::Table(i) => (1, i),
+                        Target::Memory => (2, 0),
+                        Target::ExtraMemory(i) => (2, i.checked_add(1).ok_or(limit)?),
+                        Target::Global(i) => (3, i),
+                        Target::Tag(i) => (4, i),
+                    };
+                    let slot = *bindings
+                        .get(kind)
+                        .ok_or(unsupported)?
+                        .get(index)
+                        .ok_or(unsupported)?;
+                    if kind == 2 {
+                        if imports.byte()? != 2 {
+                            return Err(unsupported);
+                        }
+                        let expected = Module::memory_entry(&mut imports)?;
+                        let mut actual = *memories.get(slot).ok_or(unsupported)?;
+                        if expected.minimum > actual.minimum {
+                            if expected.minimum > actual.maximum {
+                                return Err(unsupported);
+                            }
+                            init.push(0x3f);
+                            emit_index(&mut init, slot);
+                            init.push(0x41);
+                            emit_integer(&mut init, expected.minimum as u64, false);
+                            init.extend_from_slice(b"\x49\x04\x40\0\x0b");
+                            actual.minimum = expected.minimum;
+                        }
+                        if !compatible_memory(actual, expected) {
+                            return Err(unsupported);
+                        }
+                    } else if !check_descriptor(
+                        &mut imports,
+                        &module.types,
+                        provider,
+                        Some(target),
+                    )? {
+                        return Err(unsupported);
+                    }
+                    found = Some((kind, slot));
+                }
+            }
+            let (kind, index) = found.ok_or(unsupported)?;
+            slots.get_mut(kind).ok_or(unsupported)?.push(index);
+        }
+        imports.finish()?;
+        let lowered;
+        if !remaining.bytes.is_empty() {
+            if let Err(error) = module.check_consumer(&mut remaining) {
+                if error.kind != Kind::Unsupported || slots[4].is_empty() || !namespace.is_empty() {
+                    return Err(error);
+                }
+                lowered = state_handlers(bytes, &slots[4])?;
+                module = consumer(&lowered)?.0;
+            }
+        }
+        let types = counts[1];
+        if init.len() > 1
+            && (module.initializer.is_some()
+                || !module.elements.is_empty()
+                || !module.data.is_empty())
+        {
+            return Err(unsupported);
+        }
+        let mut source = Reader {
+            bytes,
+            end: bytes.len(),
+        };
+        source.take(8)?;
+        while !source.bytes.is_empty() {
+            let id = source.byte()?;
+            let mut section = source.window()?;
+            if id == 1 {
+                counts[1] = counts[1].checked_add(section.index()?).ok_or(limit)?;
+                sections[1].extend_from_slice(section.bytes);
+            }
+        }
+        if !slots[3].is_empty()
+            && (module.globals.len() != slots[3].len()
+                || !module.data.is_empty()
+                || module
+                    .elements
+                    .iter()
+                    .any(|segment| segment.active.is_some() || segment.passive))
+        {
+            return Err(unsupported);
+        }
+        for &ty in module.functions.iter().skip(slots[0].len()) {
+            slots[0].push(counts[3]);
+            counts[3] = counts[3].checked_add(1).ok_or(limit)?;
+            emit_index(&mut sections[3], types.checked_add(ty).ok_or(limit)?);
+        }
+        for &table in module.tables.iter().skip(slots[1].len()) {
+            if table.initial != 0 {
+                return Err(unsupported);
+            }
+            slots[1].push(counts[4]);
+            counts[4] = counts[4].checked_add(1).ok_or(limit)?;
+            emit_table(&mut sections[4], table);
+        }
+        for &memory in module
+            .memory
+            .iter()
+            .chain(module.extra.iter())
+            .skip(slots[2].len())
+        {
+            if memory.wide {
+                return Err(unsupported);
+            }
+            slots[2].push(counts[5]);
+            memories.push(memory);
+            counts[5] = counts[5].checked_add(1).ok_or(limit)?;
+            emit_memory(&mut sections[5], memory);
+        }
+        for global in module.globals.iter().skip(slots[3].len()) {
+            slots[3].push(counts[6]);
+            counts[6] = counts[6].checked_add(1).ok_or(limit)?;
+            emit_global(
+                &mut sections[6],
+                global.ty,
+                global.bits,
+                if global.mutable { 1 } else { 0 },
+            )?;
+        }
+        for &ty in module.tags.iter().skip(slots[4].len()) {
+            slots[4].push(counts[13]);
+            counts[13] = counts[13].checked_add(1).ok_or(limit)?;
+            sections[13].push(0);
+            emit_index(&mut sections[13], types.checked_add(ty).ok_or(limit)?);
+        }
+        for body in &module.bodies {
+            let code = state_body(
+                body,
+                module
+                    .types
+                    .get(body.ty)
+                    .ok_or(unsupported)?
+                    .parameters
+                    .len(),
+                &slots,
+                types,
+            )?;
+            emit_index(&mut sections[10], code.len());
+            sections[10].extend_from_slice(&code);
+            counts[10] = counts[10].checked_add(1).ok_or(limit)?;
+        }
+        for segment in &module.elements {
+            if segment.external {
+                return Err(unsupported);
+            }
+            if let Some(table) = segment.active {
+                if module.tables.get(table).ok_or(unsupported)?.wide {
+                    return Err(unsupported);
+                }
+                init.push(0x41);
+                emit_integer(&mut init, segment.offset, false);
+                init.extend_from_slice(&[0x41, 0, 0x41]);
+                emit_integer(&mut init, segment.entries.len() as u64, false);
+                init.extend_from_slice(&[0xfc, 12]);
+                emit_index(&mut init, counts[9]);
+                emit_index(&mut init, *slots[1].get(table).ok_or(unsupported)?);
+            }
+            sections[9].extend_from_slice(&[1, 0]);
+            emit_index(&mut sections[9], segment.entries.len());
+            for &entry in &segment.entries {
+                let index = entry.checked_sub(1).ok_or(unsupported)?;
+                emit_index(
+                    &mut sections[9],
+                    *slots[0].get(index as usize).ok_or(unsupported)?,
+                );
+            }
+            counts[9] = counts[9].checked_add(1).ok_or(limit)?;
+        }
+        for segment in &module.data {
+            let Some(address) = segment.address else {
+                continue
+            };
+            init.push(0x41);
+            emit_integer(&mut init, address, false);
+            init.extend_from_slice(&[0x41, 0, 0x41]);
+            emit_integer(&mut init, segment.bytes.len() as u64, false);
+            init.extend_from_slice(&[0xfc, 8]);
+            emit_index(&mut init, counts[11]);
+            emit_index(&mut init, *slots[2].get(segment.idx).ok_or(unsupported)?);
+            sections[11].push(1);
+            emit_index(&mut sections[11], segment.bytes.len());
+            sections[11].extend_from_slice(segment.bytes);
+            counts[11] = counts[11].checked_add(1).ok_or(limit)?;
+        }
+        if let Some(start) = module.initializer {
+            init.push(0x10);
+            emit_index(&mut init, *slots[0].get(start).ok_or(unsupported)?);
+        }
+        init.push(11);
+        for export in &module.exports {
+            let (kind, index) = match export.target {
+                Target::Function(i) => (0, *slots[0].get(i).ok_or(unsupported)?),
+                Target::Global(i) => (3, *slots[3].get(i).ok_or(unsupported)?),
+                _ => continue,
+            };
+            emit_index(
+                &mut sections[7],
+                export.name.len().checked_add(2).ok_or(limit)?,
+            );
+            sections[7].extend_from_slice(&[ordinal as u8, b':']);
+            sections[7].extend_from_slice(export.name.as_bytes());
+            sections[7].push(kind);
+            emit_index(&mut sections[7], index);
+            counts[7] = counts[7].checked_add(1).ok_or(limit)?;
+        }
+        sections[7].extend_from_slice(&[1, ordinal as u8, 0]);
+        emit_index(&mut sections[7], counts[3]);
+        counts[7] = counts[7].checked_add(1).ok_or(limit)?;
+        sections[3].push(0);
+        counts[3] = counts[3].checked_add(1).ok_or(limit)?;
+        emit_index(&mut sections[10], init.len());
+        sections[10].extend_from_slice(&init);
+        counts[10] = counts[10].checked_add(1).ok_or(limit)?;
+        if !namespace.is_empty() {
+            let provider = if count == 0 {
+                Module::validate(bytes)?
+            } else {
+                consumer(bytes)?.0
+            };
+            providers.push((namespace, provider, slots));
+        }
+    }
+    let mut out = b"\0asm\x01\0\0\0".to_vec();
+    counts[12] = counts[11];
+    for id in [1u8, 3, 4, 5, 13, 6, 7, 9, 12, 10, 11] {
+        let count = *counts.get(id as usize).ok_or(limit)?;
+        if count != 0 {
+            prepend_entries(
+                &mut out,
+                id,
+                count,
+                sections.get(id as usize).ok_or(limit)?,
+                &[],
+                limit,
+            )?;
+        }
+    }
+    validate_linked(out)
+}
+
+pub fn link_overwritten_table(
+    bytes: &[u8],
+    namespace: &str,
+    provider: &Module<'_>,
+) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+          | Ok linked ↦ (m : Model) × Decodes linked m × ValidWithNames m
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let (module, mut imports, count) = consumer(bytes)?;
+    let unsupported = imports.error(Kind::Unsupported);
+    if count != 1 || imports.name()? != namespace || module.initializer.is_some() {
+        return Err(unsupported);
+    }
+    imports.name()?;
+    if imports.byte()? != 1 || module.tables.len() != 1 || module.elements.is_empty() {
+        return Err(unsupported);
+    }
+    for export in &module.exports {
+        if matches!(export.target, Target::Table(_)) {
+            return Err(unsupported);
+        }
+    }
+    for body in &module.bodies {
+        let mut constant = None;
+        for instruction in &body.code {
+            constant = match instruction.op {
+                Op::I32Const(value) => Some(value as u64),
+                Op::I64Const(value) => Some(value),
+                Op::CallIndirect(_, 0) | Op::ReturnCallIndirect(_, 0) | Op::TableGet(0) => {
+                    let slot = constant.ok_or(unsupported)?;
+                    let mut initialized = false;
+                    for segment in &module.elements {
+                        if segment.active == Some(0)
+                            && slot >= segment.offset
+                            && slot - segment.offset < segment.entries.len() as u64
+                        {
+                            initialized = true;
+                            break;
+                        }
+                    }
+                    if !initialized {
+                        return Err(unsupported);
+                    }
+                    None
+                }
+                op if link_op(op) => None,
+                _ => return Err(unsupported),
+            };
+        }
+    }
+    link_fresh(bytes, namespace, provider)
+}
+
+pub fn link_table_step(
+    bytes: &[u8],
+    namespace: &str,
+    source: &[u8],
+    from: &str,
+    prefix: &str,
+) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+          | Ok linked ↦ (m : Model) × Decodes linked m × ValidWithNames m
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let provider = Module::validate(source)?;
+    let (module, mut imports, count) = consumer(bytes)?;
+    let unsupported = imports.error(Kind::Unsupported);
+    let limit = imports.error(Kind::Limit);
+    if count != 1
+        || imports.name()? != namespace
+        || provider.tables.len() != 1
+        || provider.initializer.is_some()
+        || module.initializer.is_some()
+        || module.tables.len() != 1
+        || module.memory.is_some()
+        || !module.globals.is_empty()
+        || provider.bodies.is_empty()
+        || prefix.is_empty()
+        || provider.types.is_empty()
+    {
+        return Err(unsupported);
+    }
+    let field = imports.name()?;
+    if imports.byte()? != 1 {
+        return Err(unsupported);
+    }
+    let expected = imports.table(module.types.len())?;
+    let actual = *provider.tables.first().ok_or(unsupported)?;
+    let mut found = false;
+    for export in &provider.exports {
+        if export.name.starts_with(prefix) {
+            return Err(unsupported);
+        }
+        if export.name.strip_prefix(from) == Some(field)
+            && matches!(export.target, Target::Table(0))
+        {
+            found = true;
+        }
+    }
+    if !found
+        || actual.wide
+        || actual.external != expected.external
+        || expected.wide
+        || matches!(actual.maximum, Some(max) if max < expected.minimum)
+        || matches!(expected.maximum, Some(max) if actual.maximum.is_none() || actual.maximum > Some(max))
+    {
+        return Err(unsupported);
+    }
+    let mut declarations = Vec::new();
+    let mut definitions = Vec::new();
+    let mut exports = Vec::new();
+    let mut segments = Vec::new();
+    let mut init = vec![0u8, 0xfc, 16, 0, 0x41];
+    emit_integer(&mut init, expected.minimum, false);
+    init.extend_from_slice(b"\x49\x04\x40\0\x0b");
+    let base = provider.functions.len();
+    for body in &module.bodies {
+        let signature = module.types.get(body.ty).ok_or(unsupported)?;
+        if signature.parameters.len() != body.locals.len() {
+            return Err(unsupported);
+        }
+        let mut ty = None;
+        for (index, candidate) in provider.types.iter().enumerate() {
+            if compatible_signature(signature, candidate) {
+                ty = Some(index);
+                break;
+            }
+        }
+        for instruction in &body.code {
+            match instruction.op {
+                Op::TableSize(0)
+                | Op::TableGrow(0)
+                | Op::TableGet(0)
+                | Op::TableSet(0)
+                | Op::RefNull(_)
+                | Op::RefIsNull => {}
+                op if link_op(op) => {}
+                _ => return Err(unsupported),
+            }
+        }
+        emit_index(&mut declarations, ty.ok_or(unsupported)?);
+        emit_index(
+            &mut definitions,
+            body.encoded.len().checked_add(1).ok_or(limit)?,
+        );
+        definitions.push(0);
+        definitions.extend_from_slice(body.encoded);
+    }
+    for export in &module.exports {
+        if export.name.is_empty() {
+            return Err(unsupported);
+        }
+        emit_index(
+            &mut exports,
+            prefix.len().checked_add(export.name.len()).ok_or(limit)?,
+        );
+        exports.extend_from_slice(prefix.as_bytes());
+        exports.extend_from_slice(export.name.as_bytes());
+        match export.target {
+            Target::Function(index) => {
+                exports.push(0);
+                emit_index(&mut exports, base.checked_add(index).ok_or(limit)?);
+            }
+            Target::Table(0) => exports.extend_from_slice(b"\x01\0"),
+            _ => return Err(unsupported),
+        }
+    }
+    for (i, segment) in module.elements.iter().enumerate() {
+        if segment.active != Some(0) {
+            return Err(unsupported);
+        }
+        segments.extend_from_slice(&[5, if actual.external { 0x6f } else { 0x70 }]);
+        emit_index(&mut segments, segment.entries.len());
+        for &entry in &segment.entries {
+            if entry == 0 {
+                segments.extend_from_slice(&[0xd0, if actual.external { 0x6f } else { 0x70 }]);
+            } else {
+                segments.push(0xd2);
+                emit_index(
+                    &mut segments,
+                    base.checked_add((entry - 1) as usize).ok_or(limit)?,
+                );
+            }
+            segments.push(11);
+        }
+        let index = provider.elements.len().checked_add(i).ok_or(limit)?;
+        init.push(0x41);
+        emit_integer(&mut init, segment.offset, false);
+        init.extend_from_slice(b"\x41\0\x41");
+        emit_integer(&mut init, segment.entries.len() as u64, false);
+        init.extend_from_slice(b"\xfc\x0c");
+        emit_index(&mut init, index);
+        init.extend_from_slice(b"\0\xfc\x0d");
+        emit_index(&mut init, index);
+    }
+    init.push(11);
+    emit_index(&mut declarations, provider.types.len());
+    emit_index(&mut definitions, init.len());
+    definitions.extend_from_slice(&init);
+    emit_index(&mut exports, prefix.len());
+    exports.extend_from_slice(prefix.as_bytes());
+    exports.push(0);
+    emit_index(
+        &mut exports,
+        base.checked_add(module.functions.len()).ok_or(limit)?,
+    );
+    let mut input = Reader {
+        bytes: source,
+        end: source.len(),
+    };
+    let mut out = input.take(8)?.to_vec();
+    let mut placed = false;
+    while !input.bytes.is_empty() {
+        let before = input.bytes;
+        let id = input.byte()?;
+        let mut section = input.window()?;
+        if !placed && (id == 12 || id == 10) {
+            prepend_entries(&mut out, 9, module.elements.len(), &segments, &[], limit)?;
+            placed = true;
+        }
+        let (extra, tail) = match id {
+            1 => (1, &b"\x60\0\0"[..]),
+            3 => (
+                module.functions.len().saturating_add(1),
+                declarations.as_slice(),
+            ),
+            7 => (module.exports.len().saturating_add(1), exports.as_slice()),
+            9 => {
+                placed = true;
+                (module.elements.len(), segments.as_slice())
+            }
+            10 => (
+                module.functions.len().saturating_add(1),
+                definitions.as_slice(),
+            ),
+            _ => {
+                copy_consumed(&mut out, before, input.bytes)?;
+                continue;
+            }
+        };
+        let n = section.count(MAX_ENTRIES)?.checked_add(extra).ok_or(limit)?;
+        prepend_entries(&mut out, id, n, section.bytes, tail, limit)?;
+    }
+    validate_linked(out)
+}
+
+pub fn memory_bindings<'a>(
+    bytes: &'a [u8],
+    providers: &[(&str, &Module<'_>)],
+) -> Result<(Vec<(usize, usize)>, Vec<(usize, u64, &'a [u8])>), Error> {
+    let (module, mut section, count) = consumer(bytes)?;
+    let unsupported = section.error(Kind::Unsupported);
+    if module.initializer.is_some() || count == 0 {
+        return Err(unsupported);
+    }
+    let mut bindings = Vec::new();
+    let mut slots = Vec::new();
+    for _ in 0..count {
+        let name = section.name()?;
+        let field = section.name()?;
+        if section.byte()? != 2 {
+            return Err(unsupported);
+        }
+        let expected = Module::memory_entry(&mut section)?;
+        let mut found = None;
+        for (index, &(namespace, provider)) in providers.iter().enumerate() {
+            if namespace == name {
+                if found.is_some() || provider.initializer.is_some() {
+                    return Err(unsupported);
+                }
+                let target = export_target(provider, field).ok_or(unsupported)?;
+                let (memory, limits) = selected_memory(provider, target)?;
+                if !compatible_memory(limits, expected) {
+                    return Err(unsupported);
+                }
+                found = Some((index, memory));
+            }
+        }
+        let (provider, memory) = found.ok_or(unsupported)?;
+        let mut slot = bindings.len();
+        for (index, &(owner, previous)) in bindings.iter().enumerate() {
+            if owner == provider && previous == memory {
+                slot = index;
+                break;
+            }
+        }
+        if slot == bindings.len() {
+            bindings.push((provider, memory));
+        }
+        slots.push(slot);
+    }
+    section.finish()?;
+    let mut writes = Vec::new();
+    for segment in &module.data {
+        if let Some(&slot) = slots.get(segment.idx) {
+            if let Some(address) = segment.address {
+                writes.push((slot, address, segment.bytes));
+            }
+        }
+    }
+    Ok((bindings, writes))
+}
+
+pub fn global_bindings<'a>(
+    bytes: &'a [u8],
+    namespace: &str,
+    provider: &Module<'_>,
+) -> Result<(Vec<usize>, Vec<(&'a str, &'a str)>), Error> {
+    let (module, mut section, count) = consumer(bytes)?;
+    let unsupported = section.error(Kind::Unsupported);
+    if module.initializer.is_some() || provider.initializer.is_some() {
+        return Err(unsupported);
+    }
+    let mut slots = Vec::new();
+    let mut routes = Vec::new();
+    let mut functions = 0usize;
+    let mut mutable = false;
+    for _ in 0..count {
+        if section.name()? != namespace {
+            return Err(unsupported);
+        }
+        let field = section.name()?;
+        let target = match section.byte()? {
+            0 => {
+                section.index()?;
+                let index = functions;
+                functions = functions.checked_add(1).ok_or(unsupported)?;
+                Target::Function(index)
+            }
+            3 => {
+                let ty = section.value_type()?;
+                let flag = section.byte()?;
+                let Some(Target::Global(index)) = export_target(provider, field) else {
+                    return Err(unsupported);
+                };
+                let global = provider.globals.get(index).ok_or(unsupported)?;
+                if global.ty != ty || global.mutable != (flag == 1) || !link_numeric(ty) {
+                    return Err(unsupported);
+                }
+                for &previous in &slots {
+                    if index == previous {
+                        return Err(unsupported);
+                    }
+                }
+                mutable = mutable || global.mutable;
+                let slot = slots.len();
+                slots.push(index);
+                Target::Global(slot)
+            }
+            _ => return Err(unsupported),
+        };
+        for export in &module.exports {
+            if export.target == target {
+                routes.push((field, export.name));
+                break;
+            }
+        }
+    }
+    if !mutable {
+        return Err(unsupported);
+    }
+    Ok((slots, routes))
+}
+
+pub fn lower_references(bytes: &[u8]) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+          | Ok lowered ↦ (m : Model) × Decodes lowered m × ValidWithNames m
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let lowered = subtyping::lower(bytes)?;
+    Module::validate(&lowered)?;
+    Ok(lowered)
+}
+
+pub fn lower_packed_arrays(bytes: &[u8]) -> Result<(Vec<u8>, Vec<(&str, u8)>), Error>
+    ensures {
+        elim result [
+          | Ok pair ↦ (m : Model) × Decodes pair.0 m × ValidWithNames m
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let (lowered, families) = subtyping::packed_arrays(bytes)?;
+    Module::validate(&lowered)?;
+    Ok((lowered, families))
+}
+
+pub fn lower_reference_tests(bytes: &[u8]) -> Result<(Vec<u8>, Vec<(usize, ReferenceTrap)>), Error>
+    ensures {
+        elim result [
+          | Ok pair ↦ (m : Model) × Decodes pair.0 m × ValidWithNames m
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let mut traps = Vec::new();
+    let (lowered, _) = subtyping::reference_tests(bytes, false, &mut traps)?;
+    Module::validate(&lowered)?;
+    Ok((lowered, traps))
+}
+
+ghost { from RattleWasm.Typing use host-word as host_word };
+
+pub fn host_reference(id: u32) -> u64
+    ensures { result ≡ host_word id }
+{
+    (id as u64) * 0x1_0000_0000 + 0x6e
+}
+
+pub fn lower_extern(bytes: &[u8]) -> Result<(Vec<u8>, Vec<(&str, Vec<u8>, u8)>), Error>
+    ensures {
+        elim result [
+          | Ok pair ↦ (m : Model) × Decodes pair.0 m × ValidWithNames m
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let mut traps = Vec::new();
+    let (lowered, exports) = subtyping::reference_tests(bytes, true, &mut traps)?;
+    if !traps.is_empty() {
+        return Err(Error {
+            kind: Kind::Unsupported,
+            offset: 0,
+        });
+    }
+    Module::validate(&lowered)?;
+    Ok((lowered, exports))
+}
+
+pub fn lower_reference_calls(bytes: &[u8]) -> Result<(Vec<u8>, Vec<usize>), Error>
+    ensures {
+        elim result [
+          | Ok pair ↦ (m : Model) × Decodes pair.0 m × ValidWithNames m
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let mut sites = Vec::new();
+    let lowered = subtyping::lower_with_sites(bytes, &mut sites)?;
+    Module::validate(&lowered)?;
+    Ok((lowered, sites))
+}
+
+pub fn lower_null_results(bytes: &[u8]) -> Result<(Vec<u8>, Vec<(&str, u8)>), Error>
+    ensures {
+        elim result [
+          | Ok pair ↦ (m : Model) × Decodes pair.0 m × ValidWithNames m
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let (lowered, families) = subtyping::null_results(bytes)?;
+    Module::validate(&lowered)?;
+    Ok((lowered, families))
+}
+
+pub fn lower_i31(bytes: &[u8]) -> Result<(Vec<u8>, Vec<(&str, u8)>), Error>
+    ensures {
+        elim result [
+          | Ok pair ↦ (m : Model) × Decodes pair.0 m × ValidWithNames m
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let (lowered, families) = subtyping::i31_results(bytes, None)?;
+    Module::validate(&lowered)?;
+    Ok((lowered, families))
+}
+
+pub fn link_i31<'a>(
+    bytes: &'a [u8],
+    namespace: &str,
+    provider: &Module<'_>,
+) -> Result<(Vec<u8>, Vec<(&'a str, u8)>), Error>
+    ensures {
+        elim result [
+          | Ok pair ↦ (m : Model) × Decodes pair.0 m × ValidWithNames m
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let (lowered, families) = subtyping::i31_results(bytes, Some((namespace, provider)))?;
+    Module::validate(&lowered)?;
+    Ok((lowered, families))
+}
+
+pub fn link_globals(bytes: &[u8], namespace: &str, provider: &Module<'_>) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+          | Ok linked ↦ (m : Model) × Decodes linked m × ValidWithNames m
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let (slots, _) = global_bindings(bytes, namespace, provider)?;
+    let linked = merge_imports(bytes, &[(namespace, provider)], true, &slots)?;
+    Module::validate(&linked)?;
+    Ok(linked)
+}
+
+pub fn link_functions(
+    bytes: &[u8],
+    namespace: &str,
+    provider: &Module<'_>,
+) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+          | Ok linked ↦ (m : Model) × Decodes linked m × ValidWithNames m
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let linked = merge_imports(bytes, &[(namespace, provider)], false, &[])?;
+    Module::validate(&linked)?;
+    Ok(linked)
+}
+
+pub fn link_fresh(bytes: &[u8], namespace: &str, provider: &Module<'_>) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+          | Ok linked ↦ (m : Model) × Decodes linked m × ValidWithNames m
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    link_fresh_from(bytes, &[(namespace, provider)])
+}
+
+pub fn link_fresh_from(bytes: &[u8], providers: &[(&str, &Module<'_>)]) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+          | Ok linked ↦ (m : Model) × Decodes linked m × ValidWithNames m
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let linked = merge_imports(bytes, providers, true, &[])?;
+    Module::validate(&linked)?;
+    Ok(linked)
 }
 
 impl<'a> Module<'a> {
@@ -322,6 +3554,10 @@ impl<'a> Module<'a> {
         ensures {
             (index : ℕ) → result ≡ Some index
                 → Exported (map specs.export-of self.now.exports) name.now index
+        }
+        ensures complete {
+            (index : ℕ) → Exported (map specs.export-of self.now.exports) name.now index
+                → result ≡ Some index
         }
     {
         for export in &self.exports {
@@ -361,6 +3597,15 @@ impl<'a> Module<'a> {
         Some(self.bodies.get(index)?.locals.as_slice())
     }
 
+    pub fn memory_is_64(&self) -> bool
+        ensures { result ≡ specs.wide-memory self.now.memory }
+    {
+        match self.memory {
+            Some(limits) => limits.wide,
+            None => false,
+        }
+    }
+
     pub fn has_memory_maximum(&self, pages: usize) -> bool
         ensures {
             result ≡ true → (l : types.Limits) × (self.now.memory ≡ Some l)
@@ -394,7 +3639,7 @@ impl<'a> Module<'a> {
         ))
     }
 
-    pub fn code(&self, index: usize) -> Option<&[Instruction]>
+    pub fn code(&self, index: usize) -> Option<&[Instruction<'a>]>
         ensures {
             elim result [
               | Some found ↦ (body : types.Body) × (get_elem? self.now.bodies index ≡ Some body)
@@ -416,7 +3661,7 @@ impl<'a> Module<'a> {
                   × specs.Counted count parsed.data
                   × Decodes bytes.now (specs.model-of parsed)
                   × specs.Matches parsed (specs.model-of parsed)
-                  × Valid (specs.model-of parsed) × specs.Typed parsed
+                  × ValidWithNames (specs.model-of parsed) × specs.Typed parsed
               | Err _ ↦ ⊤
             ]
         }
@@ -441,13 +3686,18 @@ impl<'a> Module<'a> {
             types: Vec::new(),
             functions: Vec::new(),
             memory: None,
+            extra: Vec::new(),
             globals: Vec::new(),
             data: Vec::new(),
             exports: Vec::new(),
             bodies: Vec::new(),
+            declared: None,
+            tables: Vec::new(),
+            elements: Vec::new(),
+            initializer: None,
+            tags: Vec::new(),
         };
         let mut last = 0;
-        let mut data_count = None;
         while !input.bytes.is_empty() {
             let offset = input.offset();
             let id = input.byte()?;
@@ -457,9 +3707,11 @@ impl<'a> Module<'a> {
                 continue;
             }
             let order = match id {
-                12 => 10,
-                10 => 11,
-                11 => 12,
+                13 => 6,
+                6..=9 => id + 1,
+                12 => 11,
+                10 => 12,
+                11 => 13,
                 _ => id,
             };
             if order <= last {
@@ -470,20 +3722,62 @@ impl<'a> Module<'a> {
             }
             last = order;
             match id {
-                1 => module.read_types(&mut section)?,
+                1 => {
+                    let original = Reader {
+                        bytes: section.bytes,
+                        end: section.end,
+                    };
+                    if let Err(error) = module.read_types(&mut section) {
+                        if error.kind == Kind::Unsupported {
+                            subtyping::check(original, input)?;
+                        }
+                        return Err(error);
+                    }
+                }
                 3 => module.read_functions(&mut section)?,
+                4 => {
+                    let original = Reader {
+                        bytes: section.bytes,
+                        end: section.end,
+                    };
+                    if let Err(error) = module.read_tables(&mut section) {
+                        if error.kind == Kind::Unsupported {
+                            subtyping::check_tables(original, input, &module)?;
+                        }
+                        return Err(error);
+                    }
+                }
                 5 => module.read_memory(&mut section)?,
-                6 => module.read_globals(&mut section)?,
+                6 => {
+                    let original = Reader {
+                        bytes: section.bytes,
+                        end: section.end,
+                    };
+                    if let Err(error) = module.read_globals(&mut section) {
+                        if error.kind == Kind::Unsupported {
+                            subtyping::check_globals(original, &module.functions, &module.types)?;
+                        }
+                        return Err(error);
+                    }
+                }
                 7 => module.read_exports(&mut section)?,
-                12 => data_count = Some(section.count(MAX_ENTRIES)?),
+                8 => module.read_start(&mut section)?,
+                9 => module.read_elements(&mut section)?,
+                12 => module.declared = Some(section.count(MAX_ENTRIES)?),
                 10 => module.read_code(&mut section)?,
                 11 => module.read_data(&mut section)?,
-                2 | 4 | 8 | 9 | 13 => {
-                    return Err(Error {
-                        kind: Kind::Unsupported,
-                        offset,
-                    });
+                2 => {
+                    let count = section.index()?;
+                    if count != 0 {
+                        module.check_imports(&mut section, count)?;
+                        module.check_consumer(&mut input)?;
+                        return Err(Error {
+                            kind: Kind::Unsupported,
+                            offset,
+                        });
+                    }
                 }
+                13 => module.read_tags(&mut section)?,
                 _ => return Err(Error {
                     kind: Kind::Malformed,
                     offset,
@@ -494,7 +3788,7 @@ impl<'a> Module<'a> {
         if module.functions.len() != module.bodies.len() {
             return Err(input.error(Kind::Malformed));
         }
-        if let Some(count) = data_count {
+        if let Some(count) = module.declared {
             if count != module.data.len() {
                 return Err(input.error(Kind::Malformed));
             }
@@ -502,35 +3796,141 @@ impl<'a> Module<'a> {
         Ok(module)
     }
 
-    fn read_types(&mut self, section: &mut Reader<'a>) -> Result<(), Error>
+    fn check_composite(
+        section: &mut Reader<'a>,
+        form: u8,
+        start: usize,
+        type_count: usize,
+    ) -> Result<(), Error> {
+        let fields = match form {
+            0x5e => 1,
+            0x5f => section.count(MAX_ENTRIES)?,
+            _ => return Err(Error {
+                kind: Kind::Malformed,
+                offset: start,
+            }),
+        };
+        for _ in 0..fields {
+            if matches!(section.bytes.first(), Some(&0x78) | Some(&0x77)) {
+                section.byte()?;
+            } else {
+                section.check_heap_index(type_count)?;
+                section.value_type()?;
+            }
+            let offset = section.offset();
+            if section.byte()? > 1 {
+                return Err(Error {
+                    kind: Kind::Malformed,
+                    offset,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn final_function(section: &mut Reader<'a>, type_count: usize) -> Result<(), Error>
         ensures {
+            elim result [
+              | Ok _ ↦ FinalFunction section.old.bytes.now section.new.bytes.now
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let start = section.offset();
+        let form = section.byte()?;
+        if form == 0x60 {
+            return Ok(());
+        }
+        if form == 0x4f || form == 0x50 {
+            let parents = section.index()?;
+            if form == 0x50 || parents != 0 {
+                return Err(Error {
+                    kind: Kind::Unsupported,
+                    offset: start,
+                });
+            }
+            let offset = section.offset();
+            let composite = section.byte()?;
+            if composite == 0x60 {
+                return Ok(());
+            }
+            Self::check_composite(section, composite, offset, type_count)?;
+        } else {
+            Self::check_composite(section, form, start, type_count)?;
+        }
+        Err(Error {
+            kind: Kind::Unsupported,
+            offset: start,
+        })
+    }
+
+    fn function_prefix(section: &mut Reader<'a>, type_count: usize) -> Result<(), Error>
+        ensures {
+            elim result [
+              | Ok _ ↦ FunctionPrefix section.old.bytes.now section.new.bytes.now
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let start = section.offset();
+        let bytes = section.bytes;
+        let prefix = section.byte()?;
+        if prefix != 0x4e {
+            section.bytes = bytes;
+            Self::final_function(section, type_count)?;
+            return Ok(());
+        }
+        let members = section.index()?;
+        if members != 1 {
+            return Err(Error {
+                kind: Kind::Unsupported,
+                offset: start,
+            });
+        }
+        Self::final_function(section, type_count)?;
+        Ok(())
+    }
+
+    fn read_types(&mut self, section: &mut Reader<'a>) -> Result<(), Error>
+        ensures unique {
+            elim result [
+              | Ok _ ↦ (ys : List ModelSignature) (tail : List ℕ)
+                  → Vector FunctionType section.old.bytes.now ys tail
+                  → (map specs.signature self.new.types ≡ map specs.signature self.old.types ++ ys)
+                    × (section.new.bytes.now ≡ tail)
+              | Err _ ↦ ⊤
+            ]
+        }
+        ensures decoded {
             elim result [
               | Ok _ ↦ (xs : List types.Signature)
                   × Vector specs.TypeEntry section.old.bytes.now xs section.new.bytes.now
                   × (self.new.types ≡ self.old.types ++ xs)
                   × (self.new.functions ≡ self.old.functions) × (self.new.memory ≡ self.old.memory) × (self.new.globals ≡ self.old.globals)
                   × (self.new.data ≡ self.old.data) × (self.new.exports ≡ self.old.exports) × (self.new.bodies ≡ self.old.bodies)
+                  × (self.new.declared ≡ self.old.declared) × (self.new.tables ≡ self.old.tables)
+                  × (self.new.elements ≡ self.old.elements)
+                  × (self.new.extra ≡ self.old.extra)
+                  × (self.new.initializer ≡ self.old.initializer)
+                  × (self.new.tags ≡ self.old.tags)
               | Err _ ↦ ⊤
             ]
         }
     {
         let count = section.count(MAX_ENTRIES)?;
         for entry in 0..count {
-            let start = section.offset();
-            if section.byte()? != 0x60 {
-                return Err(Error {
-                    kind: Kind::Unsupported,
-                    offset: start,
-                });
-            }
+            let type_count = entry + 1;
+            Self::function_prefix(section, type_count)?;
             let mut parameters = Vec::new();
             let inputs = section.count(MAX_PARAMETERS)?;
             for input in 0..inputs {
+                section.check_heap_index(type_count)?;
                 parameters.push(section.value_type()?);
             }
             let mut results = Vec::new();
             let outputs = section.count(MAX_PARAMETERS)?;
             for output in 0..outputs {
+                section.check_heap_index(type_count)?;
                 results.push(section.value_type()?);
             }
             self.types.push(Signature {
@@ -548,6 +3948,11 @@ impl<'a> Module<'a> {
                   × (self.new.functions ≡ self.old.functions ++ xs)
                   × (self.new.types ≡ self.old.types) × (self.new.memory ≡ self.old.memory) × (self.new.globals ≡ self.old.globals)
                   × (self.new.data ≡ self.old.data) × (self.new.exports ≡ self.old.exports) × (self.new.bodies ≡ self.old.bodies)
+                  × (self.new.declared ≡ self.old.declared) × (self.new.tables ≡ self.old.tables)
+                  × (self.new.elements ≡ self.old.elements)
+                  × (self.new.extra ≡ self.old.extra)
+                  × (self.new.initializer ≡ self.old.initializer)
+                  × (self.new.tags ≡ self.old.tags)
               | Err _ ↦ ⊤
             ]
         }
@@ -567,47 +3972,322 @@ impl<'a> Module<'a> {
         Ok(())
     }
 
+    fn read_tables(&mut self, section: &mut Reader<'a>) -> Result<(), Error>
+        ensures {
+            elim result [
+              | Ok _ ↦ (xs : List types.Table-Type)
+                  × Vector (specs.TableItem (length self.old.functions)) section.old.bytes.now xs section.new.bytes.now
+                  × (self.new.tables ≡ self.old.tables ++ xs)
+                  × (self.new.types ≡ self.old.types) × (self.new.functions ≡ self.old.functions) × (self.new.memory ≡ self.old.memory)
+                  × (self.new.globals ≡ self.old.globals) × (self.new.data ≡ self.old.data) × (self.new.exports ≡ self.old.exports)
+                  × (self.new.bodies ≡ self.old.bodies) × (self.new.declared ≡ self.old.declared)
+                  × (self.new.elements ≡ self.old.elements)
+                  × (self.new.extra ≡ self.old.extra)
+                  × (self.new.initializer ≡ self.old.initializer)
+                  × (self.new.tags ≡ self.old.tags)
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let count = section.count(MAX_ENTRIES)?;
+        for entry in 0..count {
+            let table = section.table_declaration(
+                self.types.len(),
+                self.functions.len(),
+                &self.globals,
+            )?;
+            self.tables.push(table);
+        }
+        Ok(())
+    }
+
     fn read_memory(&mut self, section: &mut Reader<'a>) -> Result<(), Error>
         ensures {
             elim result [
-              | Ok _ ↦ ((Unsigned 5 section.old.bytes.now 0 section.new.bytes.now
-                    × (self.new.memory ≡ self.old.memory))
-                  ⊎ ((limits : types.Limits)
-                    × specs.OneMemory section.old.bytes.now limits section.new.bytes.now
-                    × (self.new.memory ≡ Some limits)))
+              | Ok _ ↦ specs.MemoryVector section.old.bytes.now self.old self.new section.new.bytes.now
                   × (self.new.types ≡ self.old.types) × (self.new.functions ≡ self.old.functions)
                   × (self.new.globals ≡ self.old.globals) × (self.new.data ≡ self.old.data)
                   × (self.new.exports ≡ self.old.exports) × (self.new.bodies ≡ self.old.bodies)
+                  × (self.new.declared ≡ self.old.declared) × (self.new.tables ≡ self.old.tables)
+                  × (self.new.elements ≡ self.old.elements)
+                  × (self.new.initializer ≡ self.old.initializer)
+                  × (self.new.tags ≡ self.old.tags)
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let count = section.count(MAX_ENTRIES)?;
+        if count == 0 {
+            return Ok(());
+        }
+        let first = Self::memory_entry(section)?;
+        self.memory = Some(first);
+        for entry in 1..count {
+            let limits = Self::memory_entry(section)?;
+            self.extra.push(limits);
+        }
+        Ok(())
+    }
+
+    fn check_imports(&mut self, section: &mut Reader<'a>, count: usize) -> Result<(), Error> {
+        if count > MAX_ENTRIES {
+            return Err(section.error(Kind::Limit));
+        }
+        let mut bad_type = None;
+        for _ in 0..count {
+            section.name()?;
+            section.name()?;
+            let offset = section.offset();
+            match section.byte()? {
+                0 => {
+                    let offset = section.offset();
+                    let index = section.index()?;
+                    if index >= self.types.len() && bad_type.is_none() {
+                        bad_type = Some(offset);
+                    }
+                    self.functions.push(index);
+                }
+                1 => self.tables.push(section.table(self.types.len())?),
+                2 => {
+                    let limits = Self::memory_entry(section)?;
+                    if self.memory.is_none() {
+                        self.memory = Some(limits);
+                    } else {
+                        self.extra.push(limits);
+                    }
+                }
+                3 => {
+                    section.check_heap_index(self.types.len())?;
+                    let ty = section.value_type()?;
+                    let offset = section.offset();
+                    let flag = section.byte()?;
+                    if flag > 1 {
+                        return Err(Error {
+                            kind: Kind::Malformed,
+                            offset,
+                        });
+                    }
+                    self.globals.push(Global {
+                        mutable: flag == 1,
+                        ty,
+                        bits: 0,
+                    });
+                }
+                4 => {
+                    let offset = section.offset();
+                    if section.byte()? != 0 {
+                        return Err(Error {
+                            kind: Kind::Malformed,
+                            offset,
+                        });
+                    }
+                    let offset = section.offset();
+                    let index = section.index()?;
+                    let valid = match self.types.get(index) {
+                        Some(sig) => sig.results.is_empty(),
+                        None => false,
+                    };
+                    if !valid && bad_type.is_none() {
+                        bad_type = Some(offset);
+                    }
+                    self.tags.push(index);
+                }
+                _ => return Err(Error {
+                    kind: Kind::Malformed,
+                    offset,
+                }),
+            }
+        }
+        section.finish()?;
+        if let Some(offset) = bad_type {
+            return Err(Error {
+                kind: Kind::Invalid,
+                offset,
+            });
+        }
+        Ok(())
+    }
+
+    fn check_consumer(&mut self, input: &mut Reader<'a>) -> Result<(), Error> {
+        let imported = self.functions.len();
+        let mut last = 2;
+        while !input.bytes.is_empty() {
+            let offset = input.offset();
+            let id = input.byte()?;
+            let mut section = input.window()?;
+            if id == 0 {
+                section.name()?;
+                continue;
+            }
+            let order = match id {
+                13 => 6,
+                6..=9 => id + 1,
+                12 => 11,
+                10 => 12,
+                11 => 13,
+                _ => id,
+            };
+            if order <= last {
+                return Err(Error {
+                    kind: Kind::Malformed,
+                    offset,
+                });
+            }
+            last = order;
+            match id {
+                3 => self.read_functions(&mut section)?,
+                4 => self.read_tables(&mut section)?,
+                5 => {
+                    let count = section.count(MAX_ENTRIES)?;
+                    for _ in 0..count {
+                        let limits = Self::memory_entry(&mut section)?;
+                        if self.memory.is_none() {
+                            self.memory = Some(limits);
+                        } else {
+                            self.extra.push(limits);
+                        }
+                    }
+                }
+                6 => self.read_globals(&mut section)?,
+                7 => self.read_exports(&mut section)?,
+                8 => self.read_start(&mut section)?,
+                9 => self.read_elements(&mut section)?,
+                12 => self.declared = Some(section.count(MAX_ENTRIES)?),
+                10 => {
+                    let count = section.count(MAX_ENTRIES)?;
+                    if self.functions.len().checked_sub(imported) != Some(count) {
+                        return Err(section.error(Kind::Malformed));
+                    }
+                    let mut remaining = MAX_MODULE_LOCALS;
+                    for index in imported..self.functions.len() {
+                        let mut body = section.window()?;
+                        let checked = validate::body(
+                            self,
+                            index,
+                            &mut body,
+                            remaining.min(MAX_LOCALS),
+                        )?;
+                        body.finish()?;
+                        remaining = remaining.saturating_sub(checked.locals.len());
+                        self.bodies.push(checked);
+                    }
+                }
+                11 => self.read_data(&mut section)?,
+                13 => self.read_tags(&mut section)?,
+                _ => return Err(Error {
+                    kind: Kind::Malformed,
+                    offset,
+                }),
+            }
+            section.finish()?;
+        }
+        if self.functions.len().checked_sub(imported) != Some(self.bodies.len()) {
+            return Err(input.error(Kind::Malformed));
+        }
+        if let Some(count) = self.declared {
+            if count != self.data.len() {
+                return Err(input.error(Kind::Malformed));
+            }
+        }
+        Ok(())
+    }
+
+    fn memory_entry(section: &mut Reader<'a>) -> Result<Limits, Error>
+        ensures {
+            elim result [
+              | Ok limits ↦ specs.MemoryItem section.old.bytes.now limits section.new.bytes.now
               | Err _ ↦ ⊤
             ]
         }
     {
         let offset = section.offset();
-        match section.index()? {
-            0 => return Ok(()),
-            1 => {}
-            _ => return Err(Error {
-                kind: Kind::Unsupported,
-                offset,
-            }),
-        }
-        let offset = section.offset();
         let flags = section.byte()?;
         if flags > 1 {
-            return Err(Error {
-                kind: Kind::Unsupported,
-                offset,
+            if flags < 4 || flags > 5 {
+                return Err(Error {
+                    kind: if flags < 8 {
+                        Kind::Unsupported
+                    } else {
+                        Kind::Malformed
+                    },
+                    offset,
+                });
+            }
+            let low = section.unsigned64()?;
+            let high = if flags == 5 {
+                section.unsigned64()?
+            } else {
+                281474976710656
+            };
+            if low > high || high > 281474976710656 {
+                return Err(Error {
+                    kind: Kind::Invalid,
+                    offset,
+                });
+            }
+            return Ok(Limits {
+                minimum: low as usize,
+                maximum: high as usize,
+                wide: true,
+                bounded: flags == 5,
             });
         }
-        let minimum = section.index()?;
-        let maximum = if flags == 1 { section.index()? } else { 65536 };
+        let minimum = section.unsigned64()?;
+        let maximum = if flags == 1 {
+            section.unsigned64()?
+        } else {
+            65536
+        };
         if minimum > maximum || maximum > 65536 {
             return Err(Error {
                 kind: Kind::Invalid,
                 offset,
             });
         }
-        self.memory = Some(Limits { minimum, maximum });
+        Ok(Limits {
+            minimum: minimum as usize,
+            maximum: maximum as usize,
+            wide: false,
+            bounded: flags == 1,
+        })
+    }
+
+    fn read_tags(&mut self, section: &mut Reader<'a>) -> Result<(), Error>
+        ensures {
+            elim result [
+              | Ok _ ↦ (xs : List ℕ)
+                  × Vector (TagEntry (map specs.signature self.old.types)) section.old.bytes.now xs section.new.bytes.now
+                  × (self.new.tags ≡ self.old.tags ++ xs)
+                  × specs.tags-only self.old self.new
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let count = section.count(MAX_ENTRIES)?;
+        for entry in 0..count {
+            let offset = section.offset();
+            if section.byte()? != 0 {
+                return Err(Error {
+                    kind: Kind::Malformed,
+                    offset,
+                });
+            }
+            let offset = section.offset();
+            let index = section.index()?;
+            let Some(sig) = self.types.get(index) else {
+                return Err(Error {
+                    kind: Kind::Invalid,
+                    offset,
+                });
+            };
+            if sig.results.len() != 0 {
+                return Err(Error {
+                    kind: Kind::Invalid,
+                    offset,
+                });
+            }
+            self.tags.push(index);
+        }
         Ok(())
     }
 
@@ -615,16 +4295,22 @@ impl<'a> Module<'a> {
         ensures {
             elim result [
               | Ok _ ↦ (xs : List types.Global-Type)
-                  × Vector specs.GlobalItem section.old.bytes.now xs section.new.bytes.now
+                  × specs.GlobalVector (length self.old.functions) self.old.globals section.old.bytes.now xs section.new.bytes.now
                   × (self.new.globals ≡ self.old.globals ++ xs)
                   × (self.new.types ≡ self.old.types) × (self.new.functions ≡ self.old.functions) × (self.new.memory ≡ self.old.memory)
                   × (self.new.data ≡ self.old.data) × (self.new.exports ≡ self.old.exports) × (self.new.bodies ≡ self.old.bodies)
+                  × (self.new.declared ≡ self.old.declared) × (self.new.tables ≡ self.old.tables)
+                  × (self.new.elements ≡ self.old.elements)
+                  × (self.new.extra ≡ self.old.extra)
+                  × (self.new.initializer ≡ self.old.initializer)
+                  × (self.new.tags ≡ self.old.tags)
               | Err _ ↦ ⊤
             ]
         }
     {
         let count = section.count(MAX_ENTRIES)?;
         for entry in 0..count {
+            section.check_heap_index(self.types.len())?;
             let ty = section.value_type()?;
             let offset = section.offset();
             let mutable = match section.byte()? {
@@ -635,8 +4321,80 @@ impl<'a> Module<'a> {
                     offset,
                 }),
             };
-            let bits = section.initializer(ty)?;
+            let bits = section.global_init(ty, &self.globals)?;
+            let functions = self.functions.len() as u128;
+            if ty == ValueType::FuncRef && bits > functions {
+                return Err(Error {
+                    kind: Kind::Invalid,
+                    offset,
+                });
+            }
             self.globals.push(Global { mutable, ty, bits });
+        }
+        Ok(())
+    }
+
+    fn read_start(&mut self, section: &mut Reader<'a>) -> Result<(), Error>
+        ensures {
+            elim result [
+              | Ok _ ↦ (i t : ℕ) × Unsigned 5 section.old.bytes.now i section.new.bytes.now
+                  × (get_elem? self.old.functions i ≡ Some t)
+                  × (get_elem? (map specs.signature self.old.types) t ≡ Some specs.no-signature)
+                  × specs.Started self.old self.new i
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let offset = section.offset();
+        let index = section.index()?;
+        let Some(actual) = self.signature(index) else {
+            return Err(Error {
+                kind: Kind::Invalid,
+                offset,
+            });
+        };
+        if actual.parameters.len() != 0 {
+            return Err(Error {
+                kind: Kind::Invalid,
+                offset,
+            });
+        }
+        if actual.results.len() != 0 {
+            return Err(Error {
+                kind: Kind::Invalid,
+                offset,
+            });
+        }
+        self.initializer = Some(index);
+        Ok(())
+    }
+
+    fn read_elements(&mut self, section: &mut Reader<'a>) -> Result<(), Error>
+        ensures {
+            elim result [
+              | Ok _ ↦ (xs : List types.Element)
+                  × Vector (ElementEntry (length self.old.functions) (map specs.table-of self.old.tables) (map specs.global-of self.old.globals))
+                      section.old.bytes.now (map specs.element-of xs) section.new.bytes.now
+                  × (self.new.elements ≡ self.old.elements ++ xs)
+                  × (self.new.types ≡ self.old.types) × (self.new.functions ≡ self.old.functions) × (self.new.memory ≡ self.old.memory)
+                  × (self.new.globals ≡ self.old.globals) × (self.new.data ≡ self.old.data) × (self.new.exports ≡ self.old.exports)
+                  × (self.new.bodies ≡ self.old.bodies) × (self.new.declared ≡ self.old.declared) × (self.new.tables ≡ self.old.tables)
+                  × (self.new.extra ≡ self.old.extra)
+                  × (self.new.initializer ≡ self.old.initializer)
+                  × (self.new.tags ≡ self.old.tags)
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let count = section.count(MAX_ENTRIES)?;
+        for entry in 0..count {
+            let element = section.element(
+                self.functions.len(),
+                self.tables.as_slice(),
+                self.globals.as_slice(),
+                self.types.len(),
+            )?;
+            self.elements.push(element);
         }
         Ok(())
     }
@@ -645,11 +4403,17 @@ impl<'a> Module<'a> {
         ensures {
             elim result [
               | Ok _ ↦ (xs : List types.Segment)
-                  × Vector specs.DataItem section.old.bytes.now xs section.new.bytes.now
-                  × ((xs ≡ []) ⊎ (specs.has-memory self.old.memory ≡ true))
+                  × Vector (specs.DataItem (specs.wide-memory self.old.memory) (specs.widths self.old.extra) self.old.globals)
+                      section.old.bytes.now xs section.new.bytes.now
+                  × ((only_passive (map specs.segment-of xs) ≡ true) ⊎ (specs.has-memory self.old.memory ≡ true))
                   × (self.new.data ≡ self.old.data ++ xs)
                   × (self.new.types ≡ self.old.types) × (self.new.functions ≡ self.old.functions) × (self.new.memory ≡ self.old.memory)
                   × (self.new.globals ≡ self.old.globals) × (self.new.exports ≡ self.old.exports) × (self.new.bodies ≡ self.old.bodies)
+                  × (self.new.declared ≡ self.old.declared) × (self.new.tables ≡ self.old.tables)
+                  × (self.new.elements ≡ self.old.elements)
+                  × (self.new.extra ≡ self.old.extra)
+                  × (self.new.initializer ≡ self.old.initializer)
+                  × (self.new.tags ≡ self.old.tags)
               | Err _ ↦ ⊤
             ]
         }
@@ -657,27 +4421,50 @@ impl<'a> Module<'a> {
         let count = section.count(MAX_ENTRIES)?;
         for entry in 0..count {
             let offset = section.offset();
-            match section.index()? {
-                0 => {}
-                1 => return Err(Error {
-                    kind: Kind::Unsupported,
-                    offset,
-                }),
-                2 => section.memory_index()?,
+            let mode = section.index()?;
+            if mode == 1 {
+                let payload = section.window()?.bytes;
+                self.data.push(Segment {
+                    idx: 0,
+                    address: None,
+                    bytes: payload,
+                });
+                continue;
+            }
+            let idx = match mode {
+                0 => 0,
+                2 => section.index()?,
                 _ => return Err(Error {
                     kind: Kind::Malformed,
                     offset,
                 }),
-            }
-            if self.memory.is_none() {
+            };
+            let Some(limits) = self.memory else {
                 return Err(Error {
                     kind: Kind::Invalid,
                     offset,
                 });
-            }
-            let address = (section.initializer(ValueType::I32)? % (1u64 << 32)) as u32;
+            };
+            let wide = if idx == 0 {
+                limits.wide
+            } else {
+                if idx > self.extra.len() {
+                    return Err(Error {
+                        kind: Kind::Invalid,
+                        offset,
+                    });
+                }
+                self.extra[idx - 1].wide
+            };
+            let ty = if wide { ValueType::I64 } else { ValueType::I32 };
+            let modulus = if wide { 1u128 << 64 } else { 1u128 << 32 };
+            let address = (section.global_init(ty, &self.globals)? % modulus) as u64;
             let bytes = section.window()?.bytes;
-            self.data.push(Segment { address, bytes });
+            self.data.push(Segment {
+                idx,
+                address: Some(address),
+                bytes,
+            });
         }
         Ok(())
     }
@@ -689,8 +4476,15 @@ impl<'a> Module<'a> {
                   × Vector specs.ExportItem section.old.bytes.now xs section.new.bytes.now
                   × (specs.targets-in self.old xs ≡ true)
                   × (self.new.exports ≡ self.old.exports ++ xs)
+                  × (CoreDistinctNames (map specs.export-of self.old.exports)
+                      → CoreDistinctNames (map specs.export-of self.new.exports))
                   × (self.new.types ≡ self.old.types) × (self.new.functions ≡ self.old.functions) × (self.new.memory ≡ self.old.memory)
                   × (self.new.globals ≡ self.old.globals) × (self.new.data ≡ self.old.data) × (self.new.bodies ≡ self.old.bodies)
+                  × (self.new.declared ≡ self.old.declared) × (self.new.tables ≡ self.old.tables)
+                  × (self.new.elements ≡ self.old.elements)
+                  × (self.new.extra ≡ self.old.extra)
+                  × (self.new.initializer ≡ self.old.initializer)
+                  × (self.new.tags ≡ self.old.tags)
               | Err _ ↦ ⊤
             ]
         }
@@ -709,9 +4503,9 @@ impl<'a> Module<'a> {
             }
             let offset = section.offset();
             let tag = section.byte()?;
-            if tag == 1 || tag > 3 {
+            if tag > 4 {
                 return Err(Error {
-                    kind: Kind::Unsupported,
+                    kind: Kind::Malformed,
                     offset,
                 });
             }
@@ -719,8 +4513,11 @@ impl<'a> Module<'a> {
             let index = section.index()?;
             let target = match tag {
                 0 if index < self.functions.len() => Target::Function(index),
+                1 if index < self.tables.len() => Target::Table(index),
                 2 if index == 0 && self.memory.is_some() => Target::Memory,
                 3 if index < self.globals.len() => Target::Global(index),
+                2 if index > 0 && index <= self.extra.len() => Target::ExtraMemory(index - 1),
+                4 if index < self.tags.len() => Target::Tag(index),
                 _ => return Err(Error {
                     kind: Kind::Invalid,
                     offset,
@@ -737,12 +4534,17 @@ impl<'a> Module<'a> {
               | Ok _ ↦ (xs : List types.Body)
                   × Vector
                       (specs.CodeItem self.old.types self.old.functions self.old.globals
-                          self.old.memory)
+                          self.old.memory self.old.extra self.old.declared self.old.tables self.old.elements self.old.exports self.old.tags)
                       section.old.bytes.now xs section.new.bytes.now
                   × (map (λ item. item.ty) xs ≡ self.old.functions)
                   × (self.new.bodies ≡ self.old.bodies ++ xs)
                   × (self.new.types ≡ self.old.types) × (self.new.functions ≡ self.old.functions) × (self.new.memory ≡ self.old.memory)
                   × (self.new.globals ≡ self.old.globals) × (self.new.data ≡ self.old.data) × (self.new.exports ≡ self.old.exports)
+                  × (self.new.declared ≡ self.old.declared) × (self.new.tables ≡ self.old.tables)
+                  × (self.new.elements ≡ self.old.elements)
+                  × (self.new.extra ≡ self.old.extra)
+                  × (self.new.initializer ≡ self.old.initializer)
+                  × (self.new.tags ≡ self.old.tags)
               | Err _ ↦ ⊤
             ]
         }

@@ -1,12 +1,12 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from native.Bool use ltb
-from native.List use drop
+from native.List use drop, length
 from std.Bool use cond
 from std.List use List, [], ◌∷◌
-from std.Path use refl, ◌≡◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
 
 pub data Unsigned : ℕ → List ℕ → ℕ → List ℕ → Type 0 where
   terminal : {left byte : ℕ} {rest : List ℕ}
@@ -20,6 +20,26 @@ pub data Unsigned : ℕ → List ℕ → ℕ → List ℕ → Type 0 where
       → byte < 256
       → Unsigned (left - 1) tail high rest
       → Unsigned left (byte ∷ tail) (high * 128 + (byte - 128)) rest
+
+pub data BlockIndex : ℕ → List ℕ → ℕ → List ℕ → Type 0 where
+  index-terminal : {left byte : ℕ} {rest : List ℕ}
+      → 0 < left
+      → byte < 64
+      → (left ≡ 1 → byte < 16)
+      → BlockIndex left (byte ∷ rest) byte rest
+  index-continued : {left byte high : ℕ} {tail rest : List ℕ}
+      → 1 < left
+      → 127 < byte
+      → byte < 256
+      → BlockIndex (left - 1) tail high rest
+      → BlockIndex left (byte ∷ tail) (high * 128 + (byte - 128)) rest
+
+pub index-unsigned : {left idx : ℕ} {bytes rest : List ℕ}
+    → BlockIndex left bytes idx rest
+    → Unsigned left bytes idx rest
+index-unsigned (index-terminal room small last) = terminal room omega last
+index-unsigned (index-continued {high} room above below inner) =
+    continued {high = high} room above below (index-unsigned inner)
 
 unfoldable pub width : List ℕ → ℕ
 width [] = 0
@@ -57,6 +77,21 @@ pub data Signed32 : ℕ → List ℕ → ℕ → List ℕ → Type 0 where
       → Signed32 (left - 1) tail high rest
       → Signed32 left (byte ∷ tail) ((high * 128 + (byte - 128)) % 4294967296) rest
 
+pub bounded-signed32 :
+    {left value : ℕ} {input rest : List ℕ} → Signed32 left input value rest → width input ≤ left
+unfolding width
+bounded-signed32 (positive room final _) = grind
+bounded-signed32 (negative room _ below _) = grind
+bounded-signed32 (more room continuation _ inner) = grind (bounded-signed32 inner)
+
+pub suffix-signed32 : {left value : ℕ} {input rest : List ℕ}
+    → Signed32 left input value rest
+    → drop (width input) input ≡ rest
+unfolding width
+suffix-signed32 (positive _ final _) = grind
+suffix-signed32 (negative _ _ below _) = grind
+suffix-signed32 (more _ continuation _ inner) = grind (suffix-signed32 inner)
+
 pub data Unsigned64 : ℕ → List ℕ → ℕ → List ℕ → Type 0 where
   terminal64 : {left byte : ℕ} {rest : List ℕ}
       → 0 < left
@@ -69,6 +104,19 @@ pub data Unsigned64 : ℕ → List ℕ → ℕ → List ℕ → Type 0 where
       → byte < 256
       → Unsigned64 (left - 1) tail high rest
       → Unsigned64 left (byte ∷ tail) ((high * 128 + (byte - 128)) % 18446744073709551616) rest
+
+pub bounded-unsigned64 :
+    {left value : ℕ} {input rest : List ℕ} → Unsigned64 left input value rest → width input ≤ left
+unfolding width
+bounded-unsigned64 (terminal64 room final _) = grind
+bounded-unsigned64 (continued64 room continuation _ inner) = grind (bounded-unsigned64 inner)
+
+pub suffix-unsigned64 : {left value : ℕ} {input rest : List ℕ}
+    → Unsigned64 left input value rest
+    → drop (width input) input ≡ rest
+unfolding width
+suffix-unsigned64 (terminal64 _ final _) = grind
+suffix-unsigned64 (continued64 _ continuation _ inner) = grind (suffix-unsigned64 inner)
 
 pub data Signed64 : ℕ → List ℕ → ℕ → List ℕ → Type 0 where
   positive64 : {left byte : ℕ} {rest : List ℕ}
@@ -88,6 +136,21 @@ pub data Signed64 : ℕ → List ℕ → ℕ → List ℕ → Type 0 where
       → byte < 256
       → Signed64 (left - 1) tail high rest
       → Signed64 left (byte ∷ tail) ((high * 128 + (byte - 128)) % 18446744073709551616) rest
+
+pub bounded-signed64 :
+    {left value : ℕ} {input rest : List ℕ} → Signed64 left input value rest → width input ≤ left
+unfolding width
+bounded-signed64 (positive64 room final _) = grind
+bounded-signed64 (negative64 room _ below _) = grind
+bounded-signed64 (more64 room continuation _ inner) = grind (bounded-signed64 inner)
+
+pub suffix-signed64 : {left value : ℕ} {input rest : List ℕ}
+    → Signed64 left input value rest
+    → drop (width input) input ≡ rest
+unfolding width
+suffix-signed64 (positive64 _ final _) = grind
+suffix-signed64 (negative64 _ _ below _) = grind
+suffix-signed64 (more64 _ continuation _ inner) = grind (suffix-signed64 inner)
 
 abbrev pub cap : ℕ → ℕ
 cap zero = 0
@@ -125,5 +188,148 @@ peel (terminal _ final _) above _ = absurd omega
 peel {left} (continued {high} room _ _ inner) _ small =
     (high, inner, omega (capped inner, cap-four (left - 1) omega))
 
+pub peel-index : {left byte value : ℕ} {tail rest : List ℕ}
+    → BlockIndex left (byte ∷ tail) value rest
+    → 127 < byte
+    → left ≤ 5
+    → (high : ℕ) × BlockIndex (left - 1) tail high rest × (high < 33554432)
+peel-index (index-terminal _ final _) above _ = absurd omega
+peel-index {left} (index-continued {high} room _ _ inner) _ small =
+    (high, inner, omega (capped (index-unsigned inner), cap-four (left - 1) omega))
+
 pub byte : {b : ℕ} {rest : List ℕ} → b < 128 → Unsigned 5 (b ∷ rest) b rest
 byte small = terminal omega small λ last. absurd omega
+
+pub unsigned-rest :
+    {l k v w : ℕ} {input r s : List ℕ} → Unsigned l input v r → Unsigned k input w s → r ≡ s
+unsigned-rest a b = sym (suffix a) ∙ suffix b
+
+pub unsigned-value :
+    {l k v w : ℕ} {input r s : List ℕ} → Unsigned l input v r → Unsigned k input w s → v ≡ w
+unsigned-value (terminal _ _ _) (terminal _ _ _) = refl
+unsigned-value (terminal _ x _) (continued _ y _ _) = absurd (omega (x, y))
+unsigned-value (continued _ y _ _) (terminal _ x _) = absurd (omega (x, y))
+unsigned-value (continued _ _ _ a) (continued _ _ _ b) = rw (unsigned-value a b) refl
+
+pub data TableLabels : List ℕ → List ℕ → ℕ → List ℕ → Type 0 where
+  fallback : {bytes rest : List ℕ} {d : ℕ} → Unsigned 5 bytes d rest → TableLabels bytes [] d rest
+  entry : {bytes tail targets rest : List ℕ} {i d : ℕ}
+      → Unsigned 5 bytes i tail
+      → TableLabels tail targets d rest
+      → TableLabels bytes (i ∷ targets) d rest
+
+pub data BrTable : List ℕ → List ℕ → ℕ → List ℕ → Type 0 where
+  table : {bytes tail targets rest : List ℕ} {d : ℕ}
+      → Unsigned 5 bytes (length targets) tail
+      → TableLabels tail targets d rest
+      → BrTable bytes targets d rest
+
+labels-unique : {a b xs ys r s : List ℕ} {d e : ℕ}
+    → TableLabels a xs d r
+    → TableLabels b ys e s
+    → a ≡ b
+    → length xs ≡ length ys
+    → (xs ≡ ys) × (d ≡ e) × (r ≡ s)
+labels-unique (fallback u) (fallback v) p _ =
+    let w = rw p at u in (refl, unsigned-value w v, unsigned-rest w v)
+labels-unique (fallback _) (entry _ _) _ n = absurd omega
+labels-unique (entry _ _) (fallback _) _ n = absurd omega
+labels-unique (entry u us) (entry v vs) p n =
+    let w = rw p at u in
+    let ih = labels-unique us vs (unsigned-rest w v) omega in
+    (rw (unsigned-value w v, ih.0) refl, ih.1, ih.2)
+
+pub table-unique : {bytes xs ys r s : List ℕ} {d e : ℕ}
+    → BrTable bytes xs d r
+    → BrTable bytes ys e s
+    → (xs ≡ ys) × (d ≡ e) × (r ≡ s)
+table-unique (table u us) (table v vs) =
+    labels-unique us vs (unsigned-rest u v) (unsigned-value u v)
+
+pub signed32-rest :
+    {l k v w : ℕ} {input r s : List ℕ} → Signed32 l input v r → Signed32 k input w s → r ≡ s
+signed32-rest a b = sym (suffix-signed32 a) ∙ suffix-signed32 b
+
+pub signed32-value :
+    {l k v w : ℕ} {input r s : List ℕ} → Signed32 l input v r → Signed32 k input w s → v ≡ w
+signed32-value (positive _ _ _) (positive _ _ _) = refl
+signed32-value (positive _ x _) (negative _ y _ _) = absurd (omega (x, y))
+signed32-value (positive _ x _) (more _ y _ _) = absurd (omega (x, y))
+signed32-value (negative _ y _ _) (positive _ x _) = absurd (omega (x, y))
+signed32-value (negative _ _ _ _) (negative _ _ _ _) = refl
+signed32-value (negative _ _ x _) (more _ y _ _) = absurd (omega (x, y))
+signed32-value (more _ y _ _) (positive _ x _) = absurd (omega (x, y))
+signed32-value (more _ y _ _) (negative _ _ x _) = absurd (omega (x, y))
+signed32-value (more _ _ _ a) (more _ _ _ b) = rw (signed32-value a b) refl
+
+pub unsigned64-rest :
+    {l k v w : ℕ} {input r s : List ℕ} → Unsigned64 l input v r → Unsigned64 k input w s → r ≡ s
+unsigned64-rest a b = sym (suffix-unsigned64 a) ∙ suffix-unsigned64 b
+
+pub unsigned64-value :
+    {l k v w : ℕ} {input r s : List ℕ} → Unsigned64 l input v r → Unsigned64 k input w s → v ≡ w
+unsigned64-value (terminal64 _ _ _) (terminal64 _ _ _) = refl
+unsigned64-value (terminal64 _ x _) (continued64 _ y _ _) = absurd (omega (x, y))
+unsigned64-value (continued64 _ y _ _) (terminal64 _ x _) = absurd (omega (x, y))
+unsigned64-value (continued64 _ _ _ a) (continued64 _ _ _ b) = rw (unsigned64-value a b) refl
+
+pub signed64-rest :
+    {l k v w : ℕ} {input r s : List ℕ} → Signed64 l input v r → Signed64 k input w s → r ≡ s
+signed64-rest a b = sym (suffix-signed64 a) ∙ suffix-signed64 b
+
+pub signed64-value :
+    {l k v w : ℕ} {input r s : List ℕ} → Signed64 l input v r → Signed64 k input w s → v ≡ w
+signed64-value (positive64 _ _ _) (positive64 _ _ _) = refl
+signed64-value (positive64 _ x _) (negative64 _ y _ _) = absurd (omega (x, y))
+signed64-value (positive64 _ x _) (more64 _ y _ _) = absurd (omega (x, y))
+signed64-value (negative64 _ y _ _) (positive64 _ x _) = absurd (omega (x, y))
+signed64-value (negative64 _ _ _ _) (negative64 _ _ _ _) = refl
+signed64-value (negative64 _ _ x _) (more64 _ y _ _) = absurd (omega (x, y))
+signed64-value (more64 _ y _ _) (positive64 _ x _) = absurd (omega (x, y))
+signed64-value (more64 _ y _ _) (negative64 _ _ x _) = absurd (omega (x, y))
+signed64-value (more64 _ _ _ a) (more64 _ _ _ b) = rw (signed64-value a b) refl
+
+pub data Float32 : List ℕ → ℕ → List ℕ → Type 0 where
+  little : {a b c d : ℕ} {rest : List ℕ}
+      → a < 256
+      → b < 256
+      → c < 256
+      → d < 256
+      → Float32 (a ∷ b ∷ c ∷ d ∷ rest) (a + b * 256 + c * 65536 + d * 16777216) rest
+
+pub float-rest : {bytes r s : List ℕ} {x y : ℕ} → Float32 bytes x r → Float32 bytes y s → r ≡ s
+float-rest (little _ _ _ _) (little _ _ _ _) = refl
+
+pub float-fits : {bytes rest : List ℕ} {x : ℕ} → Float32 bytes x rest → x < 2 ^ 32
+float-fits (little a b c d) = omega
+
+pub data Float64 : List ℕ → ℕ → List ℕ → Type 0 where
+  halves : {a b : ℕ} {bytes mid rest : List ℕ}
+      → Float32 bytes a mid
+      → Float32 mid b rest
+      → Float64 bytes (a + b * 4294967296) rest
+
+pub double-rest : {bytes r s : List ℕ} {x y : ℕ} → Float64 bytes x r → Float64 bytes y s → r ≡ s
+double-rest (halves a b) (halves c d) = float-rest b (rw (← float-rest a c) at d)
+
+double-value : {bytes r s : List ℕ} {x y : ℕ} → Float64 bytes x r → Float64 bytes y s → x ≡ y
+double-value (halves (little _ _ _ _) (little _ _ _ _)) (halves (little _ _ _ _) (little _ _ _ _)) =
+    refl
+
+pub data Vector128 : List ℕ → ℕ → List ℕ → Type 0 where
+  vector-halves : {a b : ℕ} {bytes mid rest : List ℕ}
+      → Float64 bytes a mid
+      → Float64 mid b rest
+      → Vector128 bytes (a + b * 18446744073709551616) rest
+
+pub vector-rest : {bytes r s : List ℕ} {x y : ℕ} → Vector128 bytes x r → Vector128 bytes y s → r ≡ s
+vector-rest (vector-halves a b) (vector-halves c d) = double-rest b (rw (← double-rest a c) at d)
+
+pub vector-value :
+    {bytes r s : List ℕ} {x y : ℕ} → Vector128 bytes x r → Vector128 bytes y s → x ≡ y
+vector-value (vector-halves a b) (vector-halves c d) =
+    rw (double-value a c, double-value b (rw (← double-rest a c) at d)) refl
+
+pub vector-same :
+    {bytes r s : List ℕ} {x y : ℕ} → Vector128 bytes x r → Vector128 bytes y s → (x ≡ y) × (r ≡ s)
+vector-same a b = (vector-value a b, vector-rest a b)

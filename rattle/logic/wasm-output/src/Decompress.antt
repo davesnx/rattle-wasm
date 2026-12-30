@@ -65,6 +65,14 @@ inside = record {
   results = [ i32 ];
   globals = [ record { mutable = true; scalar = i32 }, record { mutable = true; scalar = i32 } ];
   memory = true;
+  wide = false;
+  extra = [];
+  declared = none;
+  tables = [];
+  element-types = [];
+  refs = [];
+  tags = [];
+  types = [];
 }
 
 overflow : {ls : Labels} {rest : List ℕ} → Expression inside ([] ∷ ls) 11 (0 ∷ 11 ∷ rest) [] [] rest
@@ -141,8 +149,7 @@ read-header reads continue =
                   (copied refl (one-get (byte omega) no-gets)))
                 (second omega omega) refl omega
                 (loads reads (through-pointer (copied refl (one-get (second omega omega) no-gets)))
-                  (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega)
-                    omega)
+                  (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
                   (byte omega) refl omega
                   (sets (converts to-size (copied refl (one-get (byte omega) no-gets)) unchanged)
                     (byte omega) refl omega
@@ -168,7 +175,7 @@ read-header reads continue =
                                   (through-pointer
                                     (copied refl (one-get (second omega omega) no-gets)))
                                   (aligned (byte omega) omega omega
-                                    (terminal64 omega omega λ last. absurd omega) omega)
+                                    (terminal64 omega omega λ last. absurd omega))
                                   (byte omega) refl omega
                                   (sets
                                     (converts to-size (copied refl (one-get (byte omega) no-gets))
@@ -484,34 +491,32 @@ write-bits : {rest : List ℕ}
     → Scatter (slots variables) (copy 6) 43 0 false [ 4, 4, 4, 1 ] (bits-code ++ rest) rest
 write-bits =
     put-field {op = 54} {rev = false} (copied refl (one-get (byte omega) no-gets)) (byte omega) refl
-      omega (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega)
+      omega (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
       (λ e. absurd (cc e))
       (put-field {op = 54} {rev = false} (copied refl (one-get (byte omega) no-gets)) (byte omega)
-        refl omega
-        (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega)
+        refl omega (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
         (λ e. absurd (cc e))
         (put-field {op = 54} {rev = false} (copied refl (one-get (byte omega) no-gets)) (byte omega)
           refl omega
-          (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega)
+          (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
           (λ e. absurd (cc e))
           (put-field {op = 58} {rev = false} (copied refl (one-get (byte omega) no-gets))
             (byte omega) refl omega
-            (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega)
+            (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
             (λ e. absurd (cc e)) no-writes)))
 
 write-window : {rest : List ℕ}
     → Scatter (slots variables) (copy 7) 49 0 false [ 4, 4, 4 ] (output-code ++ rest) rest
 write-window =
     put-field {op = 54} {rev = false} (copied refl (one-get (byte omega) no-gets)) (byte omega) refl
-      omega (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega)
+      omega (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
       (λ e. absurd (cc e))
       (put-field {op = 54} {rev = false} (copied refl (one-get (byte omega) no-gets)) (byte omega)
-        refl omega
-        (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega)
+        refl omega (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
         (λ e. absurd (cc e))
         (put-field {op = 54} {rev = false} (copied refl (one-get (byte omega) no-gets)) (byte omega)
           refl omega
-          (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega)
+          (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
           (λ e. absurd (cc e)) no-writes))
 
 abbrev pub payload-code : ℕ → ℕ → List ℕ
@@ -686,7 +691,8 @@ failed = then (get (byte omega) refl) (
       then (binary-op add32) (
         then
           (get-byte refl refl omega
-            (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega))
+            (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
+            (inr omega))
           (then (set (byte omega) refl) (
             then (get (byte omega) refl) (
               if-else {ty = none} end (br {ty = []} (byte omega) refl end)
@@ -759,7 +765,7 @@ tested may access layout continue =
             (load-at {off = 12} access octet bool-view (λ _. layout (copy 6))
               (added (copied refl (one-get (byte omega) no-gets))
                 (positive omega omega λ last. absurd omega))
-              (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega)
+              (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
               (byte omega) refl omega
               (conds {c = inside} {ls' = [ [], [] ]} (copied refl (one-get (byte omega) no-gets))
                 end (br {ty = []} (byte omega) refl end) done (exits (byte omega) (through found))
@@ -891,6 +897,14 @@ range-context = record {
   results = [ i32, i32 ];
   globals = [];
   memory = true;
+  wide = false;
+  extra = [];
+  declared = none;
+  tables = [];
+  element-types = [];
+  refs = [];
+  tags = [];
+  types = [];
 }
 
 range-trap :

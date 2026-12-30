@@ -1,0 +1,71 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleWasm.Machine use Store
+from RattleWasm.Typing use
+    AggregateId, EqRep, UniqueSlots, allocated-array, array-init-elem, array-init-elem-length,
+    array-init-elem-reuse, eq-object, object-slot, rep-object, struct-other-field, struct-read,
+    struct-read-after-write, struct-write
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool
+from std.List use List, Mem
+from std.Logic use ◌≢◌
+from std.Option use Option, some
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub struct-alias-write : (owner : ℕ → Option AggregateId)
+    → UniqueSlots owner
+    → (id : AggregateId) (i j other bits storage : ℕ) (signed : Bool) (st : Store)
+    → owner i ≡ some id
+    → owner j ≡ some id
+    → i < length st.memory
+    → i < 16384
+    → j < 16384
+    → other ≢ i
+    → (struct-read storage signed
+          (get_or (record st { memory = struct-write st.memory i bits }).memory j 0)
+        ≡ struct-read storage signed bits)
+      × (get_elem? (record st { memory = struct-write st.memory i bits }).memory other
+          ≡ get_elem? st.memory other)
+      × (EqRep owner (eq-object id) (object-slot i))
+      × (EqRep owner (eq-object id) (object-slot j))
+struct-alias-write owner unique id i j other bits storage signed st owns-i owns-j bound hi hj
+      distinct =
+    let same : i ≡ j = unique i j id owns-i owns-j in
+    (ap (λ index. struct-read storage signed (get_or (struct-write st.memory i bits) index 0))
+          (sym same)
+        ∙ struct-read-after-write st.memory i bits storage signed bound,
+      struct-other-field st.memory i other bits bound distinct, rep-object i id hi owns-i,
+      rep-object j id hj owns-j)
+
+pub array-segment-alias : (lengths : ℕ → Option ℕ) (segment : List ℕ)
+    → ((addr : ℕ) → Mem addr segment → allocated-array lengths addr)
+    → (left right : Store) (d s n i e t m j : ℕ) → d + n ≤ length left.memory
+    → s + n ≤ length segment
+    → i < n
+    → e + m ≤ length right.memory
+    → t + m ≤ length segment
+    → j < m
+    → s + i ≡ t + j
+    → (addr : ℕ) × allocated-array lengths addr
+      × (get_or
+            (record left { memory = array-init-elem left.memory segment d s n }).memory
+            (d + i)
+            0
+          ≡ addr)
+      × (get_or
+            (record right { memory = array-init-elem right.memory segment e t m }).memory
+            (e + j)
+            0
+          ≡ addr)
+      × (length (record left { memory = array-init-elem left.memory segment d s n }).memory
+          ≡ length left.memory)
+      × (length (record right { memory = array-init-elem right.memory segment e t m }).memory
+          ≡ length right.memory)
+array-segment-alias lengths segment allocated left right d s n i e t m j hd hs hi he ht hj same =
+    let reused =
+      array-init-elem-reuse lengths segment left.memory right.memory allocated d s n i e t m j hd hs
+        hi he ht hj same in
+    (reused.0, reused.1, reused.2, reused.3, array-init-elem-length left.memory segment d s n hd hs,
+      array-init-elem-length right.memory segment e t m he ht)

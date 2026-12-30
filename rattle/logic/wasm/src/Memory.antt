@@ -3,7 +3,8 @@
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
 from native.List use
-    drop, drop_left, length, length-append, length-take_of_le, take, take-append_of_le, take_left
+    drop, drop-append_of_le, drop-length, drop_left, length, length-append, length-drop,
+    length-take_of_le, take, take-append_of_le, take_left
 from std.Bool use Bool, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
@@ -34,6 +35,27 @@ outside {before = before} {bytes = bytes} {address = address} (fits, written) =
           ∙ take_left prefix bytes,
         ap (λ n. drop n ((prefix ++ bytes) ++ suffix)) (sym end)
           ∙ drop_left (prefix ++ bytes) suffix)
+
+pub store-length : {before after bytes : List ℕ} {address : ℕ}
+    → Store before address bytes true after
+    → length after ≡ length before
+store-length {before = before} {bytes = bytes} {address = address} (fits, written) =
+    let base = length-take_of_le address before omega in
+    let tail = length-drop (address + length bytes) before in
+    rw (written, length-append, length-append, base, tail) omega
+
+pub store-read : {before after bytes : List ℕ} {address : ℕ}
+    → Store before address bytes true after
+    → take (length bytes) (drop address after) ≡ bytes
+store-read {before = before} {bytes = bytes} {address = address} (fits, written) =
+    let prefix = take address before in
+    let suffix = drop (address + length bytes) before in
+    let base = length-take_of_le address before omega in
+    let end = length-append prefix bytes ∙ ap (λ n. n + length bytes) base in
+    rw (written, drop-append_of_le address (prefix ++ bytes) suffix (rw end omega),
+        drop-append_of_le address prefix bytes (rw base omega),
+        ap (λ k. drop k prefix) (sym base) ∙ drop-length prefix, take_left bytes suffix)
+      refl
 
 pub trap : {before after bytes : List ℕ} {address : ℕ}
     → Store before address bytes false after

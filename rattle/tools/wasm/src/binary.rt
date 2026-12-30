@@ -2,9 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::ValueType::{I32, I64};
-use crate::{Error, Kind, Op, ValueType, signed32, signed64, unsigned, unsigned64};
+use crate::{
+    Annotation, Error, Global, Kind, Op, ValueType, signed32, signed64, unsigned, unsigned64,
+};
 
-ghost { from RattleWasm.Binary use Signed32, Signed64, Unsigned, Unsigned64 };
+ghost { from RattleWasm.Binary use Float32, Float64, Signed32, Signed64, Unsigned, Unsigned64, Vector128 };
+ghost { from RattleWasm.Binary use BlockIndex, TableLabels };
+ghost { from RattleWasm.Module use init-eval as init_eval };
+ghost { from RattleWasm.Numeric use VectorOp, shifts, reduces, splats, integer-binary as integer_code, vector-single as single_code };
+ghost { from RattleWasm.Numeric use vmem-exponent as vmem_exponent };
+ghost { from RattleWasm.Typing use NullHeap };
 ghost { from Rattle.core.specs.Text.Utf8 use IsUtf8 };
 
 #[derive(Drop)]
@@ -118,12 +125,16 @@ impl<'a> Reader<'a> {
         Ok(value as usize)
     }
 
-    fn unsigned64(&mut self) -> Result<u64, Error>
+    pub(crate) fn unsigned64(&mut self) -> Result<u64, Error>
         ensures {
             elim result [
               | Ok value ↦ Unsigned64 10 self.old.bytes.now value self.new.bytes.now
               | Err _ ↦ ⊤
             ]
+        }
+        ensures complete {
+            (value : ℕ) (rest : List ℕ) → Unsigned64 10 self.old.bytes.now value rest
+              → (result ≡ Ok value) × (self.new.bytes.now ≡ rest)
         }
     {
         let offset = self.offset();
@@ -140,6 +151,10 @@ impl<'a> Reader<'a> {
               | Err _ ↦ ⊤
             ]
         }
+        ensures complete {
+            (value : ℕ) (rest : List ℕ) → Signed32 5 self.old.bytes.now value rest
+              → (result ≡ Ok value) × (self.new.bytes.now ≡ rest)
+        }
     {
         let offset = self.offset();
         signed32(&mut self.bytes, 5).ok_or(Error {
@@ -154,6 +169,10 @@ impl<'a> Reader<'a> {
               | Ok value ↦ Signed64 10 self.old.bytes.now value self.new.bytes.now
               | Err _ ↦ ⊤
             ]
+        }
+        ensures complete {
+            (value : ℕ) (rest : List ℕ) → Signed64 10 self.old.bytes.now value rest
+              → (result ≡ Ok value) × (self.new.bytes.now ≡ rest)
         }
     {
         let offset = self.offset();
@@ -219,12 +238,166 @@ impl<'a> Reader<'a> {
         Ok(text)
     }
 
+    pub(crate) fn check_heap_index(&self, limit: usize) -> Result<(), Error> {
+        let Some((prefix, tail)) = self.bytes.split_first() else {
+            return Ok(());
+        };
+        if *prefix != 0x63 && *prefix != 0x64 {
+            return Ok(());
+        }
+        let heap = Reader {
+            bytes: tail,
+            end: self.end,
+        };
+        heap.check_heap_type(limit)?;
+        if *prefix == 0x64 || !matches!(tail.first(), Some(&0x70) | Some(&0x6f)) {
+            return Err(self.error(Kind::Unsupported));
+        }
+        Ok(())
+    }
+
+    fn check_heap_type(&self, limit: usize) -> Result<(), Error>
+        ensures builtin {
+            (byte : ℕ) (rest : List ℕ) → self.now.bytes.now ≡ byte ∷ rest
+              → 105 ≤ byte → byte ≤ 116 → result ≡ Ok tt
+        }
+        ensures indexed {
+            (index : ℕ) (rest : List ℕ) → BlockIndex 5 self.now.bytes.now index rest
+              → elim result [
+                | Ok _ ↦ index < limit
+                | Err error ↦ (limit ≤ index) × (error.kind ≡ types.Invalid)
+              ]
+        }
+    {
+        let mut input = Reader {
+            bytes: self.bytes,
+            end: self.end,
+        };
+        input.skip_heap_type(limit)
+    }
+
+    pub(crate) fn skip_heap_type(&mut self, limit: usize) -> Result<(), Error>
+        ensures builtin {
+            (byte : ℕ) (rest : List ℕ) → self.old.bytes.now ≡ byte ∷ rest
+              → 105 ≤ byte → byte ≤ 116 → (result ≡ Ok tt) × (self.new.bytes.now ≡ rest)
+        }
+        ensures decoded {
+            elim result [
+              | Ok _ ↦ ((byte : ℕ) × (105 ≤ byte) × (byte ≤ 116)
+                    × (self.old.bytes.now ≡ byte ∷ self.new.bytes.now))
+                  ⊎ ((index : ℕ) × BlockIndex 5 self.old.bytes.now index self.new.bytes.now × (index < limit))
+              | Err error ↦ (error.kind ≡ types.Malformed)
+                  ⊎ ((error.kind ≡ types.Invalid) × (index : ℕ)
+                    × BlockIndex 5 self.old.bytes.now index self.new.bytes.now × (limit ≤ index))
+            ]
+        }
+        ensures indexed {
+            (index : ℕ) (rest : List ℕ) → BlockIndex 5 self.old.bytes.now index rest
+              → elim result [
+                | Ok _ ↦ (index < limit) × (self.new.bytes.now ≡ rest)
+                | Err error ↦ (limit ≤ index) × (error.kind ≡ types.Invalid)
+              ]
+        }
+    {
+        let offset = self.offset();
+        if let Some((byte, tail)) = self.bytes.split_first() {
+            if *byte >= 0x69 && *byte <= 0x74 {
+                self.bytes = tail;
+                return Ok(());
+            }
+        }
+        let Some(index) = block_index(&mut self.bytes, 5) else {
+            return Err(Error {
+                kind: Kind::Malformed,
+                offset,
+            });
+        };
+        if index >= limit {
+            return Err(Error {
+                kind: Kind::Invalid,
+                offset,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_table_default(&self, limit: usize, explicit: bool) -> Result<(), Error> {
+        if !matches!(self.bytes.first(), Some(&0x64)) {
+            return Ok(());
+        }
+        let mut input = Reader {
+            bytes: self.bytes,
+            end: self.end,
+        };
+        let offset = input.offset();
+        input.byte()?;
+        input.skip_heap_type(limit)?;
+        let flags = input.byte()?;
+        if flags > 5 || flags == 2 || flags == 3 {
+            return Err(Error {
+                kind: Kind::Malformed,
+                offset,
+            });
+        }
+        input.unsigned64()?;
+        if flags == 1 || flags == 5 {
+            input.unsigned64()?;
+        }
+        if explicit {
+            if input.byte()? != 0xd0 {
+                return Err(Error {
+                    kind: Kind::Unsupported,
+                    offset,
+                });
+            }
+            input.skip_heap_type(limit)?;
+            if input.byte()? != 0x0b {
+                return Err(Error {
+                    kind: Kind::Unsupported,
+                    offset,
+                });
+            }
+        }
+        Err(Error {
+            kind: Kind::Invalid,
+            offset,
+        })
+    }
+
+    pub(crate) fn check_op_heap_index(&self, limit: usize) -> Result<(), Error> {
+        let Some((opcode, tail)) = self.bytes.split_first() else {
+            return Ok(());
+        };
+        let mut immediate = Reader {
+            bytes: tail,
+            end: self.end,
+        };
+        match *opcode {
+            0x02..=0x04 => return immediate.check_heap_index(limit),
+            0x1c => {
+                if immediate.index()? == 1 {
+                    return immediate.check_heap_index(limit);
+                }
+            }
+            0xd0 => return immediate.check_heap_type(limit),
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub(crate) fn value_type(&mut self) -> Result<ValueType, Error>
         ensures {
             elim result [
               | Ok ty ↦ (self.new.end ≡ self.old.end)
                   × (((ty ≡ types.I32) × (self.old.bytes.now ≡ 127 ∷ self.new.bytes.now))
-                    ⊎ ((ty ≡ types.I64) × (self.old.bytes.now ≡ 126 ∷ self.new.bytes.now)))
+                    ⊎ ((ty ≡ types.I64) × (self.old.bytes.now ≡ 126 ∷ self.new.bytes.now))
+                    ⊎ ((ty ≡ types.F32) × (self.old.bytes.now ≡ 125 ∷ self.new.bytes.now))
+                    ⊎ ((ty ≡ types.F64) × (self.old.bytes.now ≡ 124 ∷ self.new.bytes.now))
+                    ⊎ ((ty ≡ types.V128) × (self.old.bytes.now ≡ 123 ∷ self.new.bytes.now))
+                    ⊎ ((ty ≡ types.FuncRef) × (self.old.bytes.now ≡ 112 ∷ self.new.bytes.now))
+                    ⊎ ((ty ≡ types.ExternRef) × (self.old.bytes.now ≡ 111 ∷ self.new.bytes.now))
+                    ⊎ ((ty ≡ types.FuncRef) × (self.old.bytes.now ≡ 99 ∷ 112 ∷ self.new.bytes.now))
+                    ⊎ ((ty ≡ types.ExternRef) × (self.old.bytes.now ≡ 99 ∷ 111 ∷ self.new.bytes.now)))
               | Err _ ↦ ⊤
             ]
         }
@@ -232,13 +405,33 @@ impl<'a> Reader<'a> {
             (rest : List ℕ)
               → ((self.old.bytes.now ≡ 127 ∷ rest) → (result ≡ Ok types.I32) × (self.new.bytes.now ≡ rest))
               × ((self.old.bytes.now ≡ 126 ∷ rest) → (result ≡ Ok types.I64) × (self.new.bytes.now ≡ rest))
+              × ((self.old.bytes.now ≡ 125 ∷ rest) → (result ≡ Ok types.F32) × (self.new.bytes.now ≡ rest))
+              × ((self.old.bytes.now ≡ 124 ∷ rest) → (result ≡ Ok types.F64) × (self.new.bytes.now ≡ rest))
+              × ((self.old.bytes.now ≡ 123 ∷ rest) → (result ≡ Ok types.V128) × (self.new.bytes.now ≡ rest))
+              × ((self.old.bytes.now ≡ 112 ∷ rest) → (result ≡ Ok types.FuncRef) × (self.new.bytes.now ≡ rest))
+              × ((self.old.bytes.now ≡ 111 ∷ rest) → (result ≡ Ok types.ExternRef) × (self.new.bytes.now ≡ rest))
+              × ((self.old.bytes.now ≡ 99 ∷ 112 ∷ rest) → (result ≡ Ok types.FuncRef) × (self.new.bytes.now ≡ rest))
+              × ((self.old.bytes.now ≡ 99 ∷ 111 ∷ rest) → (result ≡ Ok types.ExternRef) × (self.new.bytes.now ≡ rest))
         }
     {
         let offset = self.offset();
         match self.byte()? {
             0x7f => Ok(ValueType::I32),
             0x7e => Ok(ValueType::I64),
-            0x7d | 0x7c | 0x7b | 0x69..=0x74 | 0x63 | 0x64 => Err(Error {
+            0x7d => Ok(ValueType::F32),
+            0x7c => Ok(ValueType::F64),
+            0x7b => Ok(ValueType::V128),
+            0x70 => Ok(ValueType::FuncRef),
+            0x6f => Ok(ValueType::ExternRef),
+            0x63 => match self.byte()? {
+                0x70 => Ok(ValueType::FuncRef),
+                0x6f => Ok(ValueType::ExternRef),
+                _ => Err(Error {
+                    kind: Kind::Unsupported,
+                    offset,
+                }),
+            },
+            0x69..=0x6e | 0x71..=0x74 | 0x64 => Err(Error {
                 kind: Kind::Unsupported,
                 offset,
             }),
@@ -249,12 +442,139 @@ impl<'a> Reader<'a> {
         }
     }
 
-    pub(crate) fn initializer(&mut self, ty: ValueType) -> Result<u64, Error>
+    fn raw32(&mut self) -> Result<u32, Error>
+        ensures {
+            elim result [
+              | Ok bits ↦ Float32 self.old.bytes.now bits self.new.bytes.now
+              | Err _ ↦ ⊤
+            ]
+        }
+        ensures complete {
+            (bits : ℕ) (rest : List ℕ) → Float32 self.old.bytes.now bits rest
+              → (result ≡ Ok bits) × (self.new.bytes.now ≡ rest)
+        }
+    {
+        let a = self.byte()? as u32;
+        let b = self.byte()? as u32;
+        let c = self.byte()? as u32;
+        let d = self.byte()? as u32;
+        Ok(a + b * 256 + c * 65536 + d * 16777216)
+    }
+
+    fn raw64(&mut self) -> Result<u64, Error>
+        ensures {
+            elim result [
+              | Ok bits ↦ Float64 self.old.bytes.now bits self.new.bytes.now
+              | Err _ ↦ ⊤
+            ]
+        }
+        ensures complete {
+            (bits : ℕ) (rest : List ℕ) → Float64 self.old.bytes.now bits rest
+              → (result ≡ Ok bits) × (self.new.bytes.now ≡ rest)
+        }
+    {
+        let low = self.raw32()? as u64;
+        let high = self.raw32()? as u64;
+        Ok(low + high * 4294967296)
+    }
+
+    fn raw128(&mut self) -> Result<u128, Error>
+        ensures {
+            elim result [
+              | Ok bits ↦ Vector128 self.old.bytes.now bits self.new.bytes.now
+              | Err _ ↦ ⊤
+            ]
+        }
+        ensures complete {
+            (bits : ℕ) (rest : List ℕ) → Vector128 self.old.bytes.now bits rest
+              → (result ≡ Ok bits) × (self.new.bytes.now ≡ rest)
+        }
+    {
+        let low = self.raw64()? as u128;
+        let high = self.raw64()? as u128;
+        Ok(low + high * 18446744073709551616)
+    }
+
+    fn heap_type(&mut self) -> Result<ValueType, Error>
+        ensures {
+            elim result [
+              | Ok ty ↦ (byte : ℕ) × NullHeap byte (specs.scalar ty)
+                  × (self.old.bytes.now ≡ byte ∷ self.new.bytes.now)
+              | Err _ ↦ ⊤
+            ]
+        }
+        ensures complete {
+            (ty : types.ValueType) (rest : List ℕ) (byte : ℕ) → NullHeap byte (specs.scalar ty)
+              → self.old.bytes.now ≡ byte ∷ rest
+              → (result ≡ Ok ty) × (self.new.bytes.now ≡ rest)
+        }
+    {
+        let offset = self.offset();
+        match self.byte()? {
+            0x70 | 0x73 => Ok(ValueType::FuncRef),
+            0x6f | 0x72 => Ok(ValueType::ExternRef),
+            _ => Err(Error {
+                kind: Kind::Unsupported,
+                offset,
+            }),
+        }
+    }
+
+    fn instruction_error(&mut self, opcode: u8, offset: usize) -> Error
+        ensures reserved {
+            (((6 ≤ opcode) × (opcode ≤ 7)) ⊎ (opcode ≡ 9) ⊎ ((22 ≤ opcode) × (opcode ≤ 25))
+              ⊎ ((29 ≤ opcode) × (opcode ≤ 30)) ⊎ (opcode ≡ 39) ⊎ ((197 ≤ opcode) × (opcode ≤ 207))
+              ⊎ ((215 ≤ opcode) × (opcode ≤ 250)) ⊎ (254 ≤ opcode))
+              → (result.kind ≡ types.Malformed) × (result.offset ≡ offset)
+        }
+    {
+        let kind = match opcode {
+            0x06
+            | 0x07
+            | 0x09
+            | 0x16..=0x19
+            | 0x1d
+            | 0x1e
+            | 0x27
+            | 0xc5..=0xcf
+            | 0xd7..=0xfa
+            | 0xfe
+            | 0xff => Kind::Malformed,
+            0xfb..=0xfd => {
+                let code = match self.index() {
+                    Ok(code) => code,
+                    Err(error) => return error,
+                };
+                match opcode {
+                    0xfb => if code <= 30 {
+                        Kind::Unsupported
+                    } else {
+                        Kind::Malformed
+                    },
+                    0xfc => if code <= 17 {
+                        Kind::Invalid
+                    } else {
+                        Kind::Malformed
+                    },
+                    _ => vector_error(code),
+                }
+            }
+            0x0a | 0x14 | 0x15 | 0x1f | 0xd3..=0xd6 => Kind::Unsupported,
+            _ => Kind::Invalid,
+        };
+        Error { kind, offset }
+    }
+
+    pub(crate) fn initializer(&mut self, ty: ValueType) -> Result<u128, Error>
         ensures {
             elim result [
               | Ok number ↦ specs.Constant ty self.old.bytes.now number self.new.bytes.now
               | Err _ ↦ ⊤
             ]
+        }
+        ensures complete {
+            (number : ℕ) (rest : List ℕ) → specs.Constant ty self.old.bytes.now number rest
+              → (result ≡ Ok number) × (self.new.bytes.now ≡ rest)
         }
     {
         let offset = self.offset();
@@ -266,60 +586,131 @@ impl<'a> Reader<'a> {
             });
         }
         let value = if opcode == 0x41 && ty == I32 {
-            self.signed32()? as u64
+            self.signed32()? as u128
         } else if opcode == 0x42 && ty == I64 {
-            self.signed64()?
+            self.signed64()? as u128
+        } else if opcode == 0x43 && ty == ValueType::F32 {
+            self.raw32()? as u128
+        } else if opcode == 0x44 && ty == ValueType::F64 {
+            self.raw64()? as u128
+        } else if opcode == 0xfd {
+            let code = self.index()?;
+            if code != 12 {
+                return Err(Error {
+                    kind: vector_error(code),
+                    offset,
+                });
+            }
+            if ty != ValueType::V128 {
+                return Err(Error {
+                    kind: Kind::Invalid,
+                    offset,
+                });
+            }
+            self.raw128()?
+        } else if opcode == 0xd0 {
+            if self.heap_type()? != ty {
+                return Err(Error {
+                    kind: Kind::Invalid,
+                    offset,
+                });
+            }
+            0
+        } else if opcode == 0xd2 {
+            let id = self.index()?;
+            if ty != ValueType::FuncRef {
+                return Err(Error {
+                    kind: Kind::Invalid,
+                    offset,
+                });
+            }
+            id as u128 + 1
         } else {
-            return Err(Error {
-                kind: Kind::Invalid,
-                offset,
-            });
+            return Err(self.instruction_error(opcode, offset));
         };
         let offset = self.offset();
-        if self.byte()? != 0x0b {
-            return Err(Error {
-                kind: Kind::Unsupported,
-                offset,
-            });
+        let end = self.byte()?;
+        if end != 0x0b {
+            return Err(self.instruction_error(end, offset));
         }
         Ok(value)
     }
 
-    pub(crate) fn memory_index(&mut self) -> Result<(), Error>
+    pub(crate) fn global_init(&mut self, ty: ValueType, globals: &[Global]) -> Result<u128, Error>
         ensures {
             elim result [
-              | Ok _ ↦ Unsigned 5 self.old.bytes.now 0 self.new.bytes.now
+              | Ok n ↦ specs.GlobalValue globals.now ty self.old.bytes.now n self.new.bytes.now
               | Err _ ↦ ⊤
             ]
         }
     {
-        let offset = self.offset();
-        if self.index()? != 0 {
-            return Err(Error {
+        let Some((first, _)) = self.bytes.split_first() else {
+            return Err(self.error(Kind::Malformed));
+        };
+        if *first != 0x23 && *first != 0x41 && *first != 0x42 {
+            return self.initializer(ty);
+        }
+        let mut stack = Vec::new();
+        'evaluate: loop {
+            let offset = self.offset();
+            let opcode = self.byte()?;
+            let invalid = Error {
                 kind: Kind::Invalid,
                 offset,
-            });
+            };
+            match opcode {
+                0x0b => {
+                    let value = init_pop(&mut stack, invalid)?;
+                    if !stack.is_empty() {
+                        return Err(invalid);
+                    }
+                    return Ok(value);
+                }
+                0x23 => {
+                    let index = self.index()?;
+                    let global = globals.get(index).ok_or(invalid)?;
+                    if global.mutable || global.ty != ty {
+                        return Err(invalid);
+                    }
+                    stack.push(global.bits);
+                }
+                0x41 => {
+                    if ty != I32 {
+                        return Err(invalid);
+                    }
+                    stack.push(self.signed32()? as u128);
+                }
+                0x42 => {
+                    if ty != I64 {
+                        return Err(invalid);
+                    }
+                    stack.push(self.signed64()? as u128);
+                }
+                0x6a..=0x6c | 0x7c..=0x7e => {
+                    if (opcode < 0x7c && ty != I32) || (opcode >= 0x7c && ty != I64) {
+                        return Err(invalid);
+                    }
+                    let right = init_pop(&mut stack, invalid)?;
+                    let left = init_pop(&mut stack, invalid)?;
+                    stack.push(init_binary(opcode, left, right));
+                }
+                _ => return Err(self.instruction_error(opcode, offset)),
+            }
         }
-        Ok(())
     }
 
-    fn memory_op(&mut self, opcode: u8) -> Result<Op, Error>
+    fn scalar_arg(&mut self, exponent: usize) -> Result<(usize, u64), Error>
         ensures {
             elim result [
-              | Ok op ↦ specs.MemoryOp opcode self.old.bytes.now op self.new.bytes.now
+              | Ok arg ↦ specs.ScalarArg exponent self.old.bytes.now arg.0 arg.1 self.new.bytes.now
               | Err _ ↦ ⊤
             ]
         }
+        ensures complete {
+            (memory offset : ℕ) (rest : List ℕ) → specs.ScalarArg exponent self.old.bytes.now memory offset rest
+              → (result ≡ Ok (memory, offset)) × (self.new.bytes.now ≡ rest)
+        }
     {
-        let (ty, exponent, width) = match opcode {
-            0x28 | 0x36 => (I32, 2, 4),
-            0x29 | 0x37 => (I64, 3, 8),
-            0x2c | 0x2d | 0x3a => (I32, 0, 1),
-            0x2e | 0x2f | 0x3b => (I32, 1, 2),
-            0x30 | 0x31 | 0x3c => (I64, 0, 1),
-            0x32 | 0x33 | 0x3d => (I64, 1, 2),
-            _ => (I64, 2, 4),
-        };
         let offset = self.offset();
         let flags = self.index()?;
         if flags >= 128 {
@@ -328,62 +719,172 @@ impl<'a> Reader<'a> {
                 offset,
             });
         }
-        if flags >= 64 {
-            self.memory_index()?;
-        }
+        let memory = if flags >= 64 {
+            let selected = self.index()?;
+            selected
+        } else {
+            0
+        };
         if flags % 64 > exponent {
             return Err(Error {
                 kind: Kind::Invalid,
                 offset,
             });
         }
-        let offset = self.offset();
         let immediate = self.unsigned64()?;
-        if immediate > u32::MAX as u64 {
-            return Err(Error {
-                kind: Kind::Invalid,
-                offset,
-            });
-        }
-        let offset = immediate as u32;
-        if opcode >= 0x36 {
-            return Ok(Op::Store { ty, width, offset });
-        }
-        let signed = matches!(opcode, 0x2c | 0x2e | 0x30 | 0x32 | 0x34);
-        Ok(Op::Load {
-            ty,
-            width,
-            signed,
-            offset,
-        })
+        Ok((memory, immediate))
     }
 
-    fn block_type(&mut self) -> Result<Option<ValueType>, Error>
+    fn memory_op(&mut self, opcode: u8) -> Result<Op<'a>, Error>
+        ensures {
+            elim result [
+              | Ok op ↦ specs.MemoryOp opcode self.old.bytes.now op self.new.bytes.now
+              | Err _ ↦ ⊤
+            ]
+        }
+        ensures complete {
+            (op : types.Op) (rest : List ℕ) → specs.MemoryOp opcode self.old.bytes.now op rest
+              → (result ≡ Ok op) × (self.new.bytes.now ≡ rest)
+        }
+    {
+        let (ty, exponent, width) = match opcode {
+            0x28 | 0x36 => (I32, 2, 4),
+            0x2a | 0x38 => (ValueType::F32, 2, 4),
+            0x2b | 0x39 => (ValueType::F64, 3, 8),
+            0x29 | 0x37 => (I64, 3, 8),
+            0x2c | 0x2d | 0x3a => (I32, 0, 1),
+            0x2e | 0x2f | 0x3b => (I32, 1, 2),
+            0x30 | 0x31 | 0x3c => (I64, 0, 1),
+            0x32 | 0x33 | 0x3d => (I64, 1, 2),
+            _ => (I64, 2, 4),
+        };
+        let address = self.scalar_arg(exponent)?;
+        let memory = address.0;
+        let offset = address.1;
+        if opcode >= 0x36 {
+            let stored = if memory > 0 {
+                Op::ExtraStore {
+                    ty,
+                    width,
+                    offset,
+                    memory: memory - 1,
+                }
+            } else {
+                Op::Store { ty, width, offset }
+            };
+            return Ok(stored);
+        }
+        let signed = matches!(opcode, 0x2c | 0x2e | 0x30 | 0x32 | 0x34);
+        let loaded = if memory == 0 {
+            Op::Load {
+                ty,
+                width,
+                signed,
+                offset,
+            }
+        } else {
+            Op::ExtraLoad {
+                ty,
+                width,
+                signed,
+                offset,
+                memory: memory - 1,
+            }
+        };
+        Ok(loaded)
+    }
+
+    fn vector_memory(&mut self, code: usize) -> Result<Op<'a>, Error>
+        ensures {
+            elim result [
+              | Ok op ↦ specs.VectorMemory code self.old.bytes.now op self.new.bytes.now
+              | Err _ ↦ ⊤
+            ]
+        }
+        ensures complete {
+            (op : types.Op) (rest : List ℕ) → specs.VectorMemory code self.old.bytes.now op rest
+              → (result ≡ Ok op) × (self.new.bytes.now ≡ rest)
+        }
+    {
+        let address = self.scalar_arg(vmem_exponent(code))?;
+        let memory = address.0;
+        let offset = address.1;
+        match code {
+            0..=10 | 92 | 93 => Ok(Op::VectorLoad(code, offset, memory)),
+            84..=87 => Ok(Op::VectorLoadLane(code, offset, self.byte()?, memory)),
+            11 => Ok(Op::VectorStore(code, offset, 0, memory)),
+            88..=91 => Ok(Op::VectorStore(code, offset, self.byte()?, memory)),
+            _ => Err(Error {
+                kind: Kind::Unsupported,
+                offset: self.offset(),
+            }),
+        }
+    }
+
+    fn block_type(&mut self) -> Result<Annotation, Error>
         ensures {
             elim result [
               | Ok ty ↦ specs.BlockType self.old.bytes.now ty self.new.bytes.now
               | Err _ ↦ ⊤
             ]
         }
+        ensures complete {
+            (ty : types.Annotation) (rest : List ℕ) → specs.BlockType self.old.bytes.now ty rest
+              → (result ≡ Ok ty) × (self.new.bytes.now ≡ rest)
+        }
     {
         let offset = self.offset();
+        let bytes = self.bytes;
         match self.byte()? {
-            0x40 => Ok(None),
-            0x7f => Ok(Some(ValueType::I32)),
-            0x7e => Ok(Some(ValueType::I64)),
-            _ => Err(Error {
-                kind: Kind::Unsupported,
-                offset,
-            }),
+            0x40 => Ok(Annotation::Inline(None)),
+            0x63 | 0x64 | 0x69..=0x74 | 0x7b..=0x7f => {
+                self.bytes = bytes;
+                Ok(Annotation::Inline(Some(self.value_type()?)))
+            }
+            _ => {
+                self.bytes = bytes;
+                let Some(idx) = block_index(&mut self.bytes, 5) else {
+                    return Err(Error {
+                        kind: Kind::Malformed,
+                        offset,
+                    });
+                };
+                Ok(Annotation::Indexed(idx))
+            }
         }
     }
 
-    pub(crate) fn op(&mut self) -> Result<Op, Error>
+    pub(crate) fn targets(&mut self, count: usize) -> Result<usize, Error>
+        ensures {
+            elim result [
+              | Ok depth ↦ (xs : List ℕ) × (length xs ≡ count)
+                  × TableLabels self.old.bytes.now xs depth self.new.bytes.now
+              | Err _ ↦ ⊤
+            ]
+        }
+        ensures complete {
+            (xs : List ℕ) (depth : ℕ) (rest : List ℕ) → length xs ≡ count
+              → TableLabels self.old.bytes.now xs depth rest
+              → (result ≡ Ok depth) × (self.new.bytes.now ≡ rest)
+        }
+    {
+        for target in 0..count {
+            let label = self.index()?;
+        }
+        let depth = self.index()?;
+        Ok(depth)
+    }
+
+    pub(crate) fn op(&mut self) -> Result<Op<'a>, Error>
         ensures {
             elim result [
               | Ok op ↦ specs.Decoded self.old.bytes.now op self.new.bytes.now
               | Err _ ↦ ⊤
             ]
+        }
+        ensures complete {
+            (op : types.Op) (rest : List ℕ) → specs.Decoded self.old.bytes.now op rest
+              → (result ≡ Ok op) × (self.new.bytes.now ≡ rest)
         }
     {
         let offset = self.offset();
@@ -403,65 +904,329 @@ impl<'a> Reader<'a> {
             0x22 => Op::LocalTee(self.index()?),
             0x23 => Op::GlobalGet(self.index()?),
             0x24 => Op::GlobalSet(self.index()?),
-            op @ (0x28 | 0x29 | 0x2c..=0x37 | 0x3a..=0x3e) => self.memory_op(op)?,
+            op @ 0x28..=0x3e => self.memory_op(op)?,
             0x3f => {
-                self.memory_index()?;
-                Op::MemorySize
+                let sizing = self.index()?;
+                if sizing == 0 {
+                    Op::MemorySize
+                } else {
+                    Op::ExtraSize(sizing - 1)
+                }
             }
             0x40 => {
-                self.memory_index()?;
-                Op::MemoryGrow
+                let growing = self.index()?;
+                if growing == 0 {
+                    Op::MemoryGrow
+                } else {
+                    Op::ExtraGrow(growing - 1)
+                }
             }
             0x41 => Op::I32Const(self.signed32()?),
             0x42 => Op::I64Const(self.signed64()?),
+            0x43 => Op::F32Const(self.raw32()?),
+            0x44 => Op::F64Const(self.raw64()?),
             0xfc => match self.index()? {
                 10 => {
-                    self.memory_index()?;
-                    self.memory_index()?;
-                    Op::MemoryCopy
+                    let destination = self.index()?;
+                    let source = self.index()?;
+                    if destination == 0 {
+                        if source == 0 {
+                            Op::MemoryCopy
+                        } else {
+                            Op::IndexedCopy(destination, source)
+                        }
+                    } else {
+                        Op::IndexedCopy(destination, source)
+                    }
                 }
                 11 => {
-                    self.memory_index()?;
-                    Op::MemoryFill
+                    let filling = self.index()?;
+                    if filling == 0 {
+                        Op::MemoryFill
+                    } else {
+                        Op::ExtraFill(filling - 1)
+                    }
+                }
+                code @ 0..=7 => Op::Saturate(code),
+                8 => {
+                    let segment = self.index()?;
+                    let initializing = self.index()?;
+                    if initializing == 0 {
+                        Op::MemoryInit(segment)
+                    } else {
+                        Op::ExtraInit(segment, initializing - 1)
+                    }
+                }
+                9 => {
+                    let dropped = self.index()?;
+                    Op::DataDrop(dropped)
+                }
+                16 => {
+                    let sized = self.index()?;
+                    Op::TableSize(sized)
+                }
+                17 => {
+                    let filled = self.index()?;
+                    Op::TableFill(filled)
+                }
+                14 => {
+                    let dst = self.index()?;
+                    let src = self.index()?;
+                    Op::TableCopy(dst, src)
+                }
+                15 => {
+                    let grown = self.index()?;
+                    Op::TableGrow(grown)
+                }
+                12 => {
+                    let elem = self.index()?;
+                    let target = self.index()?;
+                    Op::TableInit(elem, target)
+                }
+                13 => {
+                    let discarded = self.index()?;
+                    Op::ElemDrop(discarded)
                 }
                 _ => return Err(Error {
-                    kind: Kind::Unsupported,
+                    kind: Kind::Malformed,
                     offset,
                 }),
             },
-            _ => return Err(Error {
-                kind: Kind::Unsupported,
-                offset,
-            }),
+            0x1c => {
+                if self.index()? != 1 {
+                    return Err(Error {
+                        kind: Kind::Invalid,
+                        offset,
+                    });
+                }
+                Op::Select(Some(self.value_type()?))
+            }
+            0xfd => {
+                let code = self.index()?;
+                if code == 12 {
+                    Op::V128Const(self.raw128()?)
+                } else if vector_op(code) {
+                    Op::Vector(code)
+                } else if code >= 21 && code < 35 {
+                    Op::Lane(code, self.byte()?)
+                } else if code == 13 {
+                    Op::Shuffle(self.raw128()?)
+                } else if code == 82 {
+                    Op::Bitselect
+                } else if code < 12 || (code >= 84 && code < 94) {
+                    self.vector_memory(code)?
+                } else if code >= 256 && code < 276 {
+                    Op::Relaxed(code)
+                } else {
+                    return Err(Error {
+                        kind: Kind::Malformed,
+                        offset,
+                    });
+                }
+            }
+            0x0e => {
+                let count = self.index()?;
+                let targets = self.bytes;
+                Op::BrTable(targets, count, self.targets(count)?)
+            }
+            0x12 => Op::ReturnCall(self.index()?),
+            0xd0 => Op::RefNull(self.heap_type()?),
+            0x25 => Op::TableGet(self.index()?),
+            0x26 => Op::TableSet(self.index()?),
+            0x11 => Op::CallIndirect(self.index()?, self.index()?),
+            0x13 => Op::ReturnCallIndirect(self.index()?, self.index()?),
+            0xd2 => Op::RefFunc(self.index()?),
+            0x08 => Op::Throw(self.index()?),
+            _ => return Err(self.instruction_error(byte, offset)),
         };
         Ok(op)
     }
 }
 
-fn plain(byte: u8) -> Option<Op>
+fn vector_error(code: usize) -> Kind {
+    if matches!(code, 0..=13 | 21..=34 | 82 | 84..=93 | 256..=275) || vector_op(code) {
+        Kind::Invalid
+    } else {
+        Kind::Malformed
+    }
+}
+
+fn init_pop(stack: &mut Vec<u128>, invalid: Error) -> Result<u128, Error>
+    ensures { elim result [ Ok x ↦ stack.old ≡ stack.new ++ [ x ] | Err _ ↦ ⊤ ] }
+{
+    let Some(x) = stack.pop() else {
+        return Err(invalid);
+    };
+    Ok(x)
+}
+
+fn init_binary(opcode: u8, left: u128, right: u128) -> u128
+    requires { ((106 ≤ opcode) × (opcode < 109)) ⊎ ((124 ≤ opcode) × (opcode < 127)) }
+    ensures { result ≡ init_eval opcode left right }
+{
+    match opcode {
+        0x6a => ((left % 4294967296) as u32).wrapping_add((right % 4294967296) as u32) as u128,
+        0x6b => ((left % 4294967296) as u32).wrapping_sub((right % 4294967296) as u32) as u128,
+        0x6c => ((left % 4294967296) as u32).wrapping_mul((right % 4294967296) as u32) as u128,
+        0x7c => ((left % 18446744073709551616) as u64).wrapping_add(
+            (right % 18446744073709551616) as u64,
+        ) as u128,
+        0x7d => ((left % 18446744073709551616) as u64).wrapping_sub(
+            (right % 18446744073709551616) as u64,
+        ) as u128,
+        _ => ((left % 18446744073709551616) as u64).wrapping_mul(
+            (right % 18446744073709551616) as u64,
+        ) as u128,
+    }
+}
+
+pub(crate) fn block_index(input: &mut &[u8], left: u8) -> Option<usize>
+    ensures { (value : ℕ) → result ≡ Some value → BlockIndex left input.old.now value input.new.now }
+    ensures complete {
+        (value : ℕ) (rest : List ℕ) → left ≤ 5 → BlockIndex left input.old.now value rest
+          → (result ≡ Some value) × (input.new.now ≡ rest)
+    }
+{
+    let (first, tail) = input.split_first()?;
+    let byte = *first as usize;
+    *input = tail;
+    if left == 0 || (left == 1 && byte >= 16) {
+        return None;
+    }
+    if byte < 64 {
+        return Some(byte);
+    }
+    if byte < 128 {
+        return None;
+    }
+    let high = block_index(input, left - 1)?;
+    if high > 0x01ff_ffff {
+        return None;
+    }
+    Some(high * 128 + (byte - 128))
+}
+
+fn vmem_exponent(code: usize) -> usize
+    ensures { result ≡ vmem_exponent code × result ≤ 4 }
+{
+    match code {
+        0 | 11 => 4,
+        7 | 84 | 88 => 0,
+        8 | 85 | 89 => 1,
+        9 | 86 | 90 | 92 => 2,
+        _ => 3,
+    }
+}
+
+pub(crate) fn vmem_width(code: usize) -> usize
+    ensures { result ≡ 2 ^ vmem_exponent code × result ≤ 16 }
+{
+    match vmem_exponent(code) {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        3 => 8,
+        _ => 16,
+    }
+}
+
+ghost { from RattleWasm.Numeric use replacing };
+
+pub(crate) fn replacing(code: usize) -> bool
+    ensures { result ≡ replacing code }
+{
+    matches!(code, 23 | 26 | 28 | 30 | 32 | 34)
+}
+
+pub(crate) fn shifts(code: usize) -> bool
+    ensures { result ≡ shifts code }
+{
+    matches!(code, 107..=109 | 139..=141 | 171..=173 | 203..=205)
+}
+
+pub(crate) fn reduces(code: usize) -> bool
+    ensures { result ≡ reduces code }
+{
+    matches!(code, 83 | 99..=100 | 131..=132 | 163..=164 | 195..=196)
+}
+
+pub(crate) fn splats(code: usize) -> bool
+    ensures { result ≡ splats code }
+{
+    matches!(code, 15..=20)
+}
+
+pub(crate) fn vector_single(code: usize) -> bool
+    ensures { result ≡ single_code code }
+{
+    splats(code)
+        || reduces(code)
+        || matches!(code, 77 | 94..=98 | 103..=106 | 116..=117 | 122 | 124..=129 | 135..=138 | 148
+        | 160..=161 | 167..=170 | 192..=193 | 199..=202 | 224..=225 | 227 | 236..=237 | 239
+        | 248..=255)
+}
+
+ghost { from RattleWasm.Numeric use relaxed-arity as relaxed_arity };
+
+pub(crate) fn relaxed_arity(code: usize) -> usize
+    ensures { result ≡ relaxed_arity code }
+{
+    match code {
+        257..=260 => 1,
+        261..=268 | 275 => 3,
+        _ => 2,
+    }
+}
+
+fn integer_binary(code: usize) -> bool
+    ensures { result ≡ integer_code code }
+{
+    shifts(code)
+        || matches!(code, 14 | 78..=81 | 101..=102 | 110..=115 | 118..=121 | 123 | 130 | 133..=134 | 142..=147
+        | 149..=153 | 155..=159 | 174 | 177 | 181..=186 | 188..=191 | 206 | 209 | 213 | 220..=223)
+}
+
+pub(crate) fn vector_op(code: usize) -> bool
+    ensures { (result ≡ true) ↔ VectorOp code }
+{
+    let integer = integer_binary(code);
+    vector_single(code)
+        || integer
+        || matches!(code, 35..=64 | 65..=76 | 214..=219 | 228..=235 | 240..=247)
+}
+
+fn plain<'a>(byte: u8) -> Option<Op<'a>>
     ensures { result ≡ specs.plain-op byte }
 {
     match byte {
         0x00 => Some(Op::Unreachable),
+        0x01 => Some(Op::Nop),
         0x05 => Some(Op::Else),
         0x0b => Some(Op::End),
         0x0f => Some(Op::Return),
         0x1a => Some(Op::Drop),
-        0x1b => Some(Op::Select),
+        0x1b => Some(Op::Select(None)),
         0x45 => Some(Op::I32Eqz),
         0x46 => Some(Op::I32Eq),
         0x47 => Some(Op::I32Ne),
         0x48 => Some(Op::I32LtS),
         0x49 => Some(Op::I32LtU),
+        0x4a => Some(Op::I32GtS),
         0x4b => Some(Op::I32GtU),
+        0x4c => Some(Op::I32LeS),
         0x4d => Some(Op::I32LeU),
+        0x4e => Some(Op::I32GeS),
         0x4f => Some(Op::I32GeU),
         0x50 => Some(Op::I64Eqz),
         0x51 => Some(Op::I64Eq),
         0x52 => Some(Op::I64Ne),
+        0x53 => Some(Op::I64LtS),
         0x54 => Some(Op::I64LtU),
+        0x55 => Some(Op::I64GtS),
         0x56 => Some(Op::I64GtU),
+        0x57 => Some(Op::I64LeS),
         0x58 => Some(Op::I64LeU),
+        0x59 => Some(Op::I64GeS),
         0x5a => Some(Op::I64GeU),
         0x67 => Some(Op::I32Clz),
         0x68 => Some(Op::I32Ctz),
@@ -493,6 +1258,92 @@ fn plain(byte: u8) -> Option<Op>
         0xb2 => Some(Op::F32ConvertI32S),
         0xbc => Some(Op::I32ReinterpretF32),
         0xc0 => Some(Op::I32Extend8S),
+        0x69 => Some(Op::I32Popcnt),
+        0x7b => Some(Op::I64Popcnt),
+        0xc1 => Some(Op::I32Extend16S),
+        0xc2 => Some(Op::I64Extend8S),
+        0xc3 => Some(Op::I64Extend16S),
+        0xc4 => Some(Op::I64Extend32S),
+        0x75 => Some(Op::I32ShrS),
+        0x77 => Some(Op::I32Rotl),
+        0x78 => Some(Op::I32Rotr),
+        0x87 => Some(Op::I64ShrS),
+        0x89 => Some(Op::I64Rotl),
+        0x8a => Some(Op::I64Rotr),
+        0x6d => Some(Op::I32DivS),
+        0x6f => Some(Op::I32RemS),
+        0x7f => Some(Op::I64DivS),
+        0x81 => Some(Op::I64RemS),
+        0xd1 => Some(Op::RefIsNull),
+        0xd4 => Some(Op::RefAsNonNull),
+        _ => float_op(byte),
+    }
+}
+
+fn float_op<'a>(byte: u8) -> Option<Op<'a>>
+    ensures { result ≡ specs.float-op byte }
+{
+    match byte {
+        0x5b => Some(Op::F32Eq),
+        0x5c => Some(Op::F32Ne),
+        0x5d => Some(Op::F32Lt),
+        0x5e => Some(Op::F32Gt),
+        0x5f => Some(Op::F32Le),
+        0x60 => Some(Op::F32Ge),
+        0x8b => Some(Op::F32Abs),
+        0x8c => Some(Op::F32Neg),
+        0xbe => Some(Op::F32ReinterpretI32),
+        0x98 => Some(Op::F32Copysign),
+        0x8d => Some(Op::F32Ceil),
+        0x8e => Some(Op::F32Floor),
+        0x8f => Some(Op::F32Trunc),
+        0x90 => Some(Op::F32Nearest),
+        0x91 => Some(Op::F32Sqrt),
+        0x92 => Some(Op::F32Add),
+        0x93 => Some(Op::F32Sub),
+        0x94 => Some(Op::F32Mul),
+        0x95 => Some(Op::F32Div),
+        0x96 => Some(Op::F32Min),
+        0x97 => Some(Op::F32Max),
+        0x61 => Some(Op::F64Eq),
+        0x62 => Some(Op::F64Ne),
+        0x63 => Some(Op::F64Lt),
+        0x64 => Some(Op::F64Gt),
+        0x65 => Some(Op::F64Le),
+        0x66 => Some(Op::F64Ge),
+        0x99 => Some(Op::F64Abs),
+        0x9a => Some(Op::F64Neg),
+        0x9b => Some(Op::F64Ceil),
+        0x9c => Some(Op::F64Floor),
+        0x9d => Some(Op::F64Trunc),
+        0x9e => Some(Op::F64Nearest),
+        0x9f => Some(Op::F64Sqrt),
+        0xbf => Some(Op::F64ReinterpretI64),
+        0xbd => Some(Op::I64ReinterpretF64),
+        0xa6 => Some(Op::F64Copysign),
+        0xa0 => Some(Op::F64Add),
+        0xa1 => Some(Op::F64Sub),
+        0xa2 => Some(Op::F64Mul),
+        0xa3 => Some(Op::F64Div),
+        0xa4 => Some(Op::F64Min),
+        0xa5 => Some(Op::F64Max),
+        0xb3 => Some(Op::F32ConvertI32U),
+        0xb4 => Some(Op::F32ConvertI64S),
+        0xb5 => Some(Op::F32ConvertI64U),
+        0xb6 => Some(Op::F32DemoteF64),
+        0xb7 => Some(Op::F64ConvertI32S),
+        0xb8 => Some(Op::F64ConvertI32U),
+        0xb9 => Some(Op::F64ConvertI64S),
+        0xba => Some(Op::F64ConvertI64U),
+        0xbb => Some(Op::F64PromoteF32),
+        0xa8 => Some(Op::Truncate(0)),
+        0xa9 => Some(Op::Truncate(1)),
+        0xaa => Some(Op::Truncate(2)),
+        0xab => Some(Op::Truncate(3)),
+        0xae => Some(Op::Truncate(4)),
+        0xaf => Some(Op::Truncate(5)),
+        0xb0 => Some(Op::Truncate(6)),
+        0xb1 => Some(Op::Truncate(7)),
         _ => None,
     }
 }

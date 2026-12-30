@@ -1,0 +1,83 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleWasm.CoreControl use CoreTrace, control-simulates, follow
+from RattleWasm.CoreLimits use
+    TraceFits, measured-trace, peak-frames, peak-memory, peak-operands, steps
+from RattleWasm.Machine use Config, Run, Step, halt, next
+from RattleWasm.Module use Module
+from std.Path use refl, ◌≡◌
+
+pub data Exact {ℓ} {C : Type ℓ} (advance : C → C → Type ℓ) : ℕ → C → C → Type ℓ where
+  done : {c : C} → Exact advance zero c c
+  later : {n : ℕ} {a b c : C} → advance a b → Exact advance n b c → Exact advance (suc n) a c
+
+pub exact-machine-run : {m : Module} {n : ℕ} {a b : Config} → Exact (Step m) n a b → Run m n a b
+exact-machine-run done = halt
+exact-machine-run (later step rest) = next step (exact-machine-run rest)
+
+pub control-exact : {m : Module} {n : ℕ} {a b : Config} → CoreTrace m n a b → Exact (Step m) n a b
+control-exact RattleWasm.CoreControl.done = done
+control-exact (follow step rest) = later (control-simulates step) (control-exact rest)
+
+pub exact-cost : {m : Module} {n : ℕ} {a b : Config} (trace : Exact (Step m) n a b)
+    → steps (exact-machine-run trace) ≡ n
+unfolding exact-machine-run
+exact-cost done = refl
+exact-cost (later step rest) = rw (exact-cost rest) refl
+
+pub control-demand : {m : Module} {n : ℕ} {a b : Config}
+    → CoreTrace m n a b
+    → (run : Run m n a b) × (steps run ≡ n)
+      × TraceFits m (peak-frames run) (peak-operands run) (peak-memory run) run
+control-demand trace =
+    let exact = control-exact trace in
+    let run = exact-machine-run exact in (run, exact-cost exact, measured-trace run)
+
+pub simulate-exact {ℓ} :
+    {m : Module} {Core : Type ℓ} (core-step : Core → Core → Type ℓ)
+    (relates : Config → Core → Type ℓ)
+    (forward : (a b : Config) (c : Core)
+      → Step m a b
+      → relates a c
+      → (d : Core) × core-step c d × relates b d)
+    {n : ℕ} {a b : Config} (initial : Core)
+    → relates a initial
+    → Exact (Step m) n a b
+    → (last : Core) × Exact core-step n initial last × relates b last
+simulate-exact core-step relates forward initial related done = (initial, done, related)
+simulate-exact core-step relates forward initial related (later {b = b} {c = c} s rest) =
+    let first = forward _ b initial s related in
+    let tail = simulate-exact core-step relates forward first.0 first.2 rest in
+    (tail.0, later first.1 tail.1, tail.2)
+
+pub machine-prefix : {m : Module} (states : ℕ → Config)
+    → ((n : ℕ) → Step m (states n) (states (suc n)))
+    → (n : ℕ) → Exact (Step m) n (states zero) (states n)
+machine-prefix states steps zero = done
+machine-prefix states steps (suc n) = append-one (machine-prefix states steps n) (steps n)
+  where
+    append-one : {m : Module} {k : ℕ} {a b c : Config}
+        → Exact (Step m) k a b
+        → Step m b c
+        → Exact (Step m) (suc k) a c
+    append-one done s = later s done
+    append-one (later s rest) tail = later s (append-one rest tail)
+
+pub core-prefix {ℓ} :
+    {m : Module} {Core : Type ℓ} (core-step : Core → Core → Type ℓ)
+    (relates : Config → Core → Type ℓ)
+    (forward : (a b : Config) (c : Core)
+      → Step m a b
+      → relates a c
+      → (d : Core) × core-step c d × relates b d)
+    (states : ℕ → Config) (steps : (n : ℕ) → Step m (states n) (states (suc n))) (initial : Core)
+    (related : relates (states zero) initial) (n : ℕ)
+    → (last : Core) × Exact core-step n initial last
+      × relates (states n) last
+      × Run m n (states zero) (states n)
+core-prefix core-step relates forward states steps initial related n =
+    let machine = machine-prefix states steps n in
+    let core = simulate-exact core-step relates forward initial related machine in
+    (core.0, core.1, core.2, exact-machine-run machine)

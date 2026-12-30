@@ -1,0 +1,492 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim use ⊥
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleWasm.Binary use Unsigned
+from RattleWasm.CoreState use
+    CoreRef, CoreStore, CoreValue, RefRel, RefsRel, StoreRel, TablesRel, ValueRel, i32, i64,
+    more-refs, more-tables, no-refs, no-tables, tables-write, word32, word64
+from RattleWasm.Machine use
+    Bytewise, Frame, Label, Step, Store, active, blank, copy-fault, copy-indexed,
+    copy-indexed-fault, entries-of, faulted, fill-fault, fill-of, fill-of-store, frame, global-set,
+    grown-pages, init-fault, init-of, init-of-store, is-dropped, memory-at, memory-copy,
+    memory-fill, memory-grow, memory-init, outside-at, pages, payload, repeated, repeated-length,
+    set-memory, slice-length, store-read-at, table-copy, table-copy-fault, table-fill,
+    table-fill-fault, table-grow, table-init, table-init-fault
+from RattleWasm.Memory use Access, Grow, Store as Written, extend
+from RattleWasm.Module use
+    Element, Limits, MemoryEntry, Module, Segment, bounded-entry, bounded-entry-wide,
+    unbounded-entry, unbounded-entry-wide
+from RattleWasm.Typing use Table
+from native.Bool use eqb
+from native.List use
+    drop, get_elem?, get_or, get_or-set-ne, get_or-set_same, length, length-append, set, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+abbrev pub BulkEffect : List ℕ → List ℕ → ℕ → ℕ → ℕ → List ℕ → Type 0
+BulkEffect before source target start count after =
+    Access (length source) start count true
+    × Written before target (take count (drop start source)) true after
+
+pub bulk-snapshot : {before source after : List ℕ} {target start count : ℕ}
+    → BulkEffect before source target start count after
+    → take count (drop target after) ≡ take count (drop start source)
+bulk-snapshot {source = source} {start = start} {count = count} (src, written) =
+    let size = slice-length source start count src in store-read-at written size
+
+pub bulk-outside : {before source after : List ℕ} {target start count : ℕ}
+    → BulkEffect before source target start count after
+    → (take target after ≡ take target before)
+      × (drop (target + count) after ≡ drop (target + count) before)
+bulk-outside {source = source} {start = start} {count = count} (src, written) =
+    outside-at written (slice-length source start count src)
+
+abbrev pub FillEffect : List ℕ → ℕ → ℕ → ℕ → List ℕ → Type 0
+FillEffect before target value count after = Written before target (repeated count value) true after
+
+pub memory-fill-effect :
+    {m : Module} {r target byte count : ℕ} {bytes first rest stack ls : List ℕ}
+    {labels : List Label} {cs : List Frame} {st : Store}
+    → Unsigned 5 bytes 11 first
+    → Unsigned 5 first 0 rest
+    → Access (length st.memory) target count true
+    → Step m (active (frame r (252 ∷ bytes) (count ∷ byte ∷ target ∷ stack) ls labels) cs st) (
+        active
+          (frame r rest stack ls labels)
+          cs
+          (record st { memory = fill-of st.memory target (byte % 256) count }))
+      × FillEffect st.memory target (byte % 256) count (fill-of st.memory target (byte % 256) count)
+memory-fill-effect op idx fits = (memory-fill op idx fits, fill-of-store fits)
+
+pub table-fill-effect :
+    {m : Module} {r dst target value count : ℕ} {bytes more rest stack ls cells : List ℕ}
+    {labels : List Label} {cs : List Frame} {st : Store}
+    → Unsigned 5 bytes 17 more
+    → Unsigned 5 more dst rest
+    → get_elem? st.tables dst ≡ some cells
+    → Access (length cells) target count true
+    → Step m (active (frame r (252 ∷ bytes) (count ∷ value ∷ target ∷ stack) ls labels) cs st) (
+        active
+          (frame r rest stack ls labels)
+          cs
+          (record st { tables = set st.tables dst (fill-of cells target value count) }))
+      × FillEffect cells target value count (fill-of cells target value count)
+table-fill-effect op idx cells fits = (table-fill op idx cells fits, fill-of-store fits)
+
+pub copy-effect :
+    {m : Module} {r target source count : ℕ} {bytes first second rest stack ls : List ℕ}
+    {labels : List Label} {cs : List Frame} {st : Store}
+    → Unsigned 5 bytes 10 first
+    → Unsigned 5 first 0 second
+    → Unsigned 5 second 0 rest
+    → Access (length st.memory) target count true
+    → Access (length st.memory) source count true
+    → Step m (active (frame r (252 ∷ bytes) (count ∷ source ∷ target ∷ stack) ls labels) cs st) (
+        active
+          (frame r rest stack ls labels)
+          cs
+          (record st { memory = init-of st.memory st.memory target source count }))
+      × BulkEffect st.memory st.memory target source count
+          (init-of st.memory st.memory target source count)
+copy-effect op dst src fits sourceFits =
+    (memory-copy op dst src fits sourceFits, (sourceFits, init-of-store fits sourceFits))
+
+pub indexed-copy-effect :
+    {m : Module} {r dst src target source count : ℕ}
+    {bytes first second rest stack ls targetBytes sourceBytes : List ℕ} {labels : List Label}
+    {cs : List Frame} {st : Store}
+    → Unsigned 5 bytes 10 first
+    → Unsigned 5 first dst second
+    → Unsigned 5 second src rest
+    → memory-at st dst ≡ some targetBytes
+    → memory-at st src ≡ some sourceBytes
+    → Access (length targetBytes) target count true
+    → Access (length sourceBytes) source count true
+    → Step m (active (frame r (252 ∷ bytes) (count ∷ source ∷ target ∷ stack) ls labels) cs st) (
+        active
+          (frame r rest stack ls labels)
+          cs
+          (set-memory st dst (init-of targetBytes sourceBytes target source count)))
+      × BulkEffect targetBytes sourceBytes target source count
+          (init-of targetBytes sourceBytes target source count)
+indexed-copy-effect op dst src target source fits sourceFits =
+    (copy-indexed op dst src target source fits sourceFits, (sourceFits,
+      init-of-store fits sourceFits))
+
+pub memory-init-effect :
+    {m : Module} {r target source count index : ℕ} {bytes first second rest stack ls : List ℕ}
+    {labels : List Label} {cs : List Frame} {st : Store} {segment : Segment}
+    → Unsigned 5 bytes 8 first
+    → Unsigned 5 first index second
+    → Unsigned 5 second 0 rest
+    → get_elem? m.segments index ≡ some segment
+    → Access (length st.memory) target count true
+    → Access (length (payload segment (is-dropped index st.dropped))) source count true
+    → Bytewise (take count (drop source (payload segment (is-dropped index st.dropped))))
+    → Step m (active (frame r (252 ∷ bytes) (count ∷ source ∷ target ∷ stack) ls labels) cs st) (
+        active (frame r rest stack ls labels) cs (record st {
+          memory =
+              init-of st.memory (payload segment (is-dropped index st.dropped)) target source count;
+        }))
+      × BulkEffect st.memory
+          (payload segment (is-dropped index st.dropped))
+          target source count
+          (init-of st.memory (payload segment (is-dropped index st.dropped)) target source count)
+memory-init-effect op idx mem segment target source bytes =
+    (memory-init op idx mem segment target source bytes, (source, init-of-store target source))
+
+pub table-init-effect :
+    {m : Module} {r idx dst target source count : ℕ} {bytes more tail rest stack ls cells : List ℕ}
+    {labels : List Label} {cs : List Frame} {st : Store} {e : Element}
+    → Unsigned 5 bytes 12 more
+    → Unsigned 5 more idx tail
+    → Unsigned 5 tail dst rest
+    → get_elem? m.elements idx ≡ some e
+    → get_elem? st.tables dst ≡ some cells
+    → Access (length cells) target count true
+    → Access (length (entries-of e (is-dropped idx st.dropped-elements))) source count true
+    → ((a n : ℕ)
+        → get_elem? (take count (drop source (entries-of e (is-dropped idx st.dropped-elements)))) a
+          ≡ some n
+        → n < 4294967297)
+    → Step m (active (frame r (252 ∷ bytes) (count ∷ source ∷ target ∷ stack) ls labels) cs st) (
+        active (frame r rest stack ls labels) cs (record st {
+          tables = set st.tables dst (
+              init-of cells
+                (entries-of e (is-dropped idx st.dropped-elements))
+                target source count);
+        }))
+      × BulkEffect cells
+          (entries-of e (is-dropped idx st.dropped-elements))
+          target source count
+          (init-of cells (entries-of e (is-dropped idx st.dropped-elements)) target source count)
+table-init-effect op idx dst element cells target source entries =
+    (table-init op idx dst element cells target source entries, (source,
+      init-of-store target source))
+
+pub table-copy-effect :
+    {m : Module} {r dst src target source count : ℕ}
+    {bytes more tail rest stack ls cells sourceCells : List ℕ} {labels : List Label}
+    {cs : List Frame} {st : Store}
+    → Unsigned 5 bytes 14 more
+    → Unsigned 5 more dst tail
+    → Unsigned 5 tail src rest
+    → get_elem? st.tables dst ≡ some cells
+    → get_elem? st.tables src ≡ some sourceCells
+    → Access (length cells) target count true
+    → Access (length sourceCells) source count true
+    → Step m (active (frame r (252 ∷ bytes) (count ∷ source ∷ target ∷ stack) ls labels) cs st) (
+        active (frame r rest stack ls labels) cs (record st {
+          tables = set st.tables dst (init-of cells sourceCells target source count);
+        }))
+      × BulkEffect cells sourceCells target source count
+          (init-of cells sourceCells target source count)
+table-copy-effect op dst src dstCells srcCells fits sourceFits =
+    (table-copy op dst src dstCells srcCells fits sourceFits, (sourceFits,
+      init-of-store fits sourceFits))
+
+pub copy-bound-fault :
+    {m : Module} {r target source count : ℕ} {bytes first second rest stack ls : List ℕ}
+    {labels : List Label} {cs : List Frame} {st : Store}
+    → Unsigned 5 bytes 10 first
+    → Unsigned 5 first 0 second
+    → Unsigned 5 second 0 rest
+    → (Access (length st.memory) target count false)
+      ⊎ (Access (length st.memory) source count false)
+    → Step m
+        (active (frame r (252 ∷ bytes) (count ∷ source ∷ target ∷ stack) ls labels) cs st)
+        (faulted st)
+copy-bound-fault op dst src failed = copy-fault op dst src failed
+
+pub memory-fill-bound-fault :
+    {m : Module} {r target byte count : ℕ} {bytes first rest stack ls : List ℕ}
+    {labels : List Label} {cs : List Frame} {st : Store}
+    → Unsigned 5 bytes 11 first
+    → Unsigned 5 first 0 rest
+    → Access (length st.memory) target count false
+    → Step m
+        (active (frame r (252 ∷ bytes) (count ∷ byte ∷ target ∷ stack) ls labels) cs st)
+        (faulted st)
+memory-fill-bound-fault op idx failed = fill-fault op idx failed
+
+pub table-fill-bound-fault :
+    {m : Module} {r dst target value count : ℕ} {bytes more rest stack ls cells : List ℕ}
+    {labels : List Label} {cs : List Frame} {st : Store}
+    → Unsigned 5 bytes 17 more
+    → Unsigned 5 more dst rest
+    → get_elem? st.tables dst ≡ some cells
+    → Access (length cells) target count false
+    → Step m
+        (active (frame r (252 ∷ bytes) (count ∷ value ∷ target ∷ stack) ls labels) cs st)
+        (faulted st)
+table-fill-bound-fault op idx cells failed = table-fill-fault op idx cells failed
+
+pub memory-init-bound-fault :
+    {m : Module} {r target source count index : ℕ} {bytes first second rest stack ls : List ℕ}
+    {labels : List Label} {cs : List Frame} {st : Store} {segment : Segment}
+    → Unsigned 5 bytes 8 first
+    → Unsigned 5 first index second
+    → Unsigned 5 second 0 rest
+    → get_elem? m.segments index ≡ some segment
+    → (Access (length st.memory) target count false)
+      ⊎ (Access (length (payload segment (is-dropped index st.dropped))) source count false)
+    → Step m
+        (active (frame r (252 ∷ bytes) (count ∷ source ∷ target ∷ stack) ls labels) cs st)
+        (faulted st)
+memory-init-bound-fault op idx mem segment failed = init-fault op idx mem segment failed
+
+pub table-init-bound-fault :
+    {m : Module} {r idx dst target source count : ℕ} {bytes more tail rest stack ls cells : List ℕ}
+    {labels : List Label} {cs : List Frame} {st : Store} {e : Element}
+    → Unsigned 5 bytes 12 more
+    → Unsigned 5 more idx tail
+    → Unsigned 5 tail dst rest
+    → get_elem? m.elements idx ≡ some e
+    → get_elem? st.tables dst ≡ some cells
+    → (Access (length cells) target count false)
+      ⊎ (Access (length (entries-of e (is-dropped idx st.dropped-elements))) source count false)
+    → Step m
+        (active (frame r (252 ∷ bytes) (count ∷ source ∷ target ∷ stack) ls labels) cs st)
+        (faulted st)
+table-init-bound-fault op idx dst element cells failed =
+    table-init-fault op idx dst element cells failed
+
+pub indexed-copy-bound-fault :
+    {m : Module} {r dst src target source count : ℕ}
+    {bytes first second rest stack ls targetBytes sourceBytes : List ℕ} {labels : List Label}
+    {cs : List Frame} {st : Store}
+    → Unsigned 5 bytes 10 first
+    → Unsigned 5 first dst second
+    → Unsigned 5 second src rest
+    → memory-at st dst ≡ some targetBytes
+    → memory-at st src ≡ some sourceBytes
+    → (Access (length targetBytes) target count false)
+      ⊎ (Access (length sourceBytes) source count false)
+    → Step m
+        (active (frame r (252 ∷ bytes) (count ∷ source ∷ target ∷ stack) ls labels) cs st)
+        (faulted st)
+indexed-copy-bound-fault op dst src target source failed =
+    copy-indexed-fault op dst src target source failed
+
+pub table-copy-bound-fault :
+    {m : Module} {r dst src target source count : ℕ}
+    {bytes more tail rest stack ls cells sourceCells : List ℕ} {labels : List Label}
+    {cs : List Frame} {st : Store}
+    → Unsigned 5 bytes 14 more
+    → Unsigned 5 more dst tail
+    → Unsigned 5 tail src rest
+    → get_elem? st.tables dst ≡ some cells
+    → get_elem? st.tables src ≡ some sourceCells
+    → (Access (length cells) target count false) ⊎ (Access (length sourceCells) source count false)
+    → Step m
+        (active (frame r (252 ∷ bytes) (count ∷ source ∷ target ∷ stack) ls labels) cs st)
+        (faulted st)
+table-copy-bound-fault op dst src dstCells srcCells failed =
+    table-copy-fault op dst src dstCells srcCells failed
+
+pub global-write-effect :
+    {m : Module} {r index value : ℕ} {bytes rest stack ls : List ℕ} {labels : List Label}
+    {cs : List Frame} {st : Store}
+    → Unsigned 5 bytes index rest
+    → index < length st.globals
+    → Step m (active (frame r (36 ∷ bytes) (value ∷ stack) ls labels) cs st) (
+        active
+          (frame r rest stack ls labels)
+          cs
+          (record st { globals = set st.globals index value }))
+global-write-effect op valid = global-set op valid
+
+pub global-write-read :
+    {m : Module} {r index value : ℕ} {bytes rest stack ls : List ℕ} {labels : List Label}
+    {cs : List Frame} {st : Store}
+    → Unsigned 5 bytes index rest
+    → index < length st.globals
+    → (Step m (active (frame r (36 ∷ bytes) (value ∷ stack) ls labels) cs st) (
+        active
+          (frame r rest stack ls labels)
+          cs
+          (record st { globals = set st.globals index value })))
+      × (get_or (set st.globals index value) index 0 ≡ value)
+      × ((other : ℕ)
+          → (index ≡ other → ⊥)
+          → get_or (set st.globals index value) other 0 ≡ get_or st.globals other 0)
+global-write-read {index = index} {value = value} {st = st} op valid = (global-set op valid,
+    get_or-set_same st.globals index value 0 valid,
+    λ other ne. get_or-set-ne st.globals index other value 0 ne)
+
+pub memory-grow-bound :
+    {m : Module} {r delta : ℕ} {l : Limits} {bytes rest stack ls : List ℕ} {labels : List Label}
+    {cs : List Frame} {st : Store}
+    → Unsigned 5 bytes 0 rest
+    → m.memory ≡ some l
+    → pages st.memory + delta ≤ l.maximum
+    → Step m (active (frame r (64 ∷ bytes) (delta ∷ stack) ls labels) cs st) (
+        active
+          (frame r rest (pages st.memory ∷ stack) ls labels)
+          cs
+          (record st { memory = st.memory ++ blank (delta * 65536) }))
+      × Grow l.maximum (pages st.memory) delta (pages st.memory) (pages st.memory + delta)
+memory-grow-bound op mem bound = (memory-grow op mem bound, extend bound)
+
+pub table-grow-bound :
+    {m : Module} {r idx delta value : ℕ} {bytes more rest stack ls cells : List ℕ}
+    {labels : List Label} {cs : List Frame} {st : Store} {t : Table}
+    → Unsigned 5 bytes 15 more
+    → Unsigned 5 more idx rest
+    → get_elem? m.tables idx ≡ some t
+    → get_elem? st.tables idx ≡ some cells
+    → length cells + delta < 2 ^ 32
+    → ((maximum : ℕ) → t.maximum ≡ some maximum → length cells + delta ≤ maximum)
+    → Step m (active (frame r (252 ∷ bytes) (delta ∷ value ∷ stack) ls labels) cs st) (
+        active
+          (frame r rest (length cells ∷ stack) ls labels)
+          cs
+          (record st { tables = set st.tables idx (cells ++ repeated delta value) }))
+      × (length (cells ++ repeated delta value) ≡ length cells + delta)
+table-grow-bound {delta = delta} {value = value} {cells = cells} op idx ty stored width maximum =
+    (table-grow op idx ty stored width maximum,
+      rw (length-append, repeated-length delta value) refl)
+
+abbrev copies : ℕ → CoreRef → List CoreRef
+copies zero _ = []
+copies (suc n) ref = ref ∷ copies n ref
+
+abbrev address : Bool → ℕ → CoreValue
+address false = i32
+address true = i64
+
+abbrev ceiling : Bool → ℕ
+ceiling wide = 2 ^ (cond wide 64 32) - 1
+
+pub data TableGrowth (t : Table) (idx delta : ℕ) (ref : CoreRef) (before : CoreStore)
+    : CoreValue → CoreStore → Type 0 where
+  table-failed : {xs : List CoreRef}
+      → get_elem? before.tables idx ≡ some xs
+      → TableGrowth t idx delta ref before (address t.wide (ceiling t.wide)) before
+  table-extended : {xs : List CoreRef}
+      → get_elem? before.tables idx ≡ some xs
+      → length xs + delta ≤ ceiling t.wide
+      → ((bound : ℕ) → t.maximum ≡ some bound → length xs + delta ≤ bound)
+      → TableGrowth t idx delta ref before
+          (address t.wide (length xs))
+          (record before { tables = set before.tables idx (xs ++ copies delta ref) })
+
+row-at : {rows : List (List ℕ)} {tables : List (List CoreRef)} {idx : ℕ} {cells : List ℕ}
+    → TablesRel rows tables
+    → get_elem? rows idx ≡ some cells
+    → (xs : List CoreRef) × (get_elem? tables idx ≡ some xs) × RefsRel cells xs
+row-at no-tables found = absurd cc
+row-at {idx = zero} (more-tables row rest) found = (_, refl, grind (row, found))
+row-at {idx = suc i} (more-tables row rest) found = row-at rest found
+
+row-length : {ns : List ℕ} {xs : List CoreRef} → RefsRel ns xs → length ns ≡ length xs
+row-length no-refs = refl
+row-length (more-refs _ rest) = rw (row-length rest) refl
+
+extend-row : {ns : List ℕ} {xs : List CoreRef} {n : ℕ} {ref : CoreRef} (delta : ℕ)
+    → RefsRel ns xs
+    → RefRel n ref
+    → RefsRel (ns ++ repeated delta n) (xs ++ copies delta ref)
+extend-row zero no-refs _ = no-refs
+extend-row (suc delta) no-refs elem = more-refs elem (extend-row delta no-refs elem)
+extend-row delta (more-refs item rest) elem = more-refs item (extend-row delta rest elem)
+
+address-rel : (wide : Bool) (n : ℕ) → ValueRel n (address wide n)
+address-rel false n = word32
+address-rel true n = word64
+
+fits-table : (wide : Bool) (size : ℕ) → size < 2 ^ 32 → size ≤ ceiling wide
+fits-table false _ fits = omega
+fits-table true _ fits = omega
+
+failure-bits : (wide : Bool) → cond wide (2 ^ 64 - 1) (2 ^ 32 - 1) ≡ ceiling wide
+failure-bits false = refl
+failure-bits true = refl
+
+abbrev pub TableGrowthResult :
+    Table → ℕ → ℕ → ℕ → ℕ → List (List ℕ) → List (List ℕ) → ℕ → ℕ → Type 0
+TableGrowthResult t idx delta value previous before after budget remaining =
+    ((previous ≡ cond t.wide (2 ^ 64 - 1) (2 ^ 32 - 1)) × (after ≡ before) × (remaining ≡ budget))
+    ⊎ ((cells : List ℕ) × (get_elem? before idx ≡ some cells)
+        × (previous ≡ length cells)
+        × (length cells + delta < 2 ^ 32)
+        × ((bound : ℕ) → t.maximum ≡ some bound → length cells + delta ≤ bound)
+        × (after ≡ set before idx (cells ++ repeated delta value))
+        × (remaining + delta ≡ budget))
+
+pub table-growth-refines :
+    {t : Table} {idx delta value previous budget remaining : ℕ} {ref : CoreRef} {st : Store}
+    {core : CoreStore} {after : List (List ℕ)} {old : List ℕ}
+    → StoreRel st core
+    → RefRel value ref
+    → get_elem? st.tables idx ≡ some old
+    → TableGrowthResult t idx delta value previous st.tables after budget remaining
+    → (result : CoreValue) × (final : CoreStore) × TableGrowth t idx delta ref core result final
+      × ValueRel previous result
+      × StoreRel (record st { tables = after }) final
+table-growth-refines {t = t} rel entry stored (inl (prev, same, _)) =
+    let (_, found, _) = row-at rel.tables stored in
+    (_, _, table-failed found, rw (prev, failure-bits t.wide) (address-rel t.wide _), rw same rel)
+table-growth-refines {t = t} {delta = delta} rel entry _
+      (inr (cells, stored, prev, fits, bound, written, _)) =
+    let (xs, found, row) = row-at rel.tables stored in
+    let equal = row-length row in
+    (_, _, table-extended found (fits-table t.wide _ (rw equal at fits)) (rw equal at bound),
+      rw (prev, equal) (address-rel t.wide _),
+      record {
+        globals = rel.globals;
+        memory = rel.memory;
+        extra = rel.extra;
+        dropped = rel.dropped;
+        tables = rw written (tables-write rel.tables stored found (extend-row delta row entry));
+        dropped-elements = rel.dropped-elements;
+      })
+
+abbrev pub MemoryGrowthResult : Limits → ℕ → ℕ → List ℕ → List ℕ → ℕ → ℕ → Type 0
+MemoryGrowthResult l delta previous before after budget remaining =
+    ((previous ≡ 4294967295) × (after ≡ before) × (remaining ≤ budget))
+    ⊎ ((previous ≡ pages before)
+        × (pages before + delta ≤ l.maximum)
+        × (after ≡ before ++ blank (delta * 65536))
+        × (remaining + delta ≡ budget)
+        × (previous < 4294967295))
+
+abbrev page-limit : Bool → ℕ
+page-limit wide = 2 ^ (cond wide 64 32 - 16)
+
+pub decoded-page-limit :
+    {input rest : List ℕ} {l : Limits} → MemoryEntry input l rest → l.maximum ≤ page-limit l.wide
+decoded-page-limit (unbounded-entry _ _) = omega
+decoded-page-limit (bounded-entry _ _ _ bound) = bound
+decoded-page-limit (unbounded-entry-wide _ _) = omega
+decoded-page-limit (bounded-entry-wide _ _ _ bound) = bound
+
+pub data MemoryGrowth (l : Limits) (delta : ℕ) (before : List ℕ) : CoreValue → List ℕ → Type 0 where
+  memory-failed : MemoryGrowth l delta before (address l.wide (ceiling l.wide)) before
+  memory-extended : {after : List ℕ}
+      → pages after ≡ pages before + delta
+      → pages after ≤ l.maximum
+      → pages after ≤ page-limit l.wide
+      → after ≡ before ++ blank (delta * 65536)
+      → MemoryGrowth l delta before (address l.wide (pages before)) after
+
+pub memory-growth-refines :
+    {l : Limits} {delta previous bits budget remaining : ℕ} {before after : List ℕ}
+    → l.maximum ≤ page-limit l.wide
+    → MemoryGrowthResult l delta previous before after budget remaining
+    → bits ≡ cond (eqb previous 4294967295) (cond l.wide (2 ^ 64 - 1) (2 ^ 32 - 1)) previous
+    → (result : CoreValue) × MemoryGrowth l delta before result after × ValueRel bits result
+memory-growth-refines {l = l} _ (inl (sentinel, same, _)) returned =
+    (address l.wide (ceiling l.wide), rw same memory-failed,
+      rw (returned, sentinel, failure-bits l.wide) (address-rel l.wide _))
+memory-growth-refines {l = l} {delta = delta} {previous = previous} {before = before}
+      {after = after} limit (inr (old, fits, extended, _, small)) returned =
+    let size : pages after ≡ pages before + delta = rw extended (grown-pages before delta) in
+    let success : eqb previous 4294967295 ≡ false = grind small in
+    (_, memory-extended size (rw size fits) (rw size omega) extended,
+      rw (returned, success, old) (address-rel l.wide _))

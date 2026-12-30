@@ -3,14 +3,45 @@
 
 from RattleGenerated.Prelude use ThisTarget
 mod Ends ⦃this_target : ThisTarget⦄ where
-from Prim.Native.Nat use ℕ
-from RattleWasm.Binary use Signed32, Signed64, Unsigned, Unsigned64
+from Rattle.wasm.specs use ScalarArg
+from Rattle.wasm.crate.proofs.Unique use scalar-same, model-arg, extra-arg, varg-same
+from RattleWasm.Typing use ExtraArg, load-extra, store-extra, size-extra, grow-extra, copy-indexed, fill-extra, init-extra
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from RattleWasm.Binary use Float32, Float64, float-rest, double-rest, Signed32, Signed64, Unsigned, Unsigned64
+from RattleWasm.Binary use Vector128, vector-halves
+from RattleWasm.Binary use BlockIndex, index-terminal, index-continued, index-unsigned
+from RattleWasm.Numeric use i32, i64, f32, f64, v128, funcref, externref, bottom
+from RattleWasm.Typing use Signature, Header, short-header, indexed-header, inline, block-type
+from RattleWasm.Typing use nullable-header, Written, written-short, written-func, written-extern, written-rest
+from RattleWasm.Numeric use VectorOp, vector-not-const, not-lane, not-shuffle, not-bitselect
+from RattleWasm.Numeric use not-vmem
+from RattleWasm.Typing use VArg, vload, vload-lane, vstore
+from RattleWasm.Typing use vector-shuffle, vector-select
+from RattleWasm.Typing use relaxed-one, relaxed-two, relaxed-three, indirect, tail-indirect
+from RattleWasm.Typing use lane-get, lane-put, vector-const, vector-op, vector-unary
+from RattleWasm.Numeric use trunc168, trunc169, trunc170, trunc171, trunc174, trunc175, trunc176, trunc177
 from RattleWasm.Numeric use BinaryOp, Scalar, UnaryOp
+from RattleWasm.Numeric use
+    divs32 as b-divs32, rems32 as b-rems32, divs64 as b-divs64, rems64 as b-rems64,
+    sar32 as b-sar32, rotl32 as b-rotl32, rotr32 as b-rotr32,
+    sar64 as b-sar64, rotl64 as b-rotl64, rotr64 as b-rotr64,
+    pop32 as u-pop32, pop64 as u-pop64, extend16 as u-extend16, extend8-wide as u-extend8-wide,
+    extend16-wide as u-extend16-wide, extend32-wide as u-extend32-wide
 from RattleWasm.Numeric use eqz32 as u-eqz32, eqz64 as u-eqz64, clz32 as u-clz32,
     ctz32 as u-ctz32, clz64 as u-clz64, ctz64 as u-ctz64, convert as u-convert,
+    fceil as u-fceil, ffloor as u-ffloor, ftrunc as u-ftrunc, fnearest as u-fnearest, fsqrt as u-fsqrt, fadd as b-fadd, fsub as b-fsub, fmul as b-fmul, fdiv as b-fdiv, fmin as b-fmin, fmax as b-fmax,
+    deq as b-deq, dne as b-dne, dlt as b-dlt, dgt as b-dgt, dle as b-dle, dge as b-dge,
+    dabs as u-dabs, dneg as u-dneg, dceil as u-dceil, dfloor as u-dfloor, dtrunc as u-dtrunc, dnearest as u-dnearest, dsqrt as u-dsqrt,
+    to-f32-u32 as u-to-f32-u32, to-f32-s64 as u-to-f32-s64, to-f32-u64 as u-to-f32-u64, demote as u-demote, to-f64-s32 as u-to-f64-s32, to-f64-u32 as u-to-f64-u32, to-f64-s64 as u-to-f64-s64, to-f64-u64 as u-to-f64-u64, promote as u-promote,
+    as-double as u-as-double, double-bits as u-double-bits,
+    double-sign as b-double-sign, dadd as b-dadd, dsub as b-dsub, dmul as b-dmul, ddiv as b-ddiv, dmin as b-dmin, dmax as b-dmax,
+    fabs as u-fabs, fneg as u-fneg, as-float as u-as-float, copy-sign as b-copy-sign,
     reinterpret as u-reinterpret, extend8 as u-extend8, wrap as u-wrap, extend-s as u-extend-s,
     extend-u as u-extend-u
-from RattleWasm.Numeric use eq32 as b-eq32, ne32 as b-ne32, lts32 as b-lts32, lt32 as b-lt32,
+from RattleWasm.Numeric use feq as b-feq, fne as b-fne, flt as b-flt, fgt as b-fgt, fle as b-fle, fge as b-fge,
+    eq32 as b-eq32, ne32 as b-ne32, lts32 as b-lts32, lt32 as b-lt32,
+    gts32 as b-gts32, les32 as b-les32, ges32 as b-ges32, lts64 as b-lts64, gts64 as b-gts64,
+    les64 as b-les64, ges64 as b-ges64,
     gtu32 as b-gtu32, leu32 as b-leu32, ge32 as b-ge32, eq64 as b-eq64, ne64 as b-ne64,
     lt64 as b-lt64, gt64 as b-gt64, le64 as b-le64, ge64 as b-ge64, add32 as b-add32,
     sub32 as b-sub32, mul32 as b-mul32, div32 as b-div32, rem32 as b-rem32, and32 as b-and32,
@@ -18,43 +49,90 @@ from RattleWasm.Numeric use eq32 as b-eq32, ne32 as b-ne32, lts32 as b-lts32, lt
     sub64 as b-sub64, mul64 as b-mul64, div64 as b-div64, rem64 as b-rem64, and64 as b-and64,
     or64 as b-or64, xor64 as b-xor64, shl64 as b-shl64, shr64 as b-shr64
 from RattleWasm.Typing use
-    Context, Expression, Labels, MemArg, Step, aligned, indexed, is-memory,
-    block, br, br-if, end, if-else, if-then, loop, next,
-    add, add32, call, const, const64, discard, eq, extend-s, extend-u, get, global-get, global-set,
-    gt-u, le-u, leave, load, lt-s, memory-copy, memory-fill, memory-grow, memory-size, mul, ne,
-    or32, select, set, store, sub, tee, trap, unary-op, binary-op, wrap
-from Rattle.wasm.crate.proofs.Unique use
-    signed32-rest, signed64-rest, unsigned-rest, unsigned-value, unsigned64-rest
+    Context, Expression, Labels, MemArg, Step, is-memory,
+    open-block, br, br-if, br-table, end, open-else, open-if, open-loop, next,
+    add, add32, call, tail-call, throw-tag, const, const64, float32, float64, discard, eq, extend-s, extend-u, get, global-get, global-set, nop,
+    table-get, table-set, table-size, table-fill, table-copy, table-grow, table-init, elem-drop,
+    gt-u, le-u, leave, load, lt-s, memory-copy, memory-init, data-drop, truncate, truncate-sat, memory-fill, memory-grow, memory-size, mul, ne,
+    or32, typed-select, select, select-bottom, ref-null, ref-is-null, ref-func, ref-as-non-null,
+    ref-as-non-null-bottom, set, store, sub, tee, trap, unary-op, binary-op, wrap
+from RattleWasm.Binary use
+    signed32-rest, signed64-rest, table-unique, unsigned-rest, unsigned-value
 from native.Bool use eqb
 from std.Bool use Bool, false, not, true, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use Option
-from std.Path use refl, ◌≡◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 abbrev pub index-byte : ℕ → Bool
-index-byte b = eqb b 16 || eqb b 32 || eqb b 33 || eqb b 34 || eqb b 35 || eqb b 36 || eqb b 63
-    || eqb b 64
+index-byte b = eqb b 16 || eqb b 18 || eqb b 32 || eqb b 33 || eqb b 34 || eqb b 35 || eqb b 36
+    || eqb b 37 || eqb b 38 || eqb b 63 || eqb b 64 || eqb b 210 || eqb b 8
 
 abbrev pub control : ℕ → Bool
 control b = eqb b 2 || eqb b 3 || eqb b 4 || eqb b 5 || eqb b 11 || eqb b 12 || eqb b 13
+    || eqb b 14
 
 abbrev pub bare-byte : ℕ → Bool
-bare-byte b = not (index-byte b || eqb b 65 || eqb b 66 || is-memory b || eqb b 252 || control b)
+bare-byte b = not (eqb b 28 || index-byte b || eqb b 65 || eqb b 66 || eqb b 67 || eqb b 68
+    || is-memory b || eqb b 17 || eqb b 19 || eqb b 208 || eqb b 252 || eqb b 253 || control b)
 
 pub data Shape : ℕ → List ℕ → List ℕ → Type 0 where
   bare : {b : ℕ} {bytes : List ℕ} → bare-byte b ≡ true → Shape b bytes bytes
   index : {b v : ℕ} {bytes rest : List ℕ} → index-byte b ≡ true → Unsigned 5 bytes v rest
       → Shape b bytes rest
+  indirect-shape : {idx tab : ℕ} {bytes middle rest : List ℕ}
+      → Unsigned 5 bytes idx middle → Unsigned 5 middle tab rest → Shape 17 bytes rest
+  tail-indirect-shape : {idx tab : ℕ} {bytes middle rest : List ℕ}
+      → Unsigned 5 bytes idx middle → Unsigned 5 middle tab rest → Shape 19 bytes rest
   signed : {v : ℕ} {bytes rest : List ℕ} → Signed32 5 bytes v rest → Shape 65 bytes rest
   signed64 : {v : ℕ} {bytes rest : List ℕ} → Signed64 10 bytes v rest → Shape 66 bytes rest
-  memory : {b e v : ℕ} {bytes rest : List ℕ} → is-memory b ≡ true → MemArg e bytes v rest
+  floating : {v : ℕ} {bytes rest : List ℕ} → Float32 bytes v rest → Shape 67 bytes rest
+  floating64 : {v : ℕ} {bytes rest : List ℕ} → Float64 bytes v rest → Shape 68 bytes rest
+  memory : {b e i v : ℕ} {bytes rest : List ℕ} → is-memory b ≡ true → ScalarArg e bytes i v rest
       → Shape b bytes rest
-  copy : {bytes first second rest : List ℕ}
-      → Unsigned 5 bytes 10 first → Unsigned 5 first 0 second → Unsigned 5 second 0 rest
+  copy : {bytes first second rest : List ℕ} {dst src : ℕ}
+      → Unsigned 5 bytes 10 first → Unsigned 5 first dst second → Unsigned 5 second src rest
       → Shape 252 bytes rest
-  fill : {bytes first rest : List ℕ} → Unsigned 5 bytes 11 first → Unsigned 5 first 0 rest
+  init-shape : {bytes first second rest : List ℕ} {i dst : ℕ}
+      → Unsigned 5 bytes 8 first → Unsigned 5 first i second → Unsigned 5 second dst rest
       → Shape 252 bytes rest
+  drop-data-shape : {bytes first rest : List ℕ} {i : ℕ}
+      → Unsigned 5 bytes 9 first → Unsigned 5 first i rest → Shape 252 bytes rest
+  table-init-shape : {bytes first second rest : List ℕ} {idx dst : ℕ}
+      → Unsigned 5 bytes 12 first → Unsigned 5 first idx second → Unsigned 5 second dst rest
+      → Shape 252 bytes rest
+  elem-drop-shape : {bytes first rest : List ℕ} {idx : ℕ}
+      → Unsigned 5 bytes 13 first → Unsigned 5 first idx rest → Shape 252 bytes rest
+  table-size-shape : {bytes first rest : List ℕ} {i : ℕ}
+      → Unsigned 5 bytes 16 first → Unsigned 5 first i rest → Shape 252 bytes rest
+  table-fill-shape : {bytes first rest : List ℕ} {i : ℕ}
+      → Unsigned 5 bytes 17 first → Unsigned 5 first i rest → Shape 252 bytes rest
+  table-copy-shape : {bytes first second rest : List ℕ} {dst src : ℕ}
+      → Unsigned 5 bytes 14 first → Unsigned 5 first dst second → Unsigned 5 second src rest
+      → Shape 252 bytes rest
+  table-grow-shape : {bytes first rest : List ℕ} {i : ℕ}
+      → Unsigned 5 bytes 15 first → Unsigned 5 first i rest → Shape 252 bytes rest
+  annotated : {bytes more rest : List ℕ} {ty : Scalar}
+      → Unsigned 5 bytes 1 more → Written more ty rest → Shape 28 bytes rest
+  null-shape : {t : ℕ} {rest : List ℕ} → Shape 208 (t ∷ rest) rest
+  sat : {code : ℕ} {bytes rest : List ℕ} → Unsigned 5 bytes code rest → code < 8 → Shape 252 bytes rest
+  fill : {bytes first rest : List ℕ} {dst : ℕ} → Unsigned 5 bytes 11 first → Unsigned 5 first dst rest
+      → Shape 252 bytes rest
+  vector-literal : {bytes more rest : List ℕ} {v : ℕ}
+      → Unsigned 5 bytes 12 more → Vector128 more v rest → Shape 253 bytes rest
+  shuffle-shape : {bytes more rest : List ℕ} {p : ℕ}
+      → Unsigned 5 bytes 13 more → Vector128 more p rest → Shape 253 bytes rest
+  bitselect-shape : {bytes rest : List ℕ} → Unsigned 5 bytes 82 rest → Shape 253 bytes rest
+  vector-lane : {bytes rest : List ℕ} {k i : ℕ}
+      → Unsigned 5 bytes k (i ∷ rest) → 21 ≤ k → k < 35 → Shape 253 bytes rest
+  vector-numeric : {bytes rest : List ℕ} {k : ℕ}
+      → Unsigned 5 bytes k rest → VectorOp k → Shape 253 bytes rest
+  relaxed-shape : {bytes rest : List ℕ} {k : ℕ}
+      → Unsigned 5 bytes k rest → 256 ≤ k → k < 276 → Shape 253 bytes rest
+  vector-memory : {bytes more rest : List ℕ} {k i mem offset : ℕ}
+      → Unsigned 5 bytes k more → (k < 12) ⊎ ((84 ≤ k) × (k < 94))
+      → VArg k i mem offset more rest → Shape 253 bytes rest
 
 unary-bare : {op : ℕ} {a b : Scalar} {f : ℕ → ℕ} → UnaryOp op a b f → bare-byte op ≡ true
 unary-bare u-eqz32 = refl
@@ -65,7 +143,39 @@ unary-bare u-clz64 = refl
 unary-bare u-ctz64 = refl
 unary-bare u-convert = refl
 unary-bare u-reinterpret = refl
+unary-bare u-fabs = refl
+unary-bare u-dabs = refl
+unary-bare u-dneg = refl
+unary-bare u-dceil = refl
+unary-bare u-dfloor = refl
+unary-bare u-dtrunc = refl
+unary-bare u-dnearest = refl
+unary-bare u-dsqrt = refl
+unary-bare u-to-f32-u32 = refl
+unary-bare u-to-f32-s64 = refl
+unary-bare u-to-f32-u64 = refl
+unary-bare u-demote = refl
+unary-bare u-to-f64-s32 = refl
+unary-bare u-to-f64-u32 = refl
+unary-bare u-to-f64-s64 = refl
+unary-bare u-to-f64-u64 = refl
+unary-bare u-promote = refl
+unary-bare u-as-double = refl
+unary-bare u-double-bits = refl
+unary-bare u-fceil = refl
+unary-bare u-ffloor = refl
+unary-bare u-ftrunc = refl
+unary-bare u-fnearest = refl
+unary-bare u-fsqrt = refl
+unary-bare u-fneg = refl
+unary-bare u-as-float = refl
 unary-bare u-extend8 = refl
+unary-bare u-pop32 = refl
+unary-bare u-pop64 = refl
+unary-bare u-extend16 = refl
+unary-bare u-extend8-wide = refl
+unary-bare u-extend16-wide = refl
+unary-bare u-extend32-wide = refl
 unary-bare u-wrap = refl
 unary-bare u-extend-s = refl
 unary-bare u-extend-u = refl
@@ -77,14 +187,47 @@ binary-bare b-ne32 = refl
 binary-bare b-lts32 = refl
 binary-bare b-lt32 = refl
 binary-bare b-gtu32 = refl
+binary-bare b-gts32 = refl
+binary-bare b-les32 = refl
+binary-bare b-ges32 = refl
 binary-bare b-leu32 = refl
 binary-bare b-ge32 = refl
 binary-bare b-eq64 = refl
 binary-bare b-ne64 = refl
 binary-bare b-lt64 = refl
 binary-bare b-gt64 = refl
+binary-bare b-lts64 = refl
+binary-bare b-gts64 = refl
+binary-bare b-les64 = refl
+binary-bare b-ges64 = refl
 binary-bare b-le64 = refl
 binary-bare b-ge64 = refl
+binary-bare b-feq = refl
+binary-bare b-fne = refl
+binary-bare b-flt = refl
+binary-bare b-fgt = refl
+binary-bare b-fle = refl
+binary-bare b-fge = refl
+binary-bare b-copy-sign = refl
+binary-bare b-deq = refl
+binary-bare b-dne = refl
+binary-bare b-dlt = refl
+binary-bare b-dgt = refl
+binary-bare b-dle = refl
+binary-bare b-dge = refl
+binary-bare b-double-sign = refl
+binary-bare b-dadd = refl
+binary-bare b-dsub = refl
+binary-bare b-dmul = refl
+binary-bare b-ddiv = refl
+binary-bare b-dmin = refl
+binary-bare b-dmax = refl
+binary-bare b-fadd = refl
+binary-bare b-fsub = refl
+binary-bare b-fmul = refl
+binary-bare b-fdiv = refl
+binary-bare b-fmin = refl
+binary-bare b-fmax = refl
 binary-bare b-add32 = refl
 binary-bare b-sub32 = refl
 binary-bare b-mul32 = refl
@@ -94,6 +237,11 @@ binary-bare b-and32 = refl
 binary-bare b-or32 = refl
 binary-bare b-xor32 = refl
 binary-bare b-shl32 = refl
+binary-bare b-sar32 = refl
+binary-bare b-rotl32 = refl
+binary-bare b-rotr32 = refl
+binary-bare b-divs32 = refl
+binary-bare b-rems32 = refl
 binary-bare b-shr32 = refl
 binary-bare b-add64 = refl
 binary-bare b-sub64 = refl
@@ -104,6 +252,11 @@ binary-bare b-and64 = refl
 binary-bare b-or64 = refl
 binary-bare b-xor64 = refl
 binary-bare b-shl64 = refl
+binary-bare b-sar64 = refl
+binary-bare b-rotl64 = refl
+binary-bare b-rotr64 = refl
+binary-bare b-divs64 = refl
+binary-bare b-rems64 = refl
 binary-bare b-shr64 = refl
 
 pub shape-of : {c : Context} {b : ℕ} {bytes rest : List ℕ} {x y : List Scalar}
@@ -111,8 +264,20 @@ pub shape-of : {c : Context} {b : ℕ} {bytes rest : List ℕ} {x y : List Scala
 shape-of trap = bare refl
 shape-of leave = bare refl
 shape-of discard = bare refl
-shape-of select = bare refl
+shape-of nop = bare refl
+shape-of (typed-select u w) = annotated u w
+shape-of (select _) = bare refl
+shape-of select-bottom = bare refl
+shape-of (ref-null _) = null-shape
+shape-of (ref-is-null _) = bare refl
+shape-of (ref-as-non-null _) = bare refl
+shape-of ref-as-non-null-bottom = bare refl
+shape-of (ref-func u _ _) = index refl u
 shape-of (call u _) = index refl u
+shape-of (tail-call u _ _) = index refl u
+shape-of (throw-tag u _ _ _) = index refl u
+shape-of (indirect u v _ _ _) = indirect-shape u v
+shape-of (tail-indirect u v _ _ _ _) = tail-indirect-shape u v
 shape-of (get u _) = index refl u
 shape-of (set u _) = index refl u
 shape-of (tee u _) = index refl u
@@ -133,67 +298,173 @@ shape-of wrap = bare refl
 shape-of extend-s = bare refl
 shape-of extend-u = bare refl
 shape-of (const64 s) = signed64 s
+shape-of (float32 s) = floating s
+shape-of (float64 s) = floating64 s
 shape-of (global-get u _) = index refl u
 shape-of (global-set u _ _) = index refl u
-shape-of (load _ h _ m) = memory h m
-shape-of (store _ h _ m) = memory h m
+shape-of (table-get u _) = index refl u
+shape-of (table-set u _) = index refl u
+shape-of (table-size a b _) = table-size-shape a b
+shape-of (table-fill a b _) = table-fill-shape a b
+shape-of (table-copy a b c _ _ _) = table-copy-shape a b c
+shape-of (table-grow a b _) = table-grow-shape a b
+shape-of (table-init a b c _ _) = table-init-shape a b c
+shape-of (elem-drop a b _) = elem-drop-shape a b
+shape-of (load _ h _ m _) = memory h (model-arg m)
+shape-of (store _ h _ m _) = memory h (model-arg m)
+shape-of (load-extra _ h _ m _) = memory h (extra-arg m)
+shape-of (store-extra _ h _ m _) = memory h (extra-arg m)
 shape-of (memory-size _ u) = index refl u
 shape-of (memory-grow _ u) = index refl u
+shape-of (size-extra u _) = index refl u
+shape-of (grow-extra u _) = index refl u
 shape-of (memory-copy _ a b d) = copy a b d
+shape-of (copy-indexed a b d _ _) = copy a b d
+shape-of (fill-extra a b _) = fill a b
+shape-of (init-extra a b d _ _ _) = init-shape a b d
+shape-of (memory-init _ a b d _ _) = init-shape a b d
+shape-of (data-drop a b _ _) = drop-data-shape a b
+shape-of (truncate trunc168) = bare refl
+shape-of (truncate trunc169) = bare refl
+shape-of (truncate trunc170) = bare refl
+shape-of (truncate trunc171) = bare refl
+shape-of (truncate trunc174) = bare refl
+shape-of (truncate trunc175) = bare refl
+shape-of (truncate trunc176) = bare refl
+shape-of (truncate trunc177) = bare refl
+shape-of (truncate-sat u h) = sat u h
+shape-of (lane-get u lo hi _ _) = vector-lane u lo hi
+shape-of (lane-put u lo hi _ _) = vector-lane u lo hi
+shape-of (vector-const u v) = vector-literal u v
+shape-of (vector-shuffle u p _) = shuffle-shape u p
+shape-of (vector-select u) = bitselect-shape u
+shape-of (vector-op u op _) = vector-numeric u op
+shape-of (vector-unary u op _) = vector-numeric u op
+shape-of (relaxed-one u lo hi _) = relaxed-shape u lo hi
+shape-of (relaxed-two u lo hi _) = relaxed-shape u lo hi
+shape-of (relaxed-three u lo hi _) = relaxed-shape u lo hi
+shape-of (vload _ u code a _) = vector-memory u (grind_qf only (code)) a
+shape-of (vload-lane _ u lo hi a _ _) = vector-memory u (inr (lo, omega)) a
+shape-of (vstore _ u code a _ _) = vector-memory u (grind_qf only (code)) a
 shape-of (memory-fill _ a b) = fill a b
 
 pub shape-control : {b : ℕ} {bytes rest : List ℕ} → Shape b bytes rest → control b ≡ false
 shape-control (bare h) = grind (h)
 shape-control (index h _) = grind (h)
+shape-control (indirect-shape _ _) = refl
+shape-control (tail-indirect-shape _ _) = refl
 shape-control (signed _) = refl
 shape-control (signed64 _) = refl
+shape-control (floating _) = refl
+shape-control (floating64 _) = refl
 shape-control (memory h _) = grind (h)
 shape-control (copy _ _ _) = refl
+shape-control (init-shape _ _ _) = refl
+shape-control (drop-data-shape _ _) = refl
+shape-control (table-size-shape _ _) = refl
+shape-control (table-fill-shape _ _) = refl
+shape-control (table-copy-shape _ _ _) = refl
+shape-control (table-grow-shape _ _) = refl
+shape-control (table-init-shape _ _ _) = refl
+shape-control (elem-drop-shape _ _) = refl
 shape-control (fill _ _) = refl
+shape-control (annotated _ _) = refl
+shape-control null-shape = refl
+shape-control (sat _ _) = refl
+shape-control (vector-literal _ _) = refl
+shape-control (shuffle-shape _ _) = refl
+shape-control (bitselect-shape _) = refl
+shape-control (vector-numeric _ _) = refl
+shape-control (relaxed-shape _ _ _) = refl
+shape-control (vector-lane _ _ _) = refl
+shape-control (vector-memory _ _ _) = refl
 
 pub memarg-rest : {e f v w : ℕ} {input r s : List ℕ}
     → MemArg e input v r → MemArg f input w s → r ≡ s
-memarg-rest (aligned a _ _ x _) (aligned b _ _ y _) =
-    unsigned64-rest x (rw (← unsigned-rest a b) at y)
-memarg-rest (aligned a x _ _ _) (indexed b y _ _ _ _ _) =
-    absurd (omega (unsigned-value a b, x, y))
-memarg-rest (indexed a y _ _ _ _ _) (aligned b x _ _ _) =
-    absurd (omega (unsigned-value a b, x, y))
-memarg-rest (indexed a _ _ i _ x _) (indexed b _ _ j _ y _) =
-    let middle = unsigned-rest a b in
-    let index = unsigned-rest i (rw (← middle) at j) in
-    unsigned64-rest x (rw (← index) at y)
+memarg-rest a b = (scalar-same (model-arg a) (model-arg b)).2
+
+pub extra-rest : {e f i j v w : ℕ} {input r s : List ℕ}
+    → ExtraArg e input i v r → ExtraArg f input j w s → r ≡ s
+extra-rest a b = (scalar-same (extra-arg a) (extra-arg b)).2
+
+pub primary-extra-absurd : {e f j v w : ℕ} {input r s : List ℕ}
+    → MemArg e input v r → ExtraArg f input j w s → ⊥
+primary-extra-absurd a b = omega ((scalar-same (model-arg a) (extra-arg b)).0)
+
+pub vector-rest : {bytes r s : List ℕ} {v w : ℕ}
+    → Vector128 bytes v r → Vector128 bytes w s → r ≡ s
+vector-rest (vector-halves a b) (vector-halves c d) =
+    double-rest b (rw (← double-rest a c) at d)
+
+pub vector-distinct : {bytes r s : List ℕ} {k : ℕ}
+    → Unsigned 5 bytes 12 r → Unsigned 5 bytes k s → VectorOp k → ⊥
+vector-distinct u v op =
+    vector-not-const (rw (← unsigned-value u v) at op)
 
 pub shape-rest : {b : ℕ} {bytes r s : List ℕ} → Shape b bytes r → Shape b bytes s → r ≡ s
 shape-rest (bare _) (bare _) = refl
 shape-rest (bare h) (index k _) = absurd (grind (h, k))
 shape-rest (bare h) (signed _) = absurd (grind (h))
 shape-rest (bare h) (signed64 _) = absurd (grind (h))
+shape-rest (bare h) (floating _) = absurd (grind (h))
+shape-rest (bare h) (floating64 _) = absurd (grind (h))
 shape-rest (bare h) (memory k _) = absurd (grind (h, k))
 shape-rest (bare h) (copy _ _ _) = absurd (grind (h))
 shape-rest (bare h) (fill _ _) = absurd (grind (h))
+shape-rest (bare h) (sat _ _) = absurd (grind (h))
+shape-rest (bare h) (annotated _ _) = absurd (grind (h))
 shape-rest (index k _) (bare h) = absurd (grind (h, k))
 shape-rest (index _ a) (index _ b) = unsigned-rest a b
+shape-rest (bare h) (indirect-shape _ _) = absurd (grind h)
+shape-rest (index h _) (indirect-shape _ _) = absurd (grind h)
+shape-rest (memory h _) (indirect-shape _ _) = absurd (grind h)
+shape-rest (indirect-shape _ _) (bare h) = absurd (grind h)
+shape-rest (indirect-shape _ _) (index h _) = absurd (grind h)
+shape-rest (indirect-shape _ _) (memory h _) = absurd (grind h)
+shape-rest (indirect-shape a b) (indirect-shape x y) = unsigned-rest b (rw (← unsigned-rest a x) at y)
+shape-rest (bare h) (tail-indirect-shape _ _) = absurd (grind h)
+shape-rest (index h _) (tail-indirect-shape _ _) = absurd (grind h)
+shape-rest (memory h _) (tail-indirect-shape _ _) = absurd (grind h)
+shape-rest (tail-indirect-shape _ _) (bare h) = absurd (grind h)
+shape-rest (tail-indirect-shape _ _) (index h _) = absurd (grind h)
+shape-rest (tail-indirect-shape _ _) (memory h _) = absurd (grind h)
+shape-rest (tail-indirect-shape a b) (tail-indirect-shape x y) = unsigned-rest b (rw (← unsigned-rest a x) at y)
 shape-rest (index k _) (signed _) = absurd (grind (k))
 shape-rest (index k _) (signed64 _) = absurd (grind (k))
+shape-rest (index k _) (floating _) = absurd (grind (k))
+shape-rest (index k _) (floating64 _) = absurd (grind (k))
 shape-rest (index k _) (memory h _) = absurd (grind (h, k))
 shape-rest (index k _) (copy _ _ _) = absurd (grind (k))
 shape-rest (index k _) (fill _ _) = absurd (grind (k))
+shape-rest (index k _) (sat _ _) = absurd (grind (k))
+shape-rest (index k _) (annotated _ _) = absurd (grind (k))
 shape-rest (signed _) (bare h) = absurd (grind (h))
 shape-rest (signed _) (index k _) = absurd (grind (k))
 shape-rest (signed a) (signed b) = signed32-rest a b
 shape-rest (signed _) (memory h _) = absurd (grind (h))
 shape-rest (signed64 _) (bare h) = absurd (grind (h))
+shape-rest (floating _) (bare h) = absurd (grind (h))
+shape-rest (floating64 _) (bare h) = absurd (grind (h))
 shape-rest (signed64 _) (index k _) = absurd (grind (k))
+shape-rest (floating _) (index k _) = absurd (grind (k))
+shape-rest (floating64 _) (index k _) = absurd (grind (k))
 shape-rest (signed64 a) (signed64 b) = signed64-rest a b
+shape-rest (floating a) (floating b) = float-rest a b
+shape-rest (floating64 a) (floating64 b) = double-rest a b
 shape-rest (signed64 _) (memory h _) = absurd (grind (h))
+shape-rest (floating _) (memory h _) = absurd (grind (h))
+shape-rest (floating64 _) (memory h _) = absurd (grind (h))
 shape-rest (memory k _) (bare h) = absurd (grind (h, k))
 shape-rest (memory h _) (index k _) = absurd (grind (h, k))
 shape-rest (memory h _) (signed _) = absurd (grind (h))
 shape-rest (memory h _) (signed64 _) = absurd (grind (h))
-shape-rest (memory _ a) (memory _ b) = memarg-rest a b
+shape-rest (memory h _) (floating _) = absurd (grind (h))
+shape-rest (memory h _) (floating64 _) = absurd (grind (h))
+shape-rest (memory _ a) (memory _ b) = (scalar-same a b).2
 shape-rest (memory h _) (copy _ _ _) = absurd (grind (h))
 shape-rest (memory h _) (fill _ _) = absurd (grind (h))
+shape-rest (memory h _) (sat _ _) = absurd (grind (h))
+shape-rest (memory h _) (annotated _ _) = absurd (grind (h))
 shape-rest (copy _ _ _) (bare h) = absurd (grind (h))
 shape-rest (copy _ _ _) (index k _) = absurd (grind (k))
 shape-rest (copy _ _ _) (memory h _) = absurd (grind (h))
@@ -203,12 +474,298 @@ shape-rest (copy a b d) (copy a' b' d') =
     unsigned-rest d (rw (← second) at d')
 shape-rest (copy a _ _) (fill a' _) = absurd (grind (unsigned-value a a'))
 shape-rest (fill _ _) (bare h) = absurd (grind (h))
+shape-rest (sat _ _) (bare h) = absurd (grind (h))
+shape-rest (annotated _ _) (bare h) = absurd (grind (h))
 shape-rest (fill _ _) (index k _) = absurd (grind (k))
+shape-rest (sat _ _) (index k _) = absurd (grind (k))
+shape-rest (annotated _ _) (index k _) = absurd (grind (k))
 shape-rest (fill _ _) (memory h _) = absurd (grind (h))
+shape-rest (sat _ _) (memory h _) = absurd (grind (h))
+shape-rest (annotated _ _) (memory h _) = absurd (grind (h))
 shape-rest (fill a _) (copy a' _ _) = absurd (grind (unsigned-value a a'))
 shape-rest (fill a b) (fill a' b') =
     let first = unsigned-rest a a' in
     unsigned-rest b (rw (← first) at b')
+
+shape-rest (sat u h) (fill v _) = absurd (omega (h, unsigned-value u v))
+shape-rest (sat u h) (copy v _ _) = absurd (omega (h, unsigned-value u v))
+shape-rest (fill v _) (sat u h) = absurd (omega (h, unsigned-value u v))
+shape-rest (copy v _ _) (sat u h) = absurd (omega (h, unsigned-value u v))
+shape-rest (annotated u a) (annotated v b) = written-rest a (rw (← unsigned-rest u v) at b)
+shape-rest (bare h) null-shape = absurd (grind (h))
+shape-rest (index h _) null-shape = absurd (grind (h))
+shape-rest (memory h _) null-shape = absurd (grind (h))
+shape-rest null-shape (bare h) = absurd (grind (h))
+shape-rest null-shape (index h _) = absurd (grind (h))
+shape-rest null-shape (memory h _) = absurd (grind (h))
+shape-rest null-shape null-shape = refl
+shape-rest (sat u _) (sat v _) = unsigned-rest u v
+shape-rest (bare h) (init-shape _ _ _) = absurd (grind h)
+shape-rest (bare h) (drop-data-shape _ _) = absurd (grind h)
+shape-rest (index k _) (init-shape _ _ _) = absurd (grind k)
+shape-rest (index k _) (drop-data-shape _ _) = absurd (grind k)
+shape-rest (memory h _) (init-shape _ _ _) = absurd (grind h)
+shape-rest (memory h _) (drop-data-shape _ _) = absurd (grind h)
+shape-rest (init-shape _ _ _) (bare h) = absurd (grind h)
+shape-rest (drop-data-shape _ _) (bare h) = absurd (grind h)
+shape-rest (init-shape _ _ _) (index k _) = absurd (grind k)
+shape-rest (drop-data-shape _ _) (index k _) = absurd (grind k)
+shape-rest (init-shape _ _ _) (memory h _) = absurd (grind h)
+shape-rest (drop-data-shape _ _) (memory h _) = absurd (grind h)
+shape-rest (init-shape a _ _) (copy b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (copy a _ _) (init-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (init-shape a _ _) (fill b _) = absurd (omega (unsigned-value a b))
+shape-rest (fill a _) (init-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (init-shape a _ _) (sat b h) = absurd (omega (unsigned-value a b, h))
+shape-rest (sat a h) (init-shape b _ _) = absurd (omega (unsigned-value a b, h))
+shape-rest (drop-data-shape a _) (copy b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (copy a _ _) (drop-data-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (drop-data-shape a _) (fill b _) = absurd (omega (unsigned-value a b))
+shape-rest (fill a _) (drop-data-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (drop-data-shape a _) (sat b h) = absurd (omega (unsigned-value a b, h))
+shape-rest (sat a h) (drop-data-shape b _) = absurd (omega (unsigned-value a b, h))
+shape-rest (init-shape a _ _) (drop-data-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (drop-data-shape a _) (init-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (init-shape a b c) (init-shape x y z) =
+    let second = unsigned-rest b (rw (← unsigned-rest a x) at y) in
+    unsigned-rest c (rw (← second) at z)
+shape-rest (drop-data-shape a b) (drop-data-shape x y) =
+    unsigned-rest b (rw (← unsigned-rest a x) at y)
+shape-rest (bare h) (table-size-shape _ _) = absurd (grind h)
+shape-rest (index k _) (table-size-shape _ _) = absurd (grind k)
+shape-rest (memory h _) (table-size-shape _ _) = absurd (grind h)
+shape-rest (table-size-shape _ _) (bare h) = absurd (grind h)
+shape-rest (table-size-shape _ _) (index k _) = absurd (grind k)
+shape-rest (table-size-shape _ _) (memory h _) = absurd (grind h)
+shape-rest (table-size-shape a _) (copy b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (copy a _ _) (table-size-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-size-shape a _) (fill b _) = absurd (omega (unsigned-value a b))
+shape-rest (fill a _) (table-size-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-size-shape a _) (sat b h) = absurd (omega (unsigned-value a b, h))
+shape-rest (sat a h) (table-size-shape b _) = absurd (omega (unsigned-value a b, h))
+shape-rest (init-shape a _ _) (table-size-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-size-shape a _) (init-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (drop-data-shape a _) (table-size-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-size-shape a _) (drop-data-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-size-shape a b) (table-size-shape x y) =
+    unsigned-rest b (rw (← unsigned-rest a x) at y)
+shape-rest (bare h) (table-fill-shape _ _) = absurd (grind h)
+shape-rest (index k _) (table-fill-shape _ _) = absurd (grind k)
+shape-rest (memory h _) (table-fill-shape _ _) = absurd (grind h)
+shape-rest (table-fill-shape _ _) (bare h) = absurd (grind h)
+shape-rest (table-fill-shape _ _) (index k _) = absurd (grind k)
+shape-rest (table-fill-shape _ _) (memory h _) = absurd (grind h)
+shape-rest (table-fill-shape a _) (copy b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (copy a _ _) (table-fill-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-fill-shape a _) (fill b _) = absurd (omega (unsigned-value a b))
+shape-rest (fill a _) (table-fill-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-fill-shape a _) (sat b h) = absurd (omega (unsigned-value a b, h))
+shape-rest (sat a h) (table-fill-shape b _) = absurd (omega (unsigned-value a b, h))
+shape-rest (init-shape a _ _) (table-fill-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-fill-shape a _) (init-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (drop-data-shape a _) (table-fill-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-fill-shape a _) (drop-data-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-size-shape a _) (table-fill-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-fill-shape a _) (table-size-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-fill-shape a b) (table-fill-shape x y) =
+    unsigned-rest b (rw (← unsigned-rest a x) at y)
+shape-rest (bare h) (table-copy-shape _ _ _) = absurd (grind h)
+shape-rest (index k _) (table-copy-shape _ _ _) = absurd (grind k)
+shape-rest (memory h _) (table-copy-shape _ _ _) = absurd (grind h)
+shape-rest (table-copy-shape _ _ _) (bare h) = absurd (grind h)
+shape-rest (table-copy-shape _ _ _) (index k _) = absurd (grind k)
+shape-rest (table-copy-shape _ _ _) (memory h _) = absurd (grind h)
+shape-rest (table-copy-shape a _ _) (copy b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (copy a _ _) (table-copy-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (table-copy-shape a _ _) (fill b _) = absurd (omega (unsigned-value a b))
+shape-rest (fill a _) (table-copy-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (table-copy-shape a _ _) (sat b h) = absurd (omega (unsigned-value a b, h))
+shape-rest (sat a h) (table-copy-shape b _ _) = absurd (omega (unsigned-value a b, h))
+shape-rest (init-shape a _ _) (table-copy-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (table-copy-shape a _ _) (init-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (drop-data-shape a _) (table-copy-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (table-copy-shape a _ _) (drop-data-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-size-shape a _) (table-copy-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (table-copy-shape a _ _) (table-size-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-fill-shape a _) (table-copy-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (table-copy-shape a _ _) (table-fill-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-copy-shape a b c) (table-copy-shape x y z) =
+    let dst = rw (← unsigned-rest a x) at y in
+    unsigned-rest c (rw (← unsigned-rest b dst) at z)
+shape-rest (bare h) (table-grow-shape _ _) = absurd (grind h)
+shape-rest (index k _) (table-grow-shape _ _) = absurd (grind k)
+shape-rest (memory h _) (table-grow-shape _ _) = absurd (grind h)
+shape-rest (table-grow-shape _ _) (bare h) = absurd (grind h)
+shape-rest (table-grow-shape _ _) (index k _) = absurd (grind k)
+shape-rest (table-grow-shape _ _) (memory h _) = absurd (grind h)
+shape-rest (table-grow-shape a _) (copy b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (copy a _ _) (table-grow-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-grow-shape a _) (fill b _) = absurd (omega (unsigned-value a b))
+shape-rest (fill a _) (table-grow-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-grow-shape a _) (sat b h) = absurd (omega (unsigned-value a b, h))
+shape-rest (sat a h) (table-grow-shape b _) = absurd (omega (unsigned-value a b, h))
+shape-rest (init-shape a _ _) (table-grow-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-grow-shape a _) (init-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (drop-data-shape a _) (table-grow-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-grow-shape a _) (drop-data-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-size-shape a _) (table-grow-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-grow-shape a _) (table-size-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-fill-shape a _) (table-grow-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-grow-shape a _) (table-fill-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-copy-shape a _ _) (table-grow-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-grow-shape a _) (table-copy-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (table-grow-shape a b) (table-grow-shape x y) =
+    unsigned-rest b (rw (← unsigned-rest a x) at y)
+shape-rest (bare h) (table-init-shape _ _ _) = absurd (grind h)
+shape-rest (index k _) (table-init-shape _ _ _) = absurd (grind k)
+shape-rest (memory h _) (table-init-shape _ _ _) = absurd (grind h)
+shape-rest (table-init-shape _ _ _) (bare h) = absurd (grind h)
+shape-rest (table-init-shape _ _ _) (index k _) = absurd (grind k)
+shape-rest (table-init-shape _ _ _) (memory h _) = absurd (grind h)
+shape-rest (table-init-shape a _ _) (copy b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (copy a _ _) (table-init-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (table-init-shape a _ _) (fill b _) = absurd (omega (unsigned-value a b))
+shape-rest (fill a _) (table-init-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (table-init-shape a _ _) (sat b h) = absurd (omega (unsigned-value a b, h))
+shape-rest (sat a h) (table-init-shape b _ _) = absurd (omega (unsigned-value a b, h))
+shape-rest (init-shape a _ _) (table-init-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (table-init-shape a _ _) (init-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (drop-data-shape a _) (table-init-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (table-init-shape a _ _) (drop-data-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-size-shape a _) (table-init-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (table-init-shape a _ _) (table-size-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-fill-shape a _) (table-init-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (table-init-shape a _ _) (table-fill-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-init-shape a _ _) (table-copy-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (table-copy-shape a _ _) (table-init-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (table-init-shape a _ _) (table-grow-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-grow-shape a _) (table-init-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (table-init-shape a b c) (table-init-shape x y z) =
+    let elem = rw (← unsigned-rest a x) at y in
+    unsigned-rest c (rw (← unsigned-rest b elem) at z)
+shape-rest (bare h) (elem-drop-shape _ _) = absurd (grind h)
+shape-rest (index k _) (elem-drop-shape _ _) = absurd (grind k)
+shape-rest (memory h _) (elem-drop-shape _ _) = absurd (grind h)
+shape-rest (elem-drop-shape _ _) (bare h) = absurd (grind h)
+shape-rest (elem-drop-shape _ _) (index k _) = absurd (grind k)
+shape-rest (elem-drop-shape _ _) (memory h _) = absurd (grind h)
+shape-rest (elem-drop-shape a _) (copy b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (copy a _ _) (elem-drop-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (elem-drop-shape a _) (fill b _) = absurd (omega (unsigned-value a b))
+shape-rest (fill a _) (elem-drop-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (elem-drop-shape a _) (sat b h) = absurd (omega (unsigned-value a b, h))
+shape-rest (sat a h) (elem-drop-shape b _) = absurd (omega (unsigned-value a b, h))
+shape-rest (init-shape a _ _) (elem-drop-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (elem-drop-shape a _) (init-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (drop-data-shape a _) (elem-drop-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (elem-drop-shape a _) (drop-data-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-size-shape a _) (elem-drop-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (elem-drop-shape a _) (table-size-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-fill-shape a _) (elem-drop-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (elem-drop-shape a _) (table-fill-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-copy-shape a _ _) (elem-drop-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (elem-drop-shape a _) (table-copy-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (table-init-shape a _ _) (elem-drop-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (elem-drop-shape a _) (table-init-shape b _ _) = absurd (omega (unsigned-value a b))
+shape-rest (elem-drop-shape a _) (table-grow-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (table-grow-shape a _) (elem-drop-shape b _) = absurd (omega (unsigned-value a b))
+shape-rest (elem-drop-shape a b) (elem-drop-shape x y) =
+    unsigned-rest b (rw (← unsigned-rest a x) at y)
+shape-rest (bare h) (vector-literal _ _) = absurd (grind (h))
+shape-rest (bare h) (vector-numeric _ _) = absurd (grind (h))
+shape-rest (bare h) (vector-lane _ _ _) = absurd (grind (h))
+shape-rest (index h _) (vector-literal _ _) = absurd (grind (h))
+shape-rest (index h _) (vector-numeric _ _) = absurd (grind (h))
+shape-rest (index h _) (vector-lane _ _ _) = absurd (grind (h))
+shape-rest (memory h _) (vector-literal _ _) = absurd (grind (h))
+shape-rest (memory h _) (vector-numeric _ _) = absurd (grind (h))
+shape-rest (memory h _) (vector-lane _ _ _) = absurd (grind (h))
+shape-rest (vector-literal _ _) (bare h) = absurd (grind (h))
+shape-rest (vector-numeric _ _) (bare h) = absurd (grind (h))
+shape-rest (vector-lane _ _ _) (bare h) = absurd (grind (h))
+shape-rest (vector-literal _ _) (index h _) = absurd (grind (h))
+shape-rest (vector-numeric _ _) (index h _) = absurd (grind (h))
+shape-rest (vector-lane _ _ _) (index h _) = absurd (grind (h))
+shape-rest (vector-literal _ _) (memory h _) = absurd (grind (h))
+shape-rest (vector-numeric _ _) (memory h _) = absurd (grind (h))
+shape-rest (vector-lane _ _ _) (memory h _) = absurd (grind (h))
+shape-rest (vector-literal u a) (vector-literal v b) =
+    vector-rest a (rw (← unsigned-rest u v) at b)
+shape-rest (vector-literal u _) (vector-numeric v op) = absurd (vector-distinct u v op)
+shape-rest (vector-numeric v op) (vector-literal u _) = absurd (vector-distinct u v op)
+shape-rest (vector-numeric u _) (vector-numeric v _) = unsigned-rest u v
+
+shape-rest (vector-lane u l _) (vector-literal v _) = absurd (omega (unsigned-value u v, l))
+shape-rest (vector-literal v _) (vector-lane u l _) = absurd (omega (unsigned-value u v, l))
+shape-rest (vector-lane u l h) (vector-numeric v op) = absurd (not-lane l h (rw (← unsigned-value u v) at op))
+shape-rest (vector-numeric v op) (vector-lane u l h) = absurd (not-lane l h (rw (← unsigned-value u v) at op))
+shape-rest (vector-lane u _ _) (vector-lane v _ _) = grind only (unsigned-rest u v)
+shape-rest (bare h) (shuffle-shape _ _) = absurd (grind (h))
+shape-rest (index h _) (shuffle-shape _ _) = absurd (grind (h))
+shape-rest (memory h _) (shuffle-shape _ _) = absurd (grind (h))
+shape-rest (shuffle-shape _ _) (bare h) = absurd (grind (h))
+shape-rest (shuffle-shape _ _) (index h _) = absurd (grind (h))
+shape-rest (shuffle-shape _ _) (memory h _) = absurd (grind (h))
+shape-rest (bare h) (bitselect-shape _) = absurd (grind (h))
+shape-rest (index h _) (bitselect-shape _) = absurd (grind (h))
+shape-rest (memory h _) (bitselect-shape _) = absurd (grind (h))
+shape-rest (bitselect-shape _) (bare h) = absurd (grind (h))
+shape-rest (bitselect-shape _) (index h _) = absurd (grind (h))
+shape-rest (bitselect-shape _) (memory h _) = absurd (grind (h))
+shape-rest (shuffle-shape u a) (shuffle-shape v b) =
+    vector-rest a (rw (← unsigned-rest u v) at b)
+shape-rest (bitselect-shape u) (bitselect-shape v) = unsigned-rest u v
+shape-rest (shuffle-shape u _) (bitselect-shape v) = absurd (omega only (unsigned-value u v))
+shape-rest (bitselect-shape u) (shuffle-shape v _) = absurd (omega only (unsigned-value u v))
+shape-rest (shuffle-shape u _) (vector-literal v _) = absurd (omega only (unsigned-value u v))
+shape-rest (vector-literal u _) (shuffle-shape v _) = absurd (omega only (unsigned-value u v))
+shape-rest (bitselect-shape u) (vector-literal v _) = absurd (omega only (unsigned-value u v))
+shape-rest (vector-literal u _) (bitselect-shape v) = absurd (omega only (unsigned-value u v))
+shape-rest (shuffle-shape u _) (vector-lane v l _) = absurd (omega only (l, unsigned-value u v))
+shape-rest (vector-lane v l _) (shuffle-shape u _) = absurd (omega only (l, unsigned-value u v))
+shape-rest (bitselect-shape u) (vector-lane v _ h) = absurd (omega only (h, unsigned-value u v))
+shape-rest (vector-lane v _ h) (bitselect-shape u) = absurd (omega only (h, unsigned-value u v))
+shape-rest (shuffle-shape u _) (vector-numeric v op) = absurd (not-shuffle (rw (unsigned-value v u) at op))
+shape-rest (vector-numeric v op) (shuffle-shape u _) = absurd (not-shuffle (rw (unsigned-value v u) at op))
+shape-rest (bitselect-shape u) (vector-numeric v op) = absurd (not-bitselect (rw (unsigned-value v u) at op))
+shape-rest (vector-numeric v op) (bitselect-shape u) = absurd (not-bitselect (rw (unsigned-value v u) at op))
+shape-rest (bare h) (vector-memory _ _ _) = absurd (grind (h))
+shape-rest (index h _) (vector-memory _ _ _) = absurd (grind (h))
+shape-rest (memory h _) (vector-memory _ _ _) = absurd (grind (h))
+shape-rest (vector-memory _ _ _) (bare h) = absurd (grind (h))
+shape-rest (vector-memory _ _ _) (index h _) = absurd (grind (h))
+shape-rest (vector-memory _ _ _) (memory h _) = absurd (grind (h))
+shape-rest (vector-memory u p _) (vector-literal v _) = absurd (grind_qf only (p, unsigned-value u v))
+shape-rest (vector-literal v _) (vector-memory u p _) = absurd (grind_qf only (p, unsigned-value u v))
+shape-rest (vector-memory u p _) (shuffle-shape v _) = absurd (grind_qf only (p, unsigned-value u v))
+shape-rest (shuffle-shape v _) (vector-memory u p _) = absurd (grind_qf only (p, unsigned-value u v))
+shape-rest (vector-memory u p _) (bitselect-shape v) = absurd (grind_qf only (p, unsigned-value u v))
+shape-rest (bitselect-shape v) (vector-memory u p _) = absurd (grind_qf only (p, unsigned-value u v))
+shape-rest (vector-memory u p _) (vector-lane v l h) = absurd (grind_qf only (p, l, h, unsigned-value u v))
+shape-rest (vector-lane v l h) (vector-memory u p _) = absurd (grind_qf only (p, l, h, unsigned-value u v))
+shape-rest (vector-memory u p _) (vector-numeric v op) = absurd (not-vmem p (rw (← unsigned-value u v) at op))
+shape-rest (vector-numeric v op) (vector-memory u p _) = absurd (not-vmem p (rw (← unsigned-value u v) at op))
+shape-rest (vector-memory u _ a) (vector-memory v _ b) =
+    (varg-same a (rw (← unsigned-value u v, ← unsigned-rest u v) at b)).3
+shape-rest (bare h) (relaxed-shape _ _ _) = absurd (grind (h))
+shape-rest (index h _) (relaxed-shape _ _ _) = absurd (grind (h))
+shape-rest (memory h _) (relaxed-shape _ _ _) = absurd (grind (h))
+shape-rest (relaxed-shape _ _ _) (bare h) = absurd (grind (h))
+shape-rest (relaxed-shape _ _ _) (index h _) = absurd (grind (h))
+shape-rest (relaxed-shape _ _ _) (memory h _) = absurd (grind (h))
+shape-rest (relaxed-shape u lo _) (vector-literal v _) = absurd (omega only (lo, unsigned-value u v))
+shape-rest (vector-literal v _) (relaxed-shape u lo _) = absurd (omega only (lo, unsigned-value u v))
+shape-rest (relaxed-shape u lo _) (shuffle-shape v _) = absurd (omega only (lo, unsigned-value u v))
+shape-rest (shuffle-shape v _) (relaxed-shape u lo _) = absurd (omega only (lo, unsigned-value u v))
+shape-rest (relaxed-shape u lo _) (vector-lane v _ hi) = absurd (omega only (lo, hi, unsigned-value u v))
+shape-rest (vector-lane v _ hi) (relaxed-shape u lo _) = absurd (omega only (lo, hi, unsigned-value u v))
+shape-rest (relaxed-shape u lo _) (vector-memory v p _) = absurd (grind_qf only (lo, p, unsigned-value u v))
+shape-rest (vector-memory v p _) (relaxed-shape u lo _) = absurd (grind_qf only (lo, p, unsigned-value u v))
+shape-rest (relaxed-shape u _ _) (bitselect-shape v) = unsigned-rest u v
+shape-rest (bitselect-shape u) (relaxed-shape v _ _) = unsigned-rest u v
+shape-rest (relaxed-shape u _ _) (vector-numeric v _) = unsigned-rest u v
+shape-rest (vector-numeric u _) (relaxed-shape v _ _) = unsigned-rest u v
+shape-rest (relaxed-shape u _ _) (relaxed-shape v _ _) = unsigned-rest u v
 
 pub step-rest : {c c' : Context} {bytes r r' : List ℕ} {x y x' y' : List Scalar}
     → Step c bytes x y r → Step c' bytes x' y' r' → r ≡ r'
@@ -218,34 +775,216 @@ step-rest {bytes = _ ∷ _} st st' = shape-rest (shape-of st) (shape-of st')
 abbrev pub Stop : ℕ → Type 0
 Stop s = (s ≡ 5) ⊎ (s ≡ 11)
 
+block-type-inj : (a b : Option Scalar) → block-type a ≡ block-type b → a ≡ b
+block-type-inj none none e = refl
+block-type-inj none (some i32) e = absurd (grind (e))
+block-type-inj none (some i64) e = absurd (grind (e))
+block-type-inj none (some f32) e = absurd (grind (e))
+block-type-inj none (some f64) e = absurd (grind (e))
+block-type-inj (some i32) none e = absurd (grind (e))
+block-type-inj (some i32) (some i32) e = refl
+block-type-inj (some i32) (some i64) e = absurd (grind (e))
+block-type-inj (some i32) (some f32) e = absurd (grind (e))
+block-type-inj (some i32) (some f64) e = absurd (grind (e))
+block-type-inj (some i64) none e = absurd (grind (e))
+block-type-inj (some i64) (some i32) e = absurd (grind (e))
+block-type-inj (some i64) (some i64) e = refl
+block-type-inj (some i64) (some f32) e = absurd (grind (e))
+block-type-inj (some i64) (some f64) e = absurd (grind (e))
+block-type-inj (some f32) none e = absurd (grind (e))
+block-type-inj (some f64) none e = absurd (grind (e))
+block-type-inj (some f32) (some i32) e = absurd (grind (e))
+block-type-inj (some f64) (some i32) e = absurd (grind (e))
+block-type-inj (some f32) (some i64) e = absurd (grind (e))
+block-type-inj (some f64) (some i64) e = absurd (grind (e))
+block-type-inj (some f32) (some f32) e = refl
+block-type-inj (some f64) (some f64) e = refl
+block-type-inj (some f32) (some f64) e = absurd (grind (e))
+block-type-inj (some f64) (some f32) e = absurd (grind (e))
+block-type-inj none (some v128) e = absurd (grind (e))
+block-type-inj (some v128) none e = absurd (grind (e))
+block-type-inj (some i32) (some v128) e = absurd (grind (e))
+block-type-inj (some i64) (some v128) e = absurd (grind (e))
+block-type-inj (some f32) (some v128) e = absurd (grind (e))
+block-type-inj (some f64) (some v128) e = absurd (grind (e))
+block-type-inj (some v128) (some i32) e = absurd (grind (e))
+block-type-inj (some v128) (some i64) e = absurd (grind (e))
+block-type-inj (some v128) (some f32) e = absurd (grind (e))
+block-type-inj (some v128) (some f64) e = absurd (grind (e))
+block-type-inj (some v128) (some v128) e = refl
+block-type-inj none (some bottom) e = absurd (grind (e))
+block-type-inj (some bottom) none e = absurd (grind (e))
+block-type-inj (some i32) (some bottom) e = absurd (grind (e))
+block-type-inj (some i64) (some bottom) e = absurd (grind (e))
+block-type-inj (some f32) (some bottom) e = absurd (grind (e))
+block-type-inj (some f64) (some bottom) e = absurd (grind (e))
+block-type-inj (some v128) (some bottom) e = absurd (grind (e))
+block-type-inj (some bottom) (some i32) e = absurd (grind (e))
+block-type-inj (some bottom) (some i64) e = absurd (grind (e))
+block-type-inj (some bottom) (some f32) e = absurd (grind (e))
+block-type-inj (some bottom) (some f64) e = absurd (grind (e))
+block-type-inj (some bottom) (some v128) e = absurd (grind (e))
+block-type-inj (some bottom) (some bottom) e = refl
+block-type-inj none (some funcref) e = absurd (grind (e))
+block-type-inj none (some externref) e = absurd (grind (e))
+block-type-inj (some funcref) none e = absurd (grind (e))
+block-type-inj (some externref) none e = absurd (grind (e))
+block-type-inj (some i32) (some funcref) e = absurd (grind (e))
+block-type-inj (some i64) (some funcref) e = absurd (grind (e))
+block-type-inj (some f32) (some funcref) e = absurd (grind (e))
+block-type-inj (some f64) (some funcref) e = absurd (grind (e))
+block-type-inj (some v128) (some funcref) e = absurd (grind (e))
+block-type-inj (some bottom) (some funcref) e = absurd (grind (e))
+block-type-inj (some i32) (some externref) e = absurd (grind (e))
+block-type-inj (some i64) (some externref) e = absurd (grind (e))
+block-type-inj (some f32) (some externref) e = absurd (grind (e))
+block-type-inj (some f64) (some externref) e = absurd (grind (e))
+block-type-inj (some v128) (some externref) e = absurd (grind (e))
+block-type-inj (some bottom) (some externref) e = absurd (grind (e))
+block-type-inj (some funcref) (some i32) e = absurd (grind (e))
+block-type-inj (some funcref) (some i64) e = absurd (grind (e))
+block-type-inj (some funcref) (some f32) e = absurd (grind (e))
+block-type-inj (some funcref) (some f64) e = absurd (grind (e))
+block-type-inj (some funcref) (some v128) e = absurd (grind (e))
+block-type-inj (some funcref) (some bottom) e = absurd (grind (e))
+block-type-inj (some externref) (some i32) e = absurd (grind (e))
+block-type-inj (some externref) (some i64) e = absurd (grind (e))
+block-type-inj (some externref) (some f32) e = absurd (grind (e))
+block-type-inj (some externref) (some f64) e = absurd (grind (e))
+block-type-inj (some externref) (some v128) e = absurd (grind (e))
+block-type-inj (some externref) (some bottom) e = absurd (grind (e))
+block-type-inj (some funcref) (some funcref) e = refl
+block-type-inj (some funcref) (some externref) e = absurd (grind (e))
+block-type-inj (some externref) (some funcref) e = absurd (grind (e))
+block-type-inj (some externref) (some externref) e = refl
+
+short-range : (ty : Option Scalar) → (64 ≤ block-type ty) × ((block-type ty ≤ 127) ⊎ (block-type ty ≡ 256))
+short-range none = (omega, inl omega)
+short-range (some i32) = (omega, inl omega)
+short-range (some i64) = (omega, inl omega)
+short-range (some f32) = (omega, inl omega)
+short-range (some f64) = (omega, inl omega)
+short-range (some v128) = (omega, inl omega)
+short-range (some funcref) = (omega, inl omega)
+short-range (some externref) = (omega, inl omega)
+short-range (some bottom) = (omega, inr refl)
+
+short-distinct : (ty : Option Scalar) {bytes body rest : List ℕ} {idx : ℕ}
+    → BlockIndex 5 bytes idx rest → block-type ty ∷ body ≡ bytes → ⊥
+short-distinct ty (index-terminal _ small _) eqn = grind_qf only (eqn, small, (short-range ty).0)
+short-distinct ty (index-continued _ lo hi _) eqn = grind_qf only (eqn, lo, hi, (short-range ty).1)
+
+short-not-nullable : (ty : Option Scalar) → block-type ty ≡ 99 → ⊥
+short-not-nullable none e = omega
+short-not-nullable (some i32) e = omega
+short-not-nullable (some i64) e = omega
+short-not-nullable (some f32) e = omega
+short-not-nullable (some f64) e = omega
+short-not-nullable (some v128) e = omega
+short-not-nullable (some funcref) e = omega
+short-not-nullable (some externref) e = omega
+short-not-nullable (some bottom) e = omega
+
+nullable-distinct : {bytes body rest : List ℕ} {idx : ℕ}
+    → BlockIndex 5 bytes idx rest → 99 ∷ body ≡ bytes → ⊥
+nullable-distinct (index-terminal _ small _) eqn = grind_qf only (eqn, small)
+nullable-distinct (index-continued _ lo _ _) eqn = grind_qf only (eqn, lo)
+
+header-compare : {types types' : List Signature} {bytes bytes' b b' : List ℕ} {f g : Signature}
+    → Header types bytes f b → Header types' bytes' g b' → bytes ≡ bytes'
+    → (types ≡ types' → f ≡ g) × (b ≡ b')
+header-compare (short-header {ty = t}) (short-header {ty = u}) eqn =
+    (λ _. ap inline (block-type-inj t u (grind only (eqn))), grind only (eqn))
+header-compare (short-header {ty = t}) (nullable-header (written-short {ty = u})) eqn =
+    (λ _. ap inline (block-type-inj t (some u) (grind only (eqn))), grind only (eqn))
+header-compare (nullable-header (written-short {ty = t})) (short-header {ty = u}) eqn =
+    (λ _. ap inline (block-type-inj (some t) u (grind only (eqn))), grind only (eqn))
+header-compare (nullable-header (written-short {ty = t})) (nullable-header (written-short {ty = u})) eqn =
+    (λ _. ap inline (block-type-inj (some t) (some u) (grind only (eqn))), grind only (eqn))
+header-compare (short-header {ty = t}) (nullable-header written-func) eqn =
+    absurd (short-not-nullable t (grind only (eqn)))
+header-compare (short-header {ty = t}) (nullable-header written-extern) eqn =
+    absurd (short-not-nullable t (grind only (eqn)))
+header-compare (nullable-header written-func) (short-header {ty = t}) eqn =
+    absurd (short-not-nullable t (grind only (eqn)))
+header-compare (nullable-header written-extern) (short-header {ty = t}) eqn =
+    absurd (short-not-nullable t (grind only (eqn)))
+header-compare (nullable-header (written-short {ty = t})) (nullable-header written-func) eqn =
+    absurd (short-not-nullable (some t) (grind only (eqn)))
+header-compare (nullable-header (written-short {ty = t})) (nullable-header written-extern) eqn =
+    absurd (short-not-nullable (some t) (grind only (eqn)))
+header-compare (nullable-header written-func) (nullable-header (written-short {ty = t})) eqn =
+    absurd (short-not-nullable (some t) (grind only (eqn)))
+header-compare (nullable-header written-extern) (nullable-header (written-short {ty = t})) eqn =
+    absurd (short-not-nullable (some t) (grind only (eqn)))
+header-compare (nullable-header written-func) (nullable-header written-func) eqn =
+    (λ _. refl, grind only (eqn))
+header-compare (nullable-header written-extern) (nullable-header written-extern) eqn =
+    (λ _. refl, grind only (eqn))
+header-compare (nullable-header written-func) (nullable-header written-extern) eqn =
+    absurd (grind only (eqn))
+header-compare (nullable-header written-extern) (nullable-header written-func) eqn =
+    absurd (grind only (eqn))
+header-compare (nullable-header (written-short {ty = t})) (indexed-header v _) eqn =
+    absurd (short-distinct (some t) v eqn)
+header-compare (indexed-header u _) (nullable-header (written-short {ty = t})) eqn =
+    absurd (short-distinct (some t) u (sym eqn))
+header-compare (nullable-header written-func) (indexed-header v _) eqn =
+    absurd (nullable-distinct v eqn)
+header-compare (nullable-header written-extern) (indexed-header v _) eqn =
+    absurd (nullable-distinct v eqn)
+header-compare (indexed-header u _) (nullable-header written-func) eqn =
+    absurd (nullable-distinct u (sym eqn))
+header-compare (indexed-header u _) (nullable-header written-extern) eqn =
+    absurd (nullable-distinct u (sym eqn))
+header-compare (short-header {ty = t}) (indexed-header v _) eqn =
+    absurd (short-distinct t v eqn)
+header-compare (indexed-header u _) (short-header {ty = t}) eqn =
+    absurd (short-distinct t u (sym eqn))
+header-compare (indexed-header u p) (indexed-header v q) eqn =
+    let a = index-unsigned u in
+    let b = index-unsigned (rw (← eqn) at v) in
+    let same = unsigned-value a b in
+    (λ h. some-injective _ _ (sym p ∙ (rw (← h, ← same) at q)), unsigned-rest a b)
+
+pub header-unique : {types : List Signature} {bytes b b' : List ℕ} {f g : Signature}
+    → Header types bytes f b → Header types bytes g b' → (f ≡ g) × (b ≡ b')
+header-unique h k =
+    let pair = header-compare h k refl in
+    (pair.0 refl, pair.1)
+
 abbrev pub Inner : Context → Labels → ℕ → List ℕ → List ℕ → List Scalar → List ℕ → Type 0
 Inner c ls s inner tail y r =
     (l1 : Labels) × (x1 : List Scalar) × (y1 : List Scalar) × (x2 : List Scalar)
     × Expression c l1 11 inner x1 y1 tail × Expression c ls s tail x2 y r
 
-pub block-view : {c : Context} {ls : Labels} {s k : ℕ} {inner r : List ℕ} {x y : List Scalar}
-    → Stop s → Expression c ls s (2 ∷ k ∷ inner) x y r
+pub block-view : {c : Context} {ls : Labels} {s : ℕ} {bytes inner r : List ℕ} {x y : List Scalar}
+    {types : List Signature} {f : Signature}
+    → Header types bytes f inner → Stop s → Expression c ls s (2 ∷ bytes) x y r
     → (tail : List ℕ) × Inner c ls s inner tail y r
-block-view a end = absurd (grind (a))
-block-view _ (next st _) = absurd (grind (shape-control (shape-of st)))
-block-view _ (block i e) = (_, (_, _, _, _, i, e))
+block-view _ a end = absurd (grind (a))
+block-view _ _ (next st _) = absurd (grind (shape-control (shape-of st)))
+block-view h _ (open-block k i e) = (_, (_, _, _, _, rw (← (header-compare h k refl).1) at i, e))
 
-pub loop-view : {c : Context} {ls : Labels} {s k : ℕ} {inner r : List ℕ} {x y : List Scalar}
-    → Stop s → Expression c ls s (3 ∷ k ∷ inner) x y r
+pub loop-view : {c : Context} {ls : Labels} {s : ℕ} {bytes inner r : List ℕ} {x y : List Scalar}
+    {types : List Signature} {f : Signature}
+    → Header types bytes f inner → Stop s → Expression c ls s (3 ∷ bytes) x y r
     → (tail : List ℕ) × Inner c ls s inner tail y r
-loop-view a end = absurd (grind (a))
-loop-view _ (next st _) = absurd (grind (shape-control (shape-of st)))
-loop-view _ (loop i e) = (_, (_, _, _, _, i, e))
+loop-view _ a end = absurd (grind (a))
+loop-view _ _ (next st _) = absurd (grind (shape-control (shape-of st)))
+loop-view h _ (open-loop k i e) = (_, (_, _, _, _, rw (← (header-compare h k refl).1) at i, e))
 
-pub if-view : {c : Context} {ls : Labels} {s k : ℕ} {inner r : List ℕ} {x y : List Scalar}
-    → Stop s → Expression c ls s (4 ∷ k ∷ inner) x y r
+pub if-view : {c : Context} {ls : Labels} {s : ℕ} {bytes inner r : List ℕ} {x y : List Scalar}
+    {types : List Signature} {f : Signature}
+    → Header types bytes f inner → Stop s → Expression c ls s (4 ∷ bytes) x y r
     → ((tail : List ℕ) × Inner c ls s inner tail y r)
       ⊎ ((other : List ℕ) × (tail : List ℕ) × (l1 : Labels) × (x1 : List Scalar)
         × (y1 : List Scalar) × Expression c l1 5 inner x1 y1 other × Inner c ls s other tail y r)
-if-view a end = absurd (grind (a))
-if-view _ (next st _) = absurd (grind (shape-control (shape-of st)))
-if-view _ (if-then i e) = inl (_, (_, _, _, _, i, e))
-if-view _ (if-else i j e) = inr (_, _, _, _, _, i, (_, _, _, _, j, e))
+if-view _ a end = absurd (grind (a))
+if-view _ _ (next st _) = absurd (grind (shape-control (shape-of st)))
+if-view h _ (open-if k _ i e) = inl (_, (_, _, _, _, rw (← (header-compare h k refl).1) at i, e))
+if-view h _ (open-else k i j e) =
+    inr (_, _, _, _, _, rw (← (header-compare h k refl).1) at i, (_, _, _, _, j, e))
 
 pub ends : {c c' : Context} {ls ls' : Labels} {s s' : ℕ} {bytes r r' : List ℕ}
     {x y x' y' : List Scalar}
@@ -259,13 +998,15 @@ ends a b end (br _ _ _) =
     absurd (grind (a))
 ends a b end (br-if _ _ _) =
     absurd (grind (a))
-ends a b end (block _ _) =
+ends a b end (br-table _ _ _) =
     absurd (grind (a))
-ends a b end (loop _ _) =
+ends a b end (open-block _ _ _) =
     absurd (grind (a))
-ends a b end (if-then _ _) =
+ends a b end (open-loop _ _ _) =
     absurd (grind (a))
-ends a b end (if-else _ _ _) =
+ends a b end (open-if _ _ _ _) =
+    absurd (grind (a))
+ends a b end (open-else _ _ _ _) =
     absurd (grind (a))
 ends a b (next st _) end =
     absurd (grind (b, shape-control (shape-of st)))
@@ -275,13 +1016,15 @@ ends a b (next st _) (br _ _ _) =
     absurd (grind (shape-control (shape-of st)))
 ends a b (next st _) (br-if _ _ _) =
     absurd (grind (shape-control (shape-of st)))
-ends a b (next st _) (block _ _) =
+ends a b (next st _) (br-table _ _ _) =
     absurd (grind (shape-control (shape-of st)))
-ends a b (next st _) (loop _ _) =
+ends a b (next st _) (open-block _ _ _) =
     absurd (grind (shape-control (shape-of st)))
-ends a b (next st _) (if-then _ _) =
+ends a b (next st _) (open-loop _ _ _) =
     absurd (grind (shape-control (shape-of st)))
-ends a b (next st _) (if-else _ _ _) =
+ends a b (next st _) (open-if _ _ _ _) =
+    absurd (grind (shape-control (shape-of st)))
+ends a b (next st _) (open-else _ _ _ _) =
     absurd (grind (shape-control (shape-of st)))
 ends a b (br _ _ _) end =
     absurd (grind (b))
@@ -295,13 +1038,19 @@ ends a b (br-if _ _ _) (next st' _) =
     absurd (grind (shape-control (shape-of st')))
 ends a b (br-if u _ e) (br-if u' _ e') =
     ends a b e (rw (← unsigned-rest u u') at e')
-ends a b (block i e) e2 =
-    let (_, (_, _, _, _, i', e')) = block-view b e2 in
+ends a b (br-table _ _ _) end =
+    absurd (grind (b))
+ends a b (br-table _ _ _) (next st' _) =
+    absurd (grind (shape-control (shape-of st')))
+ends a b (br-table u _ e) (br-table u' _ e') =
+    ends a b e (rw (← (table-unique u u').2) at e')
+ends a b (open-block h i e) e2 =
+    let (_, (_, _, _, _, i', e')) = block-view h b e2 in
     ends a b e (rw (← (ends (inr refl) (inr refl) i i').1) at e')
-ends a b (loop i e) e2 =
-    let (_, (_, _, _, _, i', e')) = loop-view b e2 in
+ends a b (open-loop h i e) e2 =
+    let (_, (_, _, _, _, i', e')) = loop-view h b e2 in
     ends a b e (rw (← (ends (inr refl) (inr refl) i i').1) at e')
-ends a b (if-then i e) e2 = elim (if-view b e2) [
+ends a b (open-if h _ i e) e2 = elim (if-view h b e2) [
     | inl v ↦
         let (_, (_, _, _, _, i', e')) = v in
         ends a b e (rw (← (ends (inr refl) (inr refl) i i').1) at e')
@@ -309,7 +1058,7 @@ ends a b (if-then i e) e2 = elim (if-view b e2) [
         let (_, _, _, _, _, i', _) = v in
         absurd (grind ((ends (inr refl) (inl refl) i i').0))
   ]
-ends a b (if-else i j e) e2 = elim (if-view b e2) [
+ends a b (open-else h i j e) e2 = elim (if-view h b e2) [
     | inl v ↦
         let (_, (_, _, _, _, i', _)) = v in
         absurd (grind ((ends (inl refl) (inr refl) i i').0))

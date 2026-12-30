@@ -1,0 +1,969 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+use Prim.Native.Nat
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from RattleIeee.Arithmetic use
+    add, div, mul, sqrt, sub, ties_even, to_whole, toward_negative, toward_positive, toward_zero
+from RattleIeee.Bits use of_bits
+from RattleIeee.Compare use eq, le, lt, ne
+from RattleIeee.Convert use of_int, rounded
+from RattleIeee.Float use Format, binary32, binary64
+from RattleIeee.Round use minus
+from RattleIntegers.Integer use
+    floor_div, magnitude, modulo, negative, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from RattleIntegers.Proofs.Modulo use modulo-add, modulo-mul
+from RattleWasm.Numeric use
+    double-word, extremum, extremum64, float-word, lane-limit, lane-type, ones, operand32,
+    operand64, reduces, saturate, scalar-bits, shifts, sign-extend, signed, signed-f32, splats
+from native.Bits use two-pow-pos
+from native.Bool use eqb, leb, ltb
+from native.Nat use div-le_self, mod-lt, mul-le-mul
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌≡◌
+
+abbrev take-right : Format → Bool → ℕ → ℕ → Bool
+take-right f minimum a b =
+    let x = of_bits f a in let y = of_bits f b in cond minimum (lt y x) (lt x y)
+
+abbrev pub lane-compare : Format → ℕ → ℕ → ℕ → Bool
+lane-compare f op a b =
+    let x = of_bits f a in
+    let y = of_bits f b in
+    cond (eqb op 0) (eq x y) (
+      cond (eqb op 1) (ne x y)
+        (cond (eqb op 2) (lt x y) (cond (eqb op 3) (lt y x) (cond (eqb op 4) (le x y) (le y x)))))
+
+abbrev pub comparison : ℕ → Bool
+comparison code = leb 65 code && ltb code 77
+
+abbrev pub extract : ℕ → ℕ → ℕ → ℕ
+extract width offset x = (x / 2 ^ offset) % 2 ^ width
+
+abbrev pub get-lane : ℕ → ℕ → ℕ → ℕ
+get-lane k i x =
+    let width = 128 / lane-limit k in
+    let raw = extract width (i * width) x in
+    cond (eqb k 21 || eqb k 24) (sign-extend width 32 raw) raw % 2 ^ scalar-bits (lane-type k)
+
+pub get-lane-bound : (k i x : ℕ) → get-lane k i x < 2 ^ scalar-bits (lane-type k)
+get-lane-bound k i x = mod-lt _ (two-pow-pos (scalar-bits (lane-type k)))
+
+abbrev pub put-lane : ℕ → ℕ → ℕ → ℕ → ℕ
+put-lane k i x val =
+    let width = 128 / lane-limit k in
+    let base = 2 ^ width in
+    let low = 2 ^ (i * width) in
+    let high = 2 ^ (i * width + width) in (x % low + (val % base) * low + x / high * high) % 2 ^ 128
+
+pub put-lane-bound : (k i x val : ℕ) → put-lane k i x val < 2 ^ 128
+put-lane-bound k i x val = mod-lt _ (two-pow-pos 128)
+
+abbrev pub integer-test : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+integer-test op a b x y =
+    let geq = cond (eqb op 8) (leb y x) (leb b a) in
+    let leq = cond (eqb op 6) (leb x y) (cond (eqb op 7) (leb a b) geq) in
+    let greater = cond (eqb op 4) (ltb y x) (cond (eqb op 5) (ltb b a) leq) in
+    let less = cond (eqb op 2) (ltb x y) (cond (eqb op 3) (ltb a b) greater) in
+    cond (eqb op 0) (eqb a b) (cond (eqb op 1) (not (eqb a b)) less)
+
+abbrev pub mask : ℕ → ℕ → ℕ → ℕ → ℕ
+mask width op a b =
+    let x = (a + 2 ^ (width - 1)) % 2 ^ width in
+    let y = (b + 2 ^ (width - 1)) % 2 ^ width in cond (integer-test op a b x y) (2 ^ width - 1) 0
+
+abbrev part-mask : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+part-mask width op a b offset = mask width op (extract width offset a) (extract width offset b)
+
+abbrev pack8 : ℕ → ℕ → ℕ → ℕ → ℕ
+pack8 a b c d = a * 2 ^ 0 + b * 2 ^ 8 + c * 2 ^ 16 + d * 2 ^ 24
+
+abbrev pack16 : ℕ → ℕ → ℕ
+pack16 a b = a * 2 ^ 0 + b * 2 ^ 16
+
+abbrev pub integer-lane : ℕ → ℕ → ℕ → ℕ → ℕ
+integer-lane width code a b =
+    let base = 2 ^ width in
+    let half = 2 ^ (width - 1) in
+    let limit = base - 1 in
+    let clamp : ℕ → ℕ = λ n. cond (ltb n limit) n limit in
+    let x = (a + half) % base in
+    let y = (b + half) % base in
+    let op = (code - 96) % 32 in
+    let avg = (a + b + 1) / 2 in
+    let max-u = cond (eqb op 25) (cond (ltb a b) b a) avg in
+    let max-s = cond (eqb op 24) (cond (ltb x y) b a) max-u in
+    let min-u = cond (eqb op 23) (cond (ltb a b) a b) max-s in
+    let min-s = cond (eqb op 22) (cond (ltb x y) a b) min-u in
+    let product = cond (eqb op 21) (a * b) min-s in
+    let sub-u = cond (eqb op 19) (a - b) product in
+    let sub-s = cond (eqb op 18) (clamp (x + half - y) + half) sub-u in
+    let difference = cond (eqb op 17) (base + a - b) sub-s in
+    let add-u = cond (eqb op 16) (clamp (a + b)) difference in
+    let add-s = cond (eqb op 15) (clamp (x + y - half) + half) add-u in
+    let sum = cond (eqb op 14) (a + b) add-s in
+    let count = cond (eqb op 2) (ones 8 a) sum in
+    let neg = cond (eqb op 1) (base - a) count in
+    let abs = cond (eqb op 0) (cond (ltb a half) a (base - a)) neg in
+    let xor = cond (eqb code 81) (Nat.bit_xor a b) abs in
+    let or = cond (eqb code 80) (Nat.bit_or a b) xor in
+    let andnot = cond (eqb code 79) (Nat.bit_and a (Nat.bit_xor b limit)) or in
+    let and = cond (eqb code 78) (Nat.bit_and a b) andnot in
+    cond (eqb code 77) (Nat.bit_xor a limit) and % base
+
+abbrev saturated : ℕ → ℤ → ℤ
+saturated width (pos n) = pos (cond (ltb n (2 ^ (width - 1))) n (2 ^ (width - 1) - 1))
+saturated width (negsuc n) = negsuc (cond (ltb n (2 ^ (width - 1))) n (2 ^ (width - 1) - 1))
+
+abbrev Saturation : ℕ → ℕ → ℕ → ℕ → Type 0
+Saturation bits first a b =
+    let x = signed bits a in
+    let y = signed bits b in
+    (integer-lane bits first a b ≡ modulo (saturated bits (x +ℤ y)) (2 ^ bits))
+    × (integer-lane bits (first + 3) a b ≡ modulo (saturated bits (x -ℤ y)) (2 ^ bits))
+    × (integer-lane bits (first + 1) a b ≡ cond (ltb (a + b) (2 ^ bits)) (a + b) (2 ^ bits - 1))
+    × (integer-lane bits (first + 4) a b ≡ a - b)
+
+pub saturation8 : (a b : ℕ) → a < 256 → b < 256 → Saturation 8 111 a b
+saturation8 a b x y = (grind, grind, grind, grind)
+
+pub saturation16 : (a b : ℕ) → a < 65536 → b < 65536 → Saturation 16 143 a b
+saturation16 a b x y = (grind, grind, grind, grind)
+
+abbrev part-integer : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+part-integer width code a b offset =
+    integer-lane width code (extract width offset a) (extract width offset b)
+
+abbrev pub compare-or-float : ℕ → ℕ → ℕ → ℕ
+compare-or-float code a b =
+    let n = of_bits binary32 (a % 2 ^ 32) in
+    let x = operand32 a in
+    let y = operand32 b in
+    let fallback = cond (take-right binary32 (eqb code 234) a b) b a in
+    let maximum = cond (eqb code 233) (extremum false a b) fallback in
+    let minimum = cond (eqb code 232) (extremum true a b) maximum in
+    let quotient = cond (eqb code 231) (float-word (div binary32 x y)) minimum in
+    let product = cond (eqb code 230) (float-word (mul binary32 x y)) quotient in
+    let difference = cond (eqb code 229) (float-word (sub binary32 x y)) product in
+    let sum = cond (eqb code 228) (float-word (add binary32 x y)) difference in
+    let root = cond (eqb code 227) (float-word (sqrt binary32 n)) sum in
+    let neg = cond (eqb code 225) ((a + 2 ^ 31) % 2 ^ 32) root in
+    let abs = cond (eqb code 224) (a % 2 ^ 31) neg in
+    let nearest = cond (eqb code 106) (float-word (to_whole ties_even binary32 n)) abs in
+    let trunc = cond (eqb code 105) (float-word (to_whole toward_zero binary32 n)) nearest in
+    let floor = cond (eqb code 104) (float-word (to_whole toward_negative binary32 n)) trunc in
+    let ceil = cond (eqb code 103) (float-word (to_whole toward_positive binary32 n)) floor in
+    let fp =
+      cond (comparison code) (cond (lane-compare binary32 (code - 65) a b) (2 ^ 32 - 1) 0) ceil in
+    let words = cond (leb 55 code && ltb code 65) (mask 32 (code - 55) a b) fp in
+    let half = part-mask 16 (code - 45) a b in
+    let halves = cond (leb 45 code && ltb code 55) (pack16 (half 0) (half 16)) words in
+    let byte = part-mask 8 (code - 35) a b in
+    cond (leb 35 code && ltb code 45) (pack8 (byte 0) (byte 8) (byte 16) (byte 24)) halves
+
+abbrev pub bytes-or-float : ℕ → ℕ → ℕ → ℕ
+bytes-or-float code a b =
+    let i8 = part-integer 8 code a b in
+    let small = leb 96 code && leb code 123 && not (leb 103 code && leb code 106) in
+    cond small (pack8 (i8 0) (i8 8) (i8 16) (i8 24)) (compare-or-float code a b)
+
+abbrev pub lane32 : ℕ → ℕ → ℕ → ℕ
+lane32 code a b =
+    let i16 = part-integer 16 code a b in
+    let medium = leb 128 code && leb code 155 && not (eqb code 148) in
+    let large = (leb 77 code && leb code 81) || (leb 160 code && leb code 185) in
+    cond large (integer-lane 32 code a b)
+      (cond medium (pack16 (i16 0) (i16 16)) (bytes-or-float code a b))
+
+abbrev pub lane64 : ℕ → ℕ → ℕ → ℕ
+lane64 code a b =
+    let n = of_bits binary64 a in
+    let x = operand64 a in
+    let y = operand64 b in
+    let fallback = cond (take-right binary64 (eqb code 246) a b) b a in
+    let maximum = cond (eqb code 245) (extremum64 false a b) fallback in
+    let minimum = cond (eqb code 244) (extremum64 true a b) maximum in
+    let quotient = cond (eqb code 243) (double-word (div binary64 x y)) minimum in
+    let product = cond (eqb code 242) (double-word (mul binary64 x y)) quotient in
+    let difference = cond (eqb code 241) (double-word (sub binary64 x y)) product in
+    let sum = cond (eqb code 240) (double-word (add binary64 x y)) difference in
+    let root = cond (eqb code 239) (double-word (sqrt binary64 x)) sum in
+    let neg = cond (eqb code 237) ((a + 2 ^ 63) % 2 ^ 64) root in
+    let abs = cond (eqb code 236) (a % 2 ^ 63) neg in
+    let nearest = cond (eqb code 148) (double-word (to_whole ties_even binary64 n)) abs in
+    let trunc = cond (eqb code 122) (double-word (to_whole toward_zero binary64 n)) nearest in
+    let floor = cond (eqb code 117) (double-word (to_whole toward_negative binary64 n)) trunc in
+    let ceil = cond (eqb code 116) (double-word (to_whole toward_positive binary64 n)) floor in
+    let fp =
+      cond (comparison code) (cond (lane-compare binary64 (code - 71) a b) (2 ^ 64 - 1) 0) ceil in
+    let op = cond (ltb code 216) (code - 214) ((code - 215) * 2) in
+    cond (leb 192 code && leb code 213) (integer-lane 64 code a b)
+      (cond (leb 214 code && ltb code 220) (mask 64 op a b) fp)
+
+abbrev pub result32 : ℕ → ℕ → ℕ → ℕ → ℕ
+result32 code a b i = lane32 code (extract 32 i a) (extract 32 i b)
+
+abbrev pub result64 : ℕ → ℕ → ℕ → ℕ → ℕ
+result64 code a b i = lane64 code (extract 64 i a) (extract 64 i b)
+
+abbrev pack32 : ℕ → ℕ → ℕ → ℕ → ℕ
+pack32 a b c d = a + b * 2 ^ 32 + c * 2 ^ 64 + d * 2 ^ 96
+
+abbrev pack64 : ℕ → ℕ → ℕ
+pack64 a b = a + b * 2 ^ 64
+
+abbrev pub uses32 : ℕ → Bool
+uses32 code =
+    let double = eqb code 116 || eqb code 117 || eqb code 122 || eqb code 148 in
+    ltb code 71 || (leb 77 code && leb code 185 && not double) || (leb 224 code && ltb code 236)
+
+abbrev pub same-lanes : ℕ → ℕ → ℕ → ℕ
+same-lanes code a b =
+    let x = result32 code a b in
+    let y = result64 code a b in
+    cond (uses32 code) (pack32 (x 0) (x 32) (x 64) (x 96)) (pack64 (y 0) (y 64))
+
+selected : {p : Bool} {a b limit : ℕ} → a < limit → b < limit → cond p a b < limit
+selected {p = true} ha hb = ha
+selected {p = false} ha hb = hb
+
+mask-bound : (w : ℕ) (test : Bool) → cond test (2 ^ w - 1) 0 < 2 ^ w
+mask-bound w true = omega
+mask-bound w false = omega
+
+word-bound : (w n : ℕ) → n % 2 ^ w < 2 ^ w
+word-bound w n = omega
+
+pub integer-lane-bound : (width code a b : ℕ) → integer-lane width code a b < 2 ^ width
+integer-lane-bound width code a b = word-bound width _
+
+abs32-bound : (n : ℕ) → n % 2 ^ 31 < 2 ^ 32
+abs32-bound n = omega
+
+abs64-bound : (n : ℕ) → n % 2 ^ 63 < 2 ^ 64
+abs64-bound n = omega
+
+pack8-bound : (a b c d : ℕ) → a < 2 ^ 8 → b < 2 ^ 8 → c < 2 ^ 8 → d < 2 ^ 8 → pack8 a b c d < 2 ^ 32
+pack8-bound a b c d ha hb hc hd = omega
+
+pack16-bound : (a b : ℕ) → a < 2 ^ 16 → b < 2 ^ 16 → pack16 a b < 2 ^ 32
+pack16-bound a b ha hb = omega
+
+pub bound32 : (code a b i : ℕ) → result32 code a b i < 2 ^ 32
+bound32 code a b i =
+    search (mask-bound, pack8-bound, pack16-bound, word-bound, abs32-bound, selected) depth 23
+
+pub bound64 : (code a b i : ℕ) → result64 code a b i < 2 ^ 64
+bound64 code a b i = search (mask-bound, word-bound, abs64-bound, selected) depth 19
+
+packed32 : (a b c d : ℕ)
+    → a < 2 ^ 32
+    → b < 2 ^ 32
+    → c < 2 ^ 32
+    → d < 2 ^ 32
+    → (pack32 a b c d < 2 ^ 128)
+      × (extract 32 0 (pack32 a b c d) ≡ a)
+      × (extract 32 32 (pack32 a b c d) ≡ b)
+      × (extract 32 64 (pack32 a b c d) ≡ c)
+      × (extract 32 96 (pack32 a b c d) ≡ d)
+packed32 a b c d ha hb hc hd = (omega, omega, omega, omega, omega)
+
+packed64 : (a b : ℕ)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → (pack64 a b < 2 ^ 128) × (extract 64 0 (pack64 a b) ≡ a) × (extract 64 64 (pack64 a b) ≡ b)
+packed64 a b ha hb = (omega, omega, omega)
+
+pub vector32 : (code a b : ℕ)
+    → uses32 code ≡ true
+    → (same-lanes code a b < 2 ^ 128)
+      × (extract 32 0 (same-lanes code a b) ≡ result32 code a b 0)
+      × (extract 32 32 (same-lanes code a b) ≡ result32 code a b 32)
+      × (extract 32 64 (same-lanes code a b) ≡ result32 code a b 64)
+      × (extract 32 96 (same-lanes code a b) ≡ result32 code a b 96)
+vector32 code a b h =
+    let x = result32 code a b in
+    let p = bound32 code a b in
+    rw h (packed32 (x 0) (x 32) (x 64) (x 96) (p 0) (p 32) (p 64) (p 96))
+
+pub vector64 : (code a b : ℕ)
+    → uses32 code ≡ false
+    → (same-lanes code a b < 2 ^ 128)
+      × (extract 64 0 (same-lanes code a b) ≡ result64 code a b 0)
+      × (extract 64 64 (same-lanes code a b) ≡ result64 code a b 64)
+vector64 code a b h =
+    let y = result64 code a b in
+    let p = bound64 code a b in rw h (packed64 (y 0) (y 64) (p 0) (p 64))
+
+pub same-lanes-bound : (code a b : ℕ) → same-lanes code a b < 2 ^ 128
+same-lanes-bound code a b = go (uses32 code) refl
+  where
+    go : (p : Bool) → uses32 code ≡ p → same-lanes code a b < 2 ^ 128
+    go true h = (vector32 code a b h).0
+    go false h = (vector64 code a b h).0
+
+abbrev pub widen-lane : ℕ → Bool → ℕ → ℕ
+widen-lane width sign x =
+    let base = 2 ^ width in
+    let wide = 2 ^ (width + width) in
+    let fill = cond (sign && leb (base / 2) x) (wide - base) 0 in (x + fill) % wide
+
+abbrev pub extend-word : ℕ → Bool → ℕ → ℕ
+extend-word code sign x =
+    let byte : ℕ → ℕ = λ i. widen-lane 8 sign (extract 8 i x) in
+    let half : ℕ → ℕ = λ i. widen-lane 16 sign (extract 16 i x) in
+    let bytes = pack16 (byte 0) (byte 8) + pack16 (byte 16) (byte 24) * 2 ^ 32 in
+    let halves = half 0 + half 16 * 2 ^ 32 in
+    cond (ltb code 167) bytes (cond (ltb code 199) halves (widen-lane 32 sign x))
+
+abbrev pub extend-lanes : ℕ → ℕ → ℕ
+extend-lanes code x =
+    let src = cond (eqb (code % 2) 0) (x / 2 ^ 64) x in
+    let sign = ltb (code % 32) 9 in
+    pack64 (extend-word code sign (extract 32 0 src)) (extend-word code sign (extract 32 32 src))
+
+extend-pair-bound : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32 → a + b * 2 ^ 32 < 2 ^ 64
+extend-pair-bound a b ha hb = omega
+
+extend-word-bound : (code : ℕ) (sign : Bool) (x : ℕ) → extend-word code sign x < 2 ^ 64
+extend-word-bound code sign x =
+    search (selected, extend-pair-bound, pack16-bound, word-bound) depth 8
+
+pub extend-lanes-bound : (code x : ℕ) → extend-lanes code x < 2 ^ 128
+extend-lanes-bound code x =
+    let src = cond (eqb (code % 2) 0) (x / 2 ^ 64) x in
+    let bound = extend-word-bound code (ltb (code % 32) 9) in
+    (packed64 _ _ (bound (extract 32 0 src)) (bound (extract 32 32 src))).0
+
+abbrev pub narrow-one : ℕ → Bool → ℕ → ℕ
+narrow-one w signed-out a =
+    let base = 2 ^ (w + w) in
+    let target = 2 ^ w in
+    let half = 2 ^ (w - 1) in
+    let limit = cond signed-out half target - 1 in
+    let negative = cond (ltb a (base - half)) half (a - (base - target)) in
+    cond (ltb a (2 ^ (w + w - 1))) (cond (ltb a limit) a limit) (cond signed-out negative 0)
+
+abbrev unsigned-limit : ℕ → ℤ → ℕ
+unsigned-limit w (pos n) = cond (ltb n (2 ^ w)) n (2 ^ w - 1)
+unsigned-limit w (negsuc _) = 0
+
+abbrev Narrow : ℕ → ℕ → Type 0
+Narrow w a =
+    let x = signed (w + w) a in
+    (narrow-one w true a ≡ modulo (saturated w x) (2 ^ w))
+    × (narrow-one w false a ≡ unsigned-limit w x)
+
+pub narrow8 : (a : ℕ) → a < 2 ^ 16 → Narrow 8 a
+narrow8 a h = (grind, grind)
+
+pub narrow16 : (a : ℕ) → a < 2 ^ 32 → Narrow 16 a
+narrow16 a h = (grind, grind)
+
+abbrev Widen : ℕ → ℕ → Type 0
+Widen w a = (signed (w + w) (widen-lane w true a) ≡ signed w a) × (widen-lane w false a ≡ a)
+
+pub widen8 : (a : ℕ) → a < 2 ^ 8 → Widen 8 a
+widen8 a h = (grind, grind)
+
+pub widen16 : (a : ℕ) → a < 2 ^ 16 → Widen 16 a
+widen16 a h = (grind, grind)
+
+pub widen32 : (a : ℕ) → a < 2 ^ 32 → Widen 32 a
+widen32 a h = (grind, grind)
+
+abbrev pub narrow-chunk : ℕ → ℕ → ℕ
+narrow-chunk code x =
+    let byte : ℕ → ℕ = λ i. narrow-one 8 (eqb code 101) (extract 16 i x) in
+    let half : ℕ → ℕ = λ i. narrow-one 16 (eqb code 133) (extract 32 i x) in
+    cond (ltb code 128) (pack8 (byte 0) (byte 16) (byte 32) (byte 48)) (pack16 (half 0) (half 32))
+
+abbrev pub narrow-lanes : ℕ → ℕ → ℕ → ℕ
+narrow-lanes code x y =
+    let part : ℕ → ℕ → ℕ = λ v i. narrow-chunk code (extract 64 i v) in
+    pack32 (part x 0) (part x 64) (part y 0) (part y 64)
+
+narrow-byte-bound : (s : Bool) (i x : ℕ) → narrow-one 8 s (extract 16 i x) < 2 ^ 8
+narrow-byte-bound s i x = grind_qf
+
+narrow-half-bound : (s : Bool) (i x : ℕ) → narrow-one 16 s (extract 32 i x) < 2 ^ 16
+narrow-half-bound s i x = grind_qf
+
+narrow-chunk-bound : (code x : ℕ) → narrow-chunk code x < 2 ^ 32
+narrow-chunk-bound code x =
+    search (selected, pack8-bound, pack16-bound, narrow-byte-bound, narrow-half-bound)
+
+pub narrow-lanes-bound : (code x y : ℕ) → narrow-lanes code x y < 2 ^ 128
+narrow-lanes-bound code x y =
+    let p = narrow-chunk-bound code in
+    (packed32 _ _ _ _ (p (extract 64 0 x)) (p (extract 64 64 x)) (p (extract 64 0 y))
+      (p (extract 64 64 y))).0
+
+abbrev pub convert-single : ℕ → ℕ → ℕ
+convert-single code n = cond (eqb code 248) (saturate 0 n % 2 ^ 32) (
+    cond (eqb code 249) (saturate 1 n % 2 ^ 32)
+      (cond (eqb code 250) (signed-f32 n % 2 ^ 32) (float-word (of_int binary32 (pos n)))))
+
+abbrev pub narrow-double : ℕ → ℕ → ℕ
+narrow-double code n =
+    cond (eqb code 94) (float-word (rounded binary32 (operand64 n)))
+      (cond (eqb code 252) (saturate 2 n % 2 ^ 32) (saturate 3 n % 2 ^ 32))
+
+abbrev pub widen-single : ℕ → ℕ → ℕ
+widen-single code n = cond (eqb code 95) (double-word (rounded binary64 (operand32 n))) (
+    cond (eqb code 254) (double-word (of_int binary64 (minus n (cond (ltb n (2 ^ 31)) 0 (2 ^ 32)))))
+      (double-word (of_int binary64 (pos n))))
+
+abbrev pub convert-float : ℕ → ℕ → ℕ
+convert-float code x =
+    let s : ℕ → ℕ = λ i. convert-single code (extract 32 i x) in
+    let d : ℕ → ℕ = λ i. narrow-double code (extract 64 i x) in
+    let w : ℕ → ℕ = λ i. widen-single code (extract 32 i x) in
+    cond (leb 248 code && leb code 251) (pack32 (s 0) (s 32) (s 64) (s 96)) (
+      cond (eqb code 94 || eqb code 252 || eqb code 253) (pack32 (d 0) (d 64) 0 0)
+        (cond (eqb code 95 || eqb code 254 || eqb code 255) (pack64 (w 0) (w 32)) 0))
+
+pub convert-float-bound : (code x : ℕ) → convert-float code x < 2 ^ 128
+convert-float-bound code x =
+    let s : ℕ → ℕ = λ i. convert-single code (extract 32 i x) in
+    let d : ℕ → ℕ = λ i. narrow-double code (extract 64 i x) in
+    let w : ℕ → ℕ = λ i. widen-single code (extract 32 i x) in
+    let hs : (i : ℕ) → s i < 2 ^ 32 = λ i. search (selected, word-bound) depth 5 in
+    let hd : (i : ℕ) → d i < 2 ^ 32 = λ i. search (selected, word-bound) depth 4 in
+    let hw : (i : ℕ) → w i < 2 ^ 64 = λ i. search (selected, word-bound) depth 4 in
+    selected {p = leb 248 code && leb code 251}
+      (packed32 (s 0) (s 32) (s 64) (s 96) (hs 0) (hs 32) (hs 64) (hs 96)).0
+      (selected {p = eqb code 94 || eqb code 252 || eqb code 253}
+        (packed32 (d 0) (d 64) 0 0 (hd 0) (hd 64) omega omega).0
+        (selected {p = eqb code 95 || eqb code 254 || eqb code 255} {b = 0}
+          (packed64 (w 0) (w 32) (hw 0) (hw 32)).0 omega))
+
+abbrev pub multiply-lanes : ℕ → ℕ → ℕ → ℕ
+multiply-lanes code x y =
+    let extend = code - 21 in
+    let product = cond (ltb code 188) 149 (cond (ltb code 220) 181 213) in
+    same-lanes product (extend-lanes extend x) (extend-lanes extend y)
+
+pub multiply-lanes-bound : (code x y : ℕ) → multiply-lanes code x y < 2 ^ 128
+multiply-lanes-bound code x y = search same-lanes-bound
+
+abbrev pub pair-word : ℕ → ℕ → ℕ → ℕ
+pair-word code x y =
+    let byte : ℕ → ℕ = λ i. widen-lane 8 (eqb code 124) (extract 8 i x) in
+    let lo = (byte 0 + byte 8) % 2 ^ 16 in
+    let hi = (byte 16 + byte 24) % 2 ^ 16 in
+    let half : ℕ → ℕ = λ i. widen-lane 16 (not (eqb code 127)) (extract 16 i x) in
+    let product : ℕ → ℕ = λ i. half i * widen-lane 16 true (extract 16 i y) % 2 ^ 32 in
+    cond (ltb code 126) (pack16 lo hi)
+      (cond (eqb code 186) ((product 0 + product 16) % 2 ^ 32) ((half 0 + half 16) % 2 ^ 32))
+
+abbrev pub pair-lanes : ℕ → ℕ → ℕ → ℕ
+pair-lanes code x y =
+    let part : ℕ → ℕ = λ i. pair-word code (extract 32 i x) (extract 32 i y) in
+    pack32 (part 0) (part 32) (part 64) (part 96)
+
+pair-word-bound : (code x y : ℕ) → pair-word code x y < 2 ^ 32
+pair-word-bound code x y = search (selected, pack16-bound, word-bound)
+
+pub pair-lanes-bound : (code x y : ℕ) → pair-lanes code x y < 2 ^ 128
+pair-lanes-bound code x y =
+    let p : (i : ℕ) → pair-word code (extract 32 i x) (extract 32 i y) < 2 ^ 32 =
+      λ i. pair-word-bound code (extract 32 i x) (extract 32 i y) in
+    (packed32 _ _ _ _ (p 0) (p 32) (p 64) (p 96)).0
+
+abbrev pub swizzle-byte : ℕ → ℕ → ℕ
+swizzle-byte x i = cond (ltb i 16) (extract 8 (i * 8) x) 0
+
+abbrev pub swizzle-word : ℕ → ℕ → ℕ
+swizzle-word x y =
+    let byte : ℕ → ℕ = λ i. swizzle-byte x (extract 8 i y) in
+    pack8 (byte 0) (byte 8) (byte 16) (byte 24)
+
+abbrev pub swizzle : ℕ → ℕ → ℕ
+swizzle x y =
+    let word : ℕ → ℕ = λ i. swizzle-word x (extract 32 i y) in
+    pack32 (word 0) (word 32) (word 64) (word 96)
+
+swizzle-byte-bound : (x i : ℕ) → swizzle-byte x i < 2 ^ 8
+swizzle-byte-bound x i = selected {p = ltb i 16} {b = 0} (word-bound 8 _) omega
+
+swizzle-word-bound : (x y : ℕ) → swizzle-word x y < 2 ^ 32
+swizzle-word-bound x y = search (pack8-bound, swizzle-byte-bound)
+
+pub swizzle-bound : (x y : ℕ) → swizzle x y < 2 ^ 128
+swizzle-bound x y =
+    let p : (i : ℕ) → swizzle-word x (extract 32 i y) < 2 ^ 32 =
+      λ i. swizzle-word-bound x (extract 32 i y) in
+    (packed32 _ _ _ _ (p 0) (p 32) (p 64) (p 96)).0
+
+swizzle-cases :
+    swizzle 0x1f1e1d1c1b1a19181716151413121110 0x000102030405060708090a0bff80100f
+    ≡ 0x101112131415161718191a1b0000001f
+swizzle-cases = refl
+
+abbrev pub shuffle-word-ok : ℕ → Bool
+shuffle-word-ok p =
+    let ok : ℕ → Bool = λ i. ltb (extract 8 i p) 32 in ok 0 && ok 8 && ok 16 && ok 24
+
+abbrev pub shuffle-ok : ℕ → Bool
+shuffle-ok p =
+    let ok : ℕ → Bool = λ i. shuffle-word-ok (extract 32 i p) in ok 0 && ok 32 && ok 64 && ok 96
+
+abbrev pub shuffle-byte : ℕ → ℕ → ℕ → ℕ
+shuffle-byte x y i = extract 8 ((i % 16) * 8) (cond (ltb i 16) x y)
+
+abbrev pub shuffle-word : ℕ → ℕ → ℕ → ℕ
+shuffle-word x y p =
+    let byte : ℕ → ℕ = λ i. shuffle-byte x y (extract 8 i p) in
+    pack8 (byte 0) (byte 8) (byte 16) (byte 24)
+
+abbrev pub shuffle : ℕ → ℕ → ℕ → ℕ
+shuffle x y p =
+    let word : ℕ → ℕ = λ i. shuffle-word x y (extract 32 i p) in
+    pack32 (word 0) (word 32) (word 64) (word 96)
+
+shuffle-word-bound : (x y p : ℕ) → shuffle-word x y p < 2 ^ 32
+shuffle-word-bound x y p =
+    pack8-bound _ _ _ _ (word-bound 8 _) (word-bound 8 _) (word-bound 8 _) (word-bound 8 _)
+
+pub shuffle-bound : (x y p : ℕ) → shuffle x y p < 2 ^ 128
+shuffle-bound x y p =
+    let bound : (i : ℕ) → shuffle-word x y (extract 32 i p) < 2 ^ 32 =
+      λ i. shuffle-word-bound x y (extract 32 i p) in
+    (packed32 _ _ _ _ (bound 0) (bound 32) (bound 64) (bound 96)).0
+
+shuffle-valid : shuffle-ok 0x1f10100f ≡ true
+shuffle-valid = refl
+
+shuffle-invalid : shuffle-ok 0x20000000000000000000000000000000 ≡ false
+shuffle-invalid = refl
+
+shuffle-cases :
+    shuffle 0x11000000000000000000000000000000 0x22000000000000000000000000000033 0x1f10100f
+    ≡ 0x22333311
+shuffle-cases = refl
+
+abbrev pub bitselect : ℕ → ℕ → ℕ → ℕ
+bitselect x y m =
+    let inverse = Nat.bit_xor m (2 ^ 128 - 1) in
+    Nat.bit_or (Nat.bit_and x m) (Nat.bit_and y inverse) % 2 ^ 128
+
+pub bitselect-bound : (x y m : ℕ) → bitselect x y m < 2 ^ 128
+bitselect-bound x y m = word-bound 128 _
+
+bitselect-case : bitselect 0xaa 0x55 0xf0 ≡ 0xa5
+bitselect-case = refl
+
+abbrev pub q15-one : ℕ → ℕ → ℕ
+q15-one a b =
+    let product = widen-lane 16 true a * widen-lane 16 true b in
+    cond (eqb a 32768 && eqb b 32768) 32767 (((product + 16384) / 32768) % 65536)
+
+signed-half : (a : ℕ) → a < 65536 → modulo (signed 16 a) (2 ^ 32) ≡ widen-lane 16 true a
+signed-half a ha = grind
+
+half-product : (a b : ℕ)
+    → a < 65536
+    → b < 65536
+    → modulo (signed 16 a *ℤ signed 16 b) (2 ^ 32)
+      ≡ widen-lane 16 true a * widen-lane 16 true b % 2 ^ 32
+half-product a b ha hb =
+    rw (modulo-mul (2 ^ 32) omega (signed 16 a) (signed 16 b), signed-half a ha, signed-half b hb)
+      refl
+
+pub dot-correct : (x y : ℕ)
+    → let product : ℕ → ℤ = λ i. signed 16 (extract 16 i x) *ℤ signed 16 (extract 16 i y) in
+      pair-word 186 x y ≡ modulo (product 0 +ℤ product 16) (2 ^ 32)
+dot-correct x y =
+    let product : ℕ → ℤ = λ i. signed 16 (extract 16 i x) *ℤ signed 16 (extract 16 i y) in
+    rw (modulo-add (2 ^ 32) omega (product 0) (product 16),
+        half-product (extract 16 0 x) (extract 16 0 y) omega omega,
+        half-product (extract 16 16 x) (extract 16 16 y) omega omega)
+      refl
+
+q15-negative : (n : ℕ) → magnitude (negative n) ≡ n
+q15-negative Nat.zero = refl
+q15-negative (Nat.suc n) = refl
+
+q15-magnitude : (x y : ℤ) → magnitude (x *ℤ y) ≡ magnitude x * magnitude y
+q15-magnitude (pos m) (pos n) = refl
+q15-magnitude (pos m) (negsuc n) = q15-negative _
+q15-magnitude (negsuc m) (pos n) = q15-negative _
+q15-magnitude (negsuc m) (negsuc n) = refl
+
+q15-range : (a b : ℕ)
+    → a < 65536
+    → b < 65536
+    → eqb a 32768 && eqb b 32768 ≡ false
+    → magnitude (signed 16 a *ℤ signed 16 b) < 1073709057
+q15-range a b ha hb h =
+    let x = magnitude (signed 16 a) in
+    let y = magnitude (signed 16 b) in
+    let cases : (x < 32768) ⊎ (y < 32768) = grind in
+    rw (q15-magnitude (signed 16 a) (signed 16 b)) (elim cases [
+      | inl hx ↦ omega (mul-le-mul {n₁ = x} {m₁ = y} {n₂ = 32767} {m₂ = 32768} omega grind)
+      | inr hy ↦ omega (mul-le-mul {n₁ = x} {m₁ = y} {n₂ = 32768} {m₂ = 32767} grind omega)
+    ])
+
+abbrev q15-math : ℤ → ℕ
+q15-math z = modulo (saturated 16 (floor_div (z +ℤ pos 16384) 32768)) 65536
+
+q15-round : (z : ℤ) (p : ℕ)
+    → magnitude z < 1073709057
+    → modulo z (2 ^ 32) ≡ p % 2 ^ 32
+    → ((p + 16384) / 32768) % 65536 ≡ q15-math z
+q15-round (pos n) p h e = grind
+q15-round (negsuc n) p h e = grind
+
+pub q15-correct :
+    (a b : ℕ) → a < 65536 → b < 65536 → q15-one a b ≡ q15-math (signed 16 a *ℤ signed 16 b)
+q15-correct a b ha hb = go (eqb a 32768 && eqb b 32768) refl
+  where
+    go : (t : Bool)
+        → eqb a 32768 && eqb b 32768 ≡ t
+        → q15-one a b ≡ q15-math (signed 16 a *ℤ signed 16 b)
+    go true h = let ea : a ≡ 32768 = grind in let eb : b ≡ 32768 = grind in rw (ea, eb) refl
+    go false h = rw h (q15-round _ _ (q15-range a b ha hb h) (half-product a b ha hb))
+
+abbrev pub q15-word : ℕ → ℕ → ℕ
+q15-word a b =
+    let part : ℕ → ℕ = λ i. q15-one (extract 16 i a) (extract 16 i b) in pack16 (part 0) (part 16)
+
+abbrev pub q15-lanes : ℕ → ℕ → ℕ
+q15-lanes x y =
+    let part : ℕ → ℕ = λ i. q15-word (extract 32 i x) (extract 32 i y) in
+    pack32 (part 0) (part 32) (part 64) (part 96)
+
+q15-one-bound : (a b : ℕ) → q15-one a b < 2 ^ 16
+q15-one-bound a b = selected {p = eqb a 32768 && eqb b 32768} {a = 32767} omega (word-bound 16 _)
+
+pub q15-lanes-bound : (x y : ℕ) → q15-lanes x y < 2 ^ 128
+q15-lanes-bound x y =
+    let p : (i : ℕ) → q15-word (extract 32 i x) (extract 32 i y) < 2 ^ 32 =
+      λ i. search (pack16-bound, q15-one-bound) in
+    (packed32 _ _ _ _ (p 0) (p 32) (p 64) (p 96)).0
+
+q15-cases :
+    q15-lanes 0x800080007ffffffffffffffd00030001 0x80007fff7fff40013fff400040004000
+    ≡ 0x7fff80017ffeffff0000ffff00020001
+q15-cases = refl
+
+abbrev pub converts-float : ℕ → Bool
+converts-float k = eqb k 94 || eqb k 95 || (leb 248 k && leb k 255)
+
+abbrev pub extends : ℕ → Bool
+extends k = (leb 135 k && leb k 138) || (leb 167 k && leb k 170) || (leb 199 k && leb k 202)
+
+abbrev pub narrows : ℕ → Bool
+narrows k = eqb k 101 || eqb k 102 || eqb k 133 || eqb k 134
+
+abbrev pub multiplies : ℕ → Bool
+multiplies k = (leb 156 k && leb k 159) || (leb 188 k && leb k 191) || (leb 220 k && leb k 223)
+
+abbrev pub pairs : ℕ → Bool
+pairs k = (leb 124 k && leb k 127) || eqb k 186
+
+abbrev pub splat-lanes : ℕ → ℕ → ℕ
+splat-lanes code x =
+    let bytes = x % 2 ^ 8 * 0x01010101010101010101010101010101 in
+    let halves = x % 2 ^ 16 * 0x00010001000100010001000100010001 in
+    let words = x % 2 ^ 32 * 0x00000001000000010000000100000001 in
+    let doubles = x % 2 ^ 64 * 0x00000000000000010000000000000001 in
+    cond (eqb code 15) bytes (
+      cond (eqb code 16) halves
+        (cond (eqb code 17 || eqb code 19) words (cond (eqb code 18 || eqb code 20) doubles 0)))
+
+pub splat-lanes-bound : (code x : ℕ) → splat-lanes code x < 2 ^ 128
+splat-lanes-bound code x = grind_qf
+
+abbrev load-extension : ℕ → ℕ
+load-extension k = 135 + (k - 1) / 2 * 32 + ((k - 1) % 2) * 2
+
+abbrev pub vloaded : ℕ → ℕ → ℕ
+vloaded k bits =
+    cond (leb 1 k && ltb k 7) (extend-lanes (load-extension k) bits)
+      (cond (leb 7 k && ltb k 11) (splat-lanes (k + 8) bits) (bits % 2 ^ 128))
+
+pub vloaded-bound : (k bits : ℕ) → vloaded k bits < 2 ^ 128
+vloaded-bound k bits =
+    selected {p = leb 1 k && ltb k 7} (extend-lanes-bound (load-extension k) bits) (
+      selected {p = leb 7 k && ltb k 11} (splat-lanes-bound (k + 8) bits)
+        (mod-lt bits (two-pow-pos 128)))
+
+abbrev memory-lane : ℕ → ℕ
+memory-lane k = let w = k % 4 in cond (eqb w 0) 22 (cond (eqb w 1) 25 (cond (eqb w 2) 27 29))
+
+abbrev pub vinsert : ℕ → ℕ → ℕ → ℕ → ℕ
+vinsert k i x bits = put-lane (memory-lane k) i x bits
+
+pub vinsert-bound : (k i x bits : ℕ) → vinsert k i x bits < 2 ^ 128
+vinsert-bound k i x bits = put-lane-bound (memory-lane k) i x bits
+
+abbrev pub vstored : ℕ → ℕ → ℕ → ℕ
+vstored k i x = cond (eqb k 11) x (get-lane (memory-lane k) i x)
+
+abbrev pub shift-one : ℕ → ℕ → ℕ → ℕ → ℕ
+shift-one width code a y =
+    let op = code % 32 in
+    let scale = 2 ^ (y % width) in
+    let limit = 2 ^ width - 1 in
+    let negative = eqb op 12 && leb (2 ^ (width - 1)) a in
+    let right = cond negative (limit - (limit - a) / scale) (a / scale) in
+    cond (eqb op 11) (a * scale % 2 ^ 128) right % 2 ^ width
+
+abbrev pub ShiftMatches : ℕ → ℕ → Type 0
+ShiftMatches w code =
+    (x y : ℕ)
+    → x < 2 ^ w
+    → shift-one w code x y ≡ modulo (floor_div (signed w x) (2 ^ (y % w))) (2 ^ w)
+
+pub shift8 : ShiftMatches 8 108
+shift8 x y h = grind (h, div-le_self x (2 ^ (y % 8)), div-le_self (255 - x) (2 ^ (y % 8)))
+
+pub shift16 : ShiftMatches 16 140
+shift16 x y h = grind (h, div-le_self x (2 ^ (y % 16)), div-le_self (2 ^ 16 - 1 - x) (2 ^ (y % 16)))
+
+pub shift32 : ShiftMatches 32 172
+shift32 x y h = grind (h, div-le_self x (2 ^ (y % 32)), div-le_self (2 ^ 32 - 1 - x) (2 ^ (y % 32)))
+
+pub shift64 : ShiftMatches 64 204
+shift64 x y h = grind (h, div-le_self x (2 ^ (y % 64)), div-le_self (2 ^ 64 - 1 - x) (2 ^ (y % 64)))
+
+abbrev pub shift-word : ℕ → ℕ → ℕ → ℕ
+shift-word code x y =
+    let part : ℕ → ℕ → ℕ = λ w i. shift-one w code (extract w i x) y in
+    let bytes = pack8 (part 8 0) (part 8 8) (part 8 16) (part 8 24) in
+    let halves = pack16 (part 16 0) (part 16 16) in
+    cond (ltb code 128) bytes (cond (ltb code 160) halves (shift-one 32 code x y))
+
+abbrev pub shifted-lanes : ℕ → ℕ → ℕ → ℕ
+shifted-lanes code x y =
+    let word : ℕ → ℕ = λ i. shift-word code (extract 32 i x) y in
+    let wide : ℕ → ℕ = λ i. shift-one 64 code (extract 64 i x) y in
+    cond (ltb code 192) (pack32 (word 0) (word 32) (word 64) (word 96)) (pack64 (wide 0) (wide 64))
+
+shift-word-bound : (code x y : ℕ) → shift-word code x y < 2 ^ 32
+shift-word-bound code x y = search (selected, pack8-bound, pack16-bound, word-bound)
+
+pub shifted-lanes-bound : (code x y : ℕ) → shifted-lanes code x y < 2 ^ 128
+shifted-lanes-bound code x y =
+    let p : (i : ℕ) → shift-word code (extract 32 i x) y < 2 ^ 32 =
+      λ i. shift-word-bound code (extract 32 i x) y in
+    selected (packed32 _ _ _ _ (p 0) (p 32) (p 64) (p 96)).0
+      (packed64 _ _ (word-bound 64 _) (word-bound 64 _)).0
+
+abbrev pub reduction-bit : ℕ → ℕ → ℕ → ℕ
+reduction-bit base threshold x = cond (ltb (x % base) threshold) 0 1
+
+abbrev pub reduction-two : ℕ → ℕ → ℕ → ℕ → ℕ
+reduction-two width base threshold x =
+    reduction-bit base threshold x + 2 * reduction-bit base threshold (x / 2 ^ width)
+
+abbrev pub reduction-four : ℕ → ℕ → ℕ → ℕ → ℕ
+reduction-four width base threshold x =
+    reduction-two width base threshold x
+    + 4 * reduction-two width base threshold (x / 2 ^ (2 * width))
+
+abbrev pub reduction-eight : ℕ → ℕ → ℕ → ℕ → ℕ
+reduction-eight width base threshold x =
+    reduction-four width base threshold x
+    + 16 * reduction-four width base threshold (x / 2 ^ (4 * width))
+
+abbrev pub reduction-mask : ℕ → ℕ → ℕ
+reduction-mask code x =
+    let bytes = reduction-eight 8 256 (cond (eqb code 99) 1 128) in
+    cond (leb code 100) (bytes x + 256 * bytes (x / 2 ^ 64)) (
+      cond (leb code 132) (reduction-eight 16 (2 ^ 16) (cond (eqb code 131) 1 (2 ^ 15)) x) (
+        cond (leb code 164) (reduction-four 32 (2 ^ 32) (cond (eqb code 163) 1 (2 ^ 31)) x)
+          (reduction-two 64 (2 ^ 64) (cond (eqb code 195) 1 (2 ^ 63)) x)))
+
+abbrev pub reduction-result : ℕ → ℕ → ℕ
+reduction-result code bits = cond (eqb code 99) (cond (eqb bits 65535) 1 0) (
+    cond (eqb code 131) (cond (eqb bits 255) 1 0) (
+      cond (eqb code 163) (cond (eqb bits 15) 1 0)
+        (cond (eqb code 195) (cond (eqb bits 3) 1 0) bits)))
+
+abbrev pub reduced-lanes : ℕ → ℕ → ℕ
+reduced-lanes code x =
+    cond (eqb code 83) (cond (eqb x 0) 0 1) (reduction-result code (reduction-mask code x))
+
+reduction-bit-bound : (b t x : ℕ) → reduction-bit b t x < 2
+reduction-bit-bound b t x = grind_qf
+
+reduction-two-bound : (w b t x : ℕ) → reduction-two w b t x < 4
+reduction-two-bound w b t x = omega (reduction-bit-bound b t x, reduction-bit-bound b t (x / 2 ^ w))
+
+reduction-four-bound : (w b t x : ℕ) → reduction-four w b t x < 16
+reduction-four-bound w b t x =
+    omega (reduction-two-bound w b t x, reduction-two-bound w b t (x / 2 ^ (2 * w)))
+
+reduction-eight-bound : (w b t x : ℕ) → reduction-eight w b t x < 256
+reduction-eight-bound w b t x =
+    omega (reduction-four-bound w b t x, reduction-four-bound w b t (x / 2 ^ (4 * w)))
+
+reduction-mask-bound : (code x : ℕ) → reduction-mask code x < 2 ^ 32
+reduction-mask-bound code x =
+    let bytes = reduction-eight-bound 8 256 (cond (eqb code 99) 1 128) in
+    let a : reduction-eight 8 256 (cond (eqb code 99) 1 128) x
+          + 256 * reduction-eight 8 256 (cond (eqb code 99) 1 128) (x / 2 ^ 64)
+        < 2 ^ 32 =
+      omega (bytes x, bytes (x / 2 ^ 64)) in
+    let b : reduction-eight 16 (2 ^ 16) (cond (eqb code 131) 1 (2 ^ 15)) x < 2 ^ 32 =
+      omega (reduction-eight-bound 16 (2 ^ 16) (cond (eqb code 131) 1 (2 ^ 15)) x) in
+    let c : reduction-four 32 (2 ^ 32) (cond (eqb code 163) 1 (2 ^ 31)) x < 2 ^ 32 =
+      omega (reduction-four-bound 32 (2 ^ 32) (cond (eqb code 163) 1 (2 ^ 31)) x) in
+    let d : reduction-two 64 (2 ^ 64) (cond (eqb code 195) 1 (2 ^ 63)) x < 2 ^ 32 =
+      omega (reduction-two-bound 64 (2 ^ 64) (cond (eqb code 195) 1 (2 ^ 63)) x) in
+    search (selected, a, b, c, d)
+
+reduction-result-bound : (code bits : ℕ) → bits < 2 ^ 32 → reduction-result code bits < 2 ^ 32
+reduction-result-bound code bits h = grind_qf
+
+pub reduced-lanes-bound : (code x : ℕ) → reduced-lanes code x < 2 ^ 32
+reduced-lanes-bound code x =
+    let any : cond (eqb x 0) 0 1 < 2 ^ 32 = grind_qf in
+    selected {p = eqb code 83} any (reduction-result-bound code _ (reduction-mask-bound code x))
+
+abbrev pub vector-result : ℕ → ℕ → ℕ → ℕ
+vector-result code a b = cond (shifts code) (shifted-lanes code a b) (
+    cond (eqb code 14) (swizzle a b) (
+      cond (eqb code 130) (q15-lanes a b) (
+        cond (pairs code) (pair-lanes code a b) (
+          cond (multiplies code) (multiply-lanes code a b) (
+            cond (converts-float code) (convert-float code a) (
+              cond (extends code) (extend-lanes code a)
+                (cond (narrows code) (narrow-lanes code a b) (same-lanes code a b))))))))
+
+pub vector-bound : (code a b : ℕ) → vector-result code a b < 2 ^ 128
+vector-bound code a b = selected {p = shifts code} (shifted-lanes-bound code a b) (
+    selected {p = eqb code 14} (swizzle-bound a b) (
+      selected {p = eqb code 130} (q15-lanes-bound a b) (
+        selected {p = pairs code} (pair-lanes-bound code a b) (
+          selected {p = multiplies code} (multiply-lanes-bound code a b) (
+            selected {p = converts-float code} (convert-float-bound code a) (
+              selected {p = extends code} (extend-lanes-bound code a) (
+                selected {p = narrows code} (narrow-lanes-bound code a b)
+                  (same-lanes-bound code a b))))))))
+
+abbrev relaxed-dot : ℕ → ℕ → ℕ
+relaxed-dot x y =
+    let sums : ℕ → ℕ = λ code. vector-result 126 (vector-result code x y) 0 in
+    shuffle (sums 156) (sums 157) 0x1d1c1918151411100d0c090805040100
+
+abbrev pub relaxed-result : ℕ → ℕ → ℕ → ℕ → ℕ
+relaxed-result k x y z =
+    let trunc = cond (leb k 258) (k - 9) (k - 7) in
+    let base = cond (leb k 262) 228 240 in
+    let first = cond (eqb k 262 || eqb k 264) (vector-result (base - 3) x 0) x in
+    let madd = vector-result base (vector-result (base + 2) first y) z in
+    let minmax = cond (leb k 270) (k - 37) (k - 27) in
+    let dot = relaxed-dot x y in
+    cond (ltb k 256 || leb 276 k) 0 (
+      cond (eqb k 256) (vector-result 14 x y) (
+        cond (leb k 260) (vector-result trunc x 0) (
+          cond (leb k 264) madd (
+            cond (leb k 268) (bitselect x y z) (
+              cond (leb k 272) (vector-result minmax x y) (
+                cond (eqb k 273) (vector-result 130 x y)
+                  (cond (eqb k 274) dot (vector-result 174 (vector-result 126 dot 0) z))))))))
+
+pub relaxed-bound : (k x y z : ℕ) → relaxed-result k x y z < 2 ^ 128
+relaxed-bound k x y z =
+    selected {p = ltb k 256 || leb 276 k} {a = 0} omega
+      (search (vector-bound, bitselect-bound, shuffle-bound, selected) depth 9)
+
+relaxed-dot-cases :
+    (relaxed-result 274 0xff010000000000000000000000008080 0x02030000000000000000000000008080 0
+      ≡ 0x00010000000000000000000000008000)
+    × (relaxed-result 275 0x8080 0x8080 1 ≡ 0xffff8001)
+relaxed-dot-cases = (refl, refl)
+
+abbrev pub unary-vector : ℕ → ℕ → ℕ
+unary-vector k x =
+    cond (reduces k) (reduced-lanes k x) (cond (splats k) (splat-lanes k x) (vector-result k x 0))
+
+bitwise-cases :
+    let run : ℕ → ℕ = λ code. lane32 code 0x807fff01 0xff0102ff in
+    [ run 77, run 78, run 79, run 80, run 81 ]
+    ≡ [ 0x7f8000fe, 0x80010201, 0x007efd00, 0xff7fffff, 0x7f7efdfe ]
+bitwise-cases = refl
+
+byte-cases :
+    let run : ℕ → ℕ = λ code. lane32 code 0x807fff01 0xff0102ff in
+    [ run 96, run 97, run 98, run 110, run 111, run 112, run 113, lane32 114 0x807fff01 0x01ff02ff,
+      run 115, run 118, run 119, run 120, run 121, run 123 ]
+    ≡ [ 0x807f0101, 0x808101ff, 0x01070801, 0x7f800100, 0x807f0100, 0xff80ffff, 0x817efd02,
+        0x807ffd02, 0x007efd00, 0x8001ffff, 0x80010201, 0xff7f0201, 0xff7fffff, 0xc0408180 ]
+byte-cases = refl
+
+halfword-cases :
+    let run : ℕ → ℕ = λ code. lane32 code 0x807fff01 0xff0102ff in
+    [ run 128, run 129, run 142, run 143, run 144, run 145, lane32 146 0x80007fff 0x0001ffff,
+      run 147, run 149, run 150, run 151, run 152, run 153, run 155 ]
+    ≡ [ 0x7f8100ff, 0x7f8100ff, 0x7f800200, 0x80000200, 0xffffffff, 0x817efc02, 0x80007fff,
+        0x0000fc02, 0x017f03ff, 0x807fff01, 0x807f02ff, 0xff0102ff, 0xff01ff01, 0xbfc08100 ]
+halfword-cases = refl
+
+word-cases :
+    let run : ℕ → ℕ = λ code. lane32 code 0x807fff01 0xff0102ff in
+    [ run 160, run 161, run 174, run 177, run 181, run 182, run 183, run 184, run 185 ]
+    ≡ [ 0x7f8000ff, 0x7f8000ff, 0x7f810200, 0x817efc02, 0xfd7e03ff, 0x807fff01, 0x807fff01,
+        0xff0102ff, 0xff0102ff ]
+word-cases = refl
+
+doubleword-cases :
+    let run : ℕ → ℕ = λ code.
+      vector-result code 0x8000000000000000ffffffffffffffff 0xffffffffffffffff0000000000000002 in
+    [ run 192, run 193, run 206, run 209, run 213 ] ≡ [ 0x80000000000000000000000000000001,
+      0x80000000000000000000000000000001, 0x7fffffffffffffff0000000000000001,
+      0x8000000000000001fffffffffffffffd, 0x8000000000000000fffffffffffffffe ]
+doubleword-cases = refl
+
+integer-compare-cases :
+    [ lane32 37 0x807fff00 0x7f800000, lane32 38 0x807fff00 0x7f800000,
+      lane32 51 0x80000000 0x7fff0000, lane32 52 0x80000000 0x7fff0000, lane32 63 0xffffffff 0,
+      lane32 64 0xffffffff 0 ]
+    ≡ [ 0xff00ff00, 0x00ff0000, 0xffffffff, 0xffff, 0, 0xffffffff ]
+integer-compare-cases = refl
+
+integer64-cases :
+    let run : ℕ → ℕ = λ code. vector-result code 0x8000000000000000 0 in
+    [ run 214, run 215, run 216, run 217, run 218, run 219 ] ≡ [ 0xffffffffffffffff0000000000000000,
+      2 ^ 64 - 1, 2 ^ 64 - 1, 0, 2 ^ 128 - 1, 0xffffffffffffffff0000000000000000 ]
+integer64-cases = refl
+
+compare32-cases :
+    let run : ℕ → ℕ = λ code.
+      vector-result code 0x7fc000008000000040000000bf800000 0x00000000000000003f80000040000000 in
+    [ run 65, run 66, run 67, run 68, run 69, run 70 ] ≡ [ 0xffffffff0000000000000000,
+      0xffffffff00000000ffffffffffffffff, 0xffffffff, 0xffffffff00000000,
+      0xffffffff00000000ffffffff, 0xffffffffffffffff00000000 ]
+compare32-cases = refl
+
+compare64-cases :
+    let run : ℕ → ℕ = λ code. vector-result code 0x7ff0000000000001bff0000000000000 0 in
+    [ run 71, run 72, run 73, run 74, run 75, run 76 ]
+    ≡ [ 0, 2 ^ 128 - 1, 2 ^ 64 - 1, 0, 2 ^ 64 - 1, 0 ]
+compare64-cases = refl
+
+min32-cases :
+    vector-result 234 0x800000007f81234540000000bf800000 0x000000003f8000003f80000040000000
+    ≡ 0x800000007f8123453f800000bf800000
+min32-cases = refl
+
+max32-cases :
+    vector-result 235 0x000000003f80000040000000bf800000 0x80000000ffc123453f80000040000000
+    ≡ 0x000000003f8000004000000040000000
+max32-cases = refl
+
+min64-cases :
+    vector-result 246 0xfff00000000000424000000000000000 0x3ff0000000000000bff0000000000000
+    ≡ 0xfff0000000000042bff0000000000000
+min64-cases = refl
+
+max64-cases :
+    vector-result 247 0x8000000000000000bff0000000000000 0x00000000000000007ff0000000000000
+    ≡ 0x80000000000000007ff0000000000000
+max64-cases = refl

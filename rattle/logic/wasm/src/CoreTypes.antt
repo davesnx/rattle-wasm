@@ -1,0 +1,185 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim use ⊥
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleWasm.Typing use
+    AbstractSub, FieldSub, StorageSub, field-complete, field-const, field-sound, field-sub,
+    field-var, index-match, index-match-iff, normalize-index, storage-complete, storage-nonnull,
+    storage-null, storage-num, storage-pack, storage-sound, storage-sub, storage-vec, sub-array-eq,
+    sub-eq-any, sub-i31-eq, sub-noexn, sub-noextern, sub-nofunc, sub-none, sub-refl, sub-struct-eq,
+    sub-trans
+from native.Decide use dec_lt
+from std.Bool use Bool, false, true
+from std.Logic use ◌↔◌
+from std.Path use ◌≡◌
+
+pub data CoreRecIndex : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0 where
+  outer : {i start prior j other-start other-prior : ℕ}
+      → i < start
+      → j < other-start
+      → prior ≡ other-prior
+      → CoreRecIndex i start prior j other-start other-prior
+  within : {i start prior j other-start other-prior : ℕ}
+      → start ≤ i
+      → other-start ≤ j
+      → i - start ≡ j - other-start
+      → CoreRecIndex i start prior j other-start other-prior
+
+pub core-rec-index-to-model : {i start prior j other-start other-prior : ℕ}
+    → CoreRecIndex i start prior j other-start other-prior
+    → index-match i start prior j other-start other-prior ≡ true
+core-rec-index-to-model
+      (outer {i} {start} {prior} {j} {other-start} {other-prior} left right same) =
+    let e : normalize-index i start prior ≡ normalize-index j other-start other-prior =
+      grind (left, right, same) in
+    (index-match-iff i start prior j other-start other-prior).1 e
+core-rec-index-to-model
+      (within {i} {start} {prior} {j} {other-start} {other-prior} left right same) =
+    let e : normalize-index i start prior ≡ normalize-index j other-start other-prior =
+      grind (left, right, same) in
+    (index-match-iff i start prior j other-start other-prior).1 e
+
+pub model-to-core-rec-index : (i start prior j other-start other-prior : ℕ)
+    → index-match i start prior j other-start other-prior ≡ true
+    → CoreRecIndex i start prior j other-start other-prior
+model-to-core-rec-index i start prior j other-start other-prior h =
+    go (dec_lt i start) (dec_lt j other-start)
+  where
+    go :
+        Dec (i < start)
+        → Dec (j < other-start)
+        → CoreRecIndex i start prior j other-start other-prior
+    go (yes left) (yes right) =
+        outer left right (grind ((index-match-iff i start prior j other-start other-prior).0 h))
+    go (yes left) (no right) =
+        absurd (grind ((index-match-iff i start prior j other-start other-prior).0 h))
+    go (no left) (yes right) =
+        absurd (grind ((index-match-iff i start prior j other-start other-prior).0 h))
+    go (no left) (no right) =
+        within omega omega (grind ((index-match-iff i start prior j other-start other-prior).0 h))
+
+pub core-rec-index-iff : (i start prior j other-start other-prior : ℕ)
+    → (index-match i start prior j other-start other-prior ≡ true)
+      ↔ CoreRecIndex i start prior j other-start other-prior
+core-rec-index-iff i start prior j other-start other-prior =
+    (model-to-core-rec-index i start prior j other-start other-prior, core-rec-index-to-model)
+
+pub local-index-relocation : (start other-start prior other-prior offset : ℕ)
+    → index-match (start + offset) start prior (other-start + offset) other-start other-prior ≡ true
+local-index-relocation start other-start prior other-prior offset =
+    core-rec-index-to-model {i = start + offset} {start = start} {prior = prior}
+      {j = other-start + offset} {other-start = other-start} {other-prior = other-prior}
+      (within omega omega omega)
+
+pub external-index-identity : (i start prior j other-start : ℕ)
+    → i < start
+    → j < other-start
+    → index-match i start prior j other-start prior ≡ true
+external-index-identity i start prior j other-start left right =
+    core-rec-index-to-model (outer left right grind)
+
+pub external-local-disjoint : (i start prior j other-start other-prior : ℕ)
+    → i < start
+    → other-start ≤ j
+    → index-match i start prior j other-start other-prior ≡ false
+external-local-disjoint i start prior j other-start other-prior left right =
+    grind (index-match-iff i start prior j other-start other-prior, left, right)
+
+pub data CoreHeapSub : ℕ → ℕ → Type 0 where
+  reflexive : {a : ℕ} → 105 ≤ a → a ≤ 116 → CoreHeapSub a a
+  transitive : {a b c : ℕ} → CoreHeapSub a b → CoreHeapSub b c → CoreHeapSub a c
+  eq-any : CoreHeapSub 109 110
+  i31-eq : CoreHeapSub 108 109
+  struct-eq : CoreHeapSub 107 109
+  array-eq : CoreHeapSub 106 109
+  none-any : {a : ℕ} → CoreHeapSub a 110 → CoreHeapSub 113 a
+  noextern-extern : {a : ℕ} → CoreHeapSub a 111 → CoreHeapSub 114 a
+  nofunc-func : {a : ℕ} → CoreHeapSub a 112 → CoreHeapSub 115 a
+  noexn-exn : {a : ℕ} → CoreHeapSub a 105 → CoreHeapSub 116 a
+
+pub core-heap-to-model : {a b : ℕ} → CoreHeapSub a b → AbstractSub a b
+core-heap-to-model (reflexive lo hi) = sub-refl lo hi
+core-heap-to-model (transitive p q) = sub-trans (core-heap-to-model p) (core-heap-to-model q)
+core-heap-to-model eq-any = sub-eq-any
+core-heap-to-model i31-eq = sub-i31-eq
+core-heap-to-model struct-eq = sub-struct-eq
+core-heap-to-model array-eq = sub-array-eq
+core-heap-to-model (none-any p) = sub-none (core-heap-to-model p)
+core-heap-to-model (noextern-extern p) = sub-noextern (core-heap-to-model p)
+core-heap-to-model (nofunc-func p) = sub-nofunc (core-heap-to-model p)
+core-heap-to-model (noexn-exn p) = sub-noexn (core-heap-to-model p)
+
+pub model-heap-to-core : {a b : ℕ} → AbstractSub a b → CoreHeapSub a b
+model-heap-to-core (sub-refl lo hi) = reflexive lo hi
+model-heap-to-core (sub-trans p q) = transitive (model-heap-to-core p) (model-heap-to-core q)
+model-heap-to-core sub-eq-any = eq-any
+model-heap-to-core sub-i31-eq = i31-eq
+model-heap-to-core sub-struct-eq = struct-eq
+model-heap-to-core sub-array-eq = array-eq
+model-heap-to-core (sub-none p) = none-any (model-heap-to-core p)
+model-heap-to-core (sub-noextern p) = noextern-extern (model-heap-to-core p)
+model-heap-to-core (sub-nofunc p) = nofunc-func (model-heap-to-core p)
+model-heap-to-core (sub-noexn p) = noexn-exn (model-heap-to-core p)
+
+pub data CoreRefSub : ℕ → Bool → ℕ → Bool → Type 0 where
+  nonnull : {a b : ℕ} → CoreHeapSub a b → CoreRefSub a false b false
+  nullable : {a b : ℕ} {na : Bool} → CoreHeapSub a b → CoreRefSub a na b true
+
+pub core-ref-to-model : {a b : ℕ} {na nb : Bool} → CoreRefSub a na b nb → StorageSub a na b nb
+core-ref-to-model (nonnull p) = storage-nonnull (core-heap-to-model p)
+core-ref-to-model (nullable p) = storage-null (core-heap-to-model p)
+
+pub model-ref-to-core :
+    {a b : ℕ} {na nb : Bool} → a ≤ 116 → b ≤ 116 → StorageSub a na b nb → CoreRefSub a na b nb
+model-ref-to-core left right (storage-pack lo hi) = absurd omega
+model-ref-to-core left right storage-vec = absurd omega
+model-ref-to-core left right (storage-num lo hi) = absurd omega
+model-ref-to-core left right (storage-nonnull p) = nonnull (model-heap-to-core p)
+model-ref-to-core left right (storage-null p) = nullable (model-heap-to-core p)
+
+pub core-ref-accepts-iff : (a b : ℕ) (na nb : Bool)
+    → a ≤ 116
+    → b ≤ 116
+    → (storage-sub a na b nb ≡ true) ↔ CoreRefSub a na b nb
+core-ref-accepts-iff a b na nb left right =
+    (λ accepted. model-ref-to-core left right (storage-sound a na b nb accepted),
+      λ p. storage-complete (core-ref-to-model p))
+
+pub data CoreFieldSub : ℕ → Bool → Bool → ℕ → Bool → Bool → Type 0 where
+  immutable : {a b : ℕ} {na nb : Bool} → CoreRefSub a na b nb → CoreFieldSub a na false b nb false
+  mutable : {a b : ℕ} {na nb : Bool}
+      → CoreRefSub a na b nb
+      → CoreRefSub b nb a na
+      → CoreFieldSub a na true b nb true
+
+pub core-field-to-model :
+    {a b : ℕ} {na ma nb mb : Bool} → CoreFieldSub a na ma b nb mb → FieldSub a na ma b nb mb
+core-field-to-model (immutable p) = field-const (core-ref-to-model p)
+core-field-to-model (mutable p q) = field-var (core-ref-to-model p) (core-ref-to-model q)
+
+pub model-field-to-core : {a b : ℕ} {na ma nb mb : Bool}
+    → a ≤ 116
+    → b ≤ 116
+    → FieldSub a na ma b nb mb
+    → CoreFieldSub a na ma b nb mb
+model-field-to-core left right (field-const p) = immutable (model-ref-to-core left right p)
+model-field-to-core left right (field-var p q) =
+    mutable (model-ref-to-core left right p) (model-ref-to-core right left q)
+
+pub core-field-accepts-iff : (a b : ℕ) (na ma nb mb : Bool)
+    → a ≤ 116
+    → b ≤ 116
+    → (field-sub a na ma b nb mb ≡ true) ↔ CoreFieldSub a na ma b nb mb
+core-field-accepts-iff a b na ma nb mb left right =
+    (λ accepted. model-field-to-core left right (field-sound a na ma b nb mb accepted),
+      λ p. field-complete (core-field-to-model p))
+
+pub i31-nonnull-any : CoreRefSub 108 false 110 true
+i31-nonnull-any = nullable (transitive i31-eq eq-any)
+
+pub nullable-not-nonnull : {a b : ℕ} → CoreRefSub a true b false → ⊥
+nullable-not-nonnull p = elim p [ ]
+
+pub mutable-cannot-widen-nullability : CoreFieldSub 108 false true 110 true true → ⊥
+mutable-cannot-widen-nullability (mutable _ reverse) = nullable-not-nonnull reverse

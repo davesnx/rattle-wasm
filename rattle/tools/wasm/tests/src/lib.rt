@@ -57,6 +57,69 @@ fn reject(bytes: &[u8], kind: Kind, offset: usize) {
 }
 
 #[test]
+fn text_tokens() {
+    assert!(wasm::check_module_tokens(b"(func $get_local (@custom anyfunc) (i32.const 1))").is_ok());
+    for input in [
+        b"(func (f4x32.eq))".as_slice(),
+        b"(func (get_local 0))".as_slice(),
+        b"(func (i4x32.ge))".as_slice(),
+        b"(func (memory.lenght))".as_slice(),
+    ] {
+        assert!(matches!(wasm::check_module_tokens(input), Err(e) if e.kind == Kind::Malformed));
+    }
+    for input in [
+        b"(module (import \"env\" \"a\\\"b\" (func $\"my func\")) (export \"\xc3\xa9\" (func $\"my func\")))".as_slice(),
+        b"(data \"\\00\\80\\fF\\t\\n\\r\\'\\\\\")".as_slice(),
+        b"\"\\u{0}\\u{d7ff}\\u{E000}\\u{1_f600}\\u{10_FF_FF}\"".as_slice(),
+        b"(i32.const 1_000) (i32.const 0xF_f)".as_slice(),
+        b"(module (; outer (; \" ) ;) still outer ;) ;; ) (;\r\n) ;; \"".as_slice(),
+        b"( ;; )\r)".as_slice(),
+        b"(@meta (@\"source name\" \"(; ;; )\") (; ignored ;) (field))".as_slice(),
+        b"(@\"\\c2\\a1\" (@a $ \"\"))".as_slice(),
+        b"(unknown keyword)".as_slice(),
+        b"(module (func $\"label\"(nop)) (memory 1)(data(i32.const 0)\"a\";; hi\n\"b\"))".as_slice(),
+        b"(module (func $i32.const0 (i32.const 123)(drop)))".as_slice(),
+    ] {
+        assert!(wasm::check_text_tokens(input).is_ok());
+    }
+
+    for input in [
+        b"\"\xff\"".as_slice(),
+        b";; \xc0\x80".as_slice(),
+        b"\"raw\nnewline\"".as_slice(),
+        b"\"\x7f\"".as_slice(),
+        b"\"\\f\"".as_slice(),
+        b"\"\\q\"".as_slice(),
+        b"\"\\u{}\"".as_slice(),
+        b"\"\\u{_1}\"".as_slice(),
+        b"\"\\u{1_}\"".as_slice(),
+        b"\"\\u{1__2}\"".as_slice(),
+        b"\"\\u{D800}\"".as_slice(),
+        b"\"\\u{110000}\"".as_slice(),
+        b"(@)".as_slice(),
+        b"(@ \"a\")".as_slice(),
+        b"(@\"\\ff\")".as_slice(),
+        b"(func (i32.const0))".as_slice(),
+        b"(func (i32.load32_u (i32.const 0)))".as_slice(),
+        b"(data\"a\")".as_slice(),
+        b"(data \"a\"\"b\")".as_slice(),
+        b"(func (br_table 0$l))".as_slice(),
+        b"(func (br_table $\"l\"0))".as_slice(),
+        b"(func br 0drop)".as_slice(),
+        b"(func $\"\")".as_slice(),
+        b"(func $(@a)x)".as_slice(),
+        b"\"unterminated".as_slice(),
+        b"\"trailing\\".as_slice(),
+        b"(; outer (; inner ;)".as_slice(),
+        b"(module (func)".as_slice(),
+        b")(".as_slice(),
+        b"(@meta \"this ) is quoted\"".as_slice(),
+    ] {
+        assert!(matches!(wasm::check_text_tokens(input), Err(e) if e.kind == Kind::Malformed));
+    }
+}
+
+#[test]
 fn compiler_module() {
     let Ok(module) = Module::validate(APP) else {
         panic!()
@@ -117,35 +180,1419 @@ fn named_start_is_an_export() {
 }
 
 #[test]
-fn valid_modules_outside_the_profile_are_unsupported() {
+fn start_validation() {
+    assert!(Module::validate(
+        b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x03\x02\x01\0\x08\x01\0\x0a\x04\x01\x02\0\x0b",
+    ).is_ok());
+    for (bytes, offset) in [
+        (b"\0asm\x01\0\0\0\x08\x01\0".as_slice(), 10),
+        (
+            b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x03\x02\x01\0\x08\x01\x01\x0a\x04\x01\x02\0\x0b".as_slice(),
+            20,
+        ),
+        (
+            b"\0asm\x01\0\0\0\x01\x05\x01\x60\x01\x7f\0\x03\x02\x01\0\x08\x01\0\x0a\x04\x01\x02\0\x0b".as_slice(),
+            21,
+        ),
+        (
+            b"\0asm\x01\0\0\0\x01\x05\x01\x60\0\x01\x7f\x03\x02\x01\0\x08\x01\0\x0a\x06\x01\x04\0\x41\0\x0b".as_slice(),
+            21,
+        ),
+    ] {
+        let Err(error) = Module::validate(bytes) else {
+            panic!()
+        };
+        assert!(error.kind == Kind::Invalid);
+        assert_eq!(error.offset, offset);
+    }
+}
+
+#[test]
+fn start_malformed() {
+    for (bytes, offset) in [
+        (b"\0asm\x01\0\0\0\x08\0".as_slice(), 10),
+        (b"\0asm\x01\0\0\0\x08\x01\x80".as_slice(), 10),
+        (
+            b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x03\x02\x01\0\x08\x02\0\0\x0a\x04\x01\x02\0\x0b".as_slice(),
+            21,
+        ),
+        (
+            b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x03\x02\x01\0\x08\x01\0\x08\x01\0\x0a\x04\x01\x02\0\x0b".as_slice(),
+            21,
+        ),
+    ] {
+        let Err(error) = Module::validate(bytes) else {
+            panic!()
+        };
+        assert!(error.kind == Kind::Malformed);
+        assert_eq!(error.offset, offset);
+    }
+}
+
+#[test]
+fn empty_sections_and_import_names() {
+    assert!(Module::validate(&bytes(b"\x02\x02\x80\0\x04\x01\0\x09\x01\0")).is_ok());
+    reject(&bytes(b"\x02\x02\0\0"), Kind::Malformed, 11);
+    reject(&bytes(b"\x04\x01\0\x02\x01\0"), Kind::Malformed, 11);
+    reject(&bytes(b"\x09\x01\0\x09\x01\0"), Kind::Malformed, 11);
+    reject(&bytes(b"\x02\x05\x01\x01\x80\x01f"), Kind::Malformed, 12);
+    reject(&bytes(b"\x02\x05\x01\x01m\x01\x80"), Kind::Malformed, 14);
+    reject(&bytes(b"\x02\x04\x01\0\0\x05"), Kind::Malformed, 13);
+    reject(&bytes(b"\x02\x05\x01\0\0\x80\0"), Kind::Malformed, 13);
+    reject(&bytes(b"\x02\x05\x02\0\0\0\0"), Kind::Malformed, 15);
+    reject(&bytes(b"\x02\x06\x01\0\0\0\0\0"), Kind::Malformed, 15);
+    reject(&bytes(b"\x02\x06\x01\0\0\x03\x7f\x02"), Kind::Malformed, 15);
+    reject(&bytes(b"\x02\x06\x01\0\0\x04\x01\0"), Kind::Malformed, 14);
+    reject(&bytes(b"\x02\x06\x01\0\0\x04\0\0"), Kind::Invalid, 15);
+    reject(&bytes(b"\x02\x05\x01\0\0\0\0"), Kind::Invalid, 14);
     reject(
-        &bytes(b"\x01\x04\x01\x60\0\0\x03\x02\x01\0\x08\x01\0\x0a\x04\x01\x02\0\x0b"),
+        &bytes(b"\x01\x04\x01\x60\0\0\x02\x06\x01\0\0\x04\0\0"),
         Kind::Unsupported,
-        18,
+        14,
     );
+    reject(
+        &bytes(b"\x01\x05\x01\x60\0\x01\x7f\x02\x06\x01\0\0\x04\0\0"),
+        Kind::Invalid,
+        22,
+    );
+    reject(
+        &bytes(b"\x02\x06\x01\0\0\x03\x7f\0\x06\x06\x01\x7f\0\x23\0\x0b"),
+        Kind::Unsupported,
+        8,
+    );
+    reject(
+        &bytes(b"\x02\x06\x01\0\0\x03\x7f\x01\x06\x06\x01\x7f\0\x23\0\x0b"),
+        Kind::Invalid,
+        21,
+    );
+    reject(
+        &bytes(b"\x06\x07\x01\x7f\0\x41\0\x67\x0b"),
+        Kind::Invalid,
+        15,
+    );
+    reject(&bytes(b"\x07\x04\x01\0\x05\0"), Kind::Malformed, 12);
+}
+
+#[test]
+fn table_declarations() {
+    let mut tables = bytes(b"\x04\x0f\x04\x70\0\x01\x6f\x01\x02\x02\x70\x04\x03\x6f\x05\x04\x05");
+    tables.extend_from_slice(b"\x07\x09\x02\x01f\x01\0\x01x\x01\x03");
+    let Ok(module) = Module::validate(&tables) else {
+        panic!()
+    };
+    let exports = module.exports();
+    assert_eq!(exports.len(), 2);
+    let Some(first) = exports.first() else {
+        panic!()
+    };
+    let Some(last) = exports.last() else { panic!() };
+    assert!(first.name == "f" && first.target == Target::Table(0));
+    assert!(last.name == "x" && last.target == Target::Table(3));
+    assert!(Module::validate(&bytes(b"\x04\x08\x01\x70\0\xff\xff\xff\xff\x0f")).is_ok());
+    assert!(Module::validate(&bytes(b"\x04\x09\x01\x70\0\x80\x80\x80\x80\x80\0")).is_ok());
+    assert!(Module::validate(&bytes(b"\x04\x08\x01\x6f\x04\x80\x80\x80\x80\x10")).is_ok());
+    reject(&bytes(b"\x07\x05\x01\x01t\x01\0"), Kind::Invalid, 14);
+    reject(
+        &bytes(b"\x04\x04\x01\x70\0\0\x07\x05\x01\x01t\x01\x01"),
+        Kind::Invalid,
+        20,
+    );
+    reject(
+        &bytes(b"\x04\x08\x01\x70\0\x80\x80\x80\x80\x10"),
+        Kind::Invalid,
+        12,
+    );
+    reject(&bytes(b"\x04\x05\x01\x70\x01\x02\x01"), Kind::Invalid, 12);
+    reject(&bytes(b"\x04\x05\x01\x6f\x05\x02\x01"), Kind::Invalid, 12);
+    reject(&bytes(b"\x04\x04\x01\x70\x02\0"), Kind::Malformed, 12);
+    reject(&bytes(b"\x04\x04\x01\x6f\x05\0"), Kind::Malformed, 14);
+}
+
+#[test]
+fn singleton_function_types() {
+    for section in [
+        b"\x01\x05\x01\x60\0\x01\x7f".as_slice(),
+        b"\x01\x07\x01\x4e\x01\x60\0\x01\x7f".as_slice(),
+        b"\x01\x07\x01\x4f\0\x60\0\x01\x7f".as_slice(),
+        b"\x01\x09\x01\x4e\x01\x4f\0\x60\0\x01\x7f".as_slice(),
+        b"\x01\x0b\x01\x4e\x81\0\x4f\x80\0\x60\0\x01\x7f".as_slice(),
+        b"\x01\x11\x01\x4e\x81\x80\x80\x80\0\x4f\x80\x80\x80\x80\0\x60\0\x01\x7f".as_slice(),
+    ] {
+        let mut module = bytes(section);
+        module.extend_from_slice(b"\x03\x02\x01\0");
+        module.extend_from_slice(ANSWER);
+        constant(&module, 42);
+    }
+}
+
+#[test]
+fn singleton_malformed() {
+    for section in [
+        b"\x01\x08\x01\x4e\x01\x4e\x01\x60\0\0".as_slice(),
+        b"\x01\x08\x01\x4f\0\x4f\0\x60\0\0".as_slice(),
+        b"\x01\x08\x01\x4f\0\x4e\x01\x60\0\0".as_slice(),
+        b"\x01\x06\x01\x4e\x01\x4f\0\xff".as_slice(),
+        b"\x01\x09\x01\x4e\x01\x4f\0\x60\x01\xff\0".as_slice(),
+        b"\x01\x09\x01\x4e\x01\x4f\0\x60\0\x01\xff".as_slice(),
+        b"\x01\x07\x01\x4e\x81\x80\x80\x80\x10".as_slice(),
+        b"\x01\x07\x01\x4f\x80\x80\x80\x80\x80".as_slice(),
+    ] {
+        assert!(Module::validate(&bytes(section)).err().map(|e| e.kind) == Some(Kind::Malformed));
+    }
+}
+
+#[test]
+fn singleton_truncated() {
+    for section in [
+        b"\x01\x02\x01\x4e".as_slice(),
+        b"\x01\x03\x01\x4e\x81".as_slice(),
+        b"\x01\x03\x01\x4e\x01".as_slice(),
+        b"\x01\x04\x01\x4e\x01\x4f".as_slice(),
+        b"\x01\x05\x01\x4e\x01\x4f\x80".as_slice(),
+        b"\x01\x05\x01\x4e\x01\x4f\0".as_slice(),
+        b"\x01\x06\x01\x4e\x01\x4f\0\x60".as_slice(),
+        b"\x01\x07\x01\x4e\x01\x4f\0\x60\0".as_slice(),
+        b"\x01\x08\x01\x4e\x01\x4f\0\x60\0\x01".as_slice(),
+    ] {
+        assert!(Module::validate(&bytes(section)).err().map(|e| e.kind) == Some(Kind::Malformed));
+    }
+}
+
+#[test]
+fn singleton_invalid() {
+    for sections in [
+        b"\x01\x0a\x01\x4e\x01\x4f\0\x60\x01\x63\x01\0".as_slice(),
+        b"\x01\x0a\x01\x4e\x01\x4f\0\x60\0\x01\x63\x01".as_slice(),
+        b"\x01\x08\x01\x4e\x01\x4f\0\x60\0\0\x03\x02\x01\x01\x0a\x04\x01\x02\0\x0b".as_slice(),
+        b"\x01\x09\x01\x4e\x01\x4f\0\x60\0\x01\x7f\x03\x02\x01\0\x0a\x04\x01\x02\0\x0b".as_slice(),
+    ] {
+        assert!(Module::validate(&bytes(sections)).err().map(|e| e.kind) == Some(Kind::Invalid));
+    }
+}
+
+#[test]
+fn singleton_unsupported() {
+    for section in [
+        b"\x01\x09\x01\x4e\x02\x60\0\0\x60\0\0".as_slice(),
+        b"\x01\x06\x01\x50\0\x60\0\0".as_slice(),
+        b"\x01\x08\x01\x4e\x01\x50\0\x60\0\0".as_slice(),
+        b"\x01\x0c\x02\x50\0\x60\0\0\x4f\x01\0\x60\0\0".as_slice(),
+    ] {
+        assert!(Module::validate(&bytes(section)).err().map(|e| e.kind) == Some(Kind::Unsupported));
+    }
+}
+
+#[test]
+fn subtype_final_function() {
+    let module = bytes(b"\x01\x0b\x81\0\x4e\x81\0\x4f\x80\0\x60\0\0");
+    assert!(Module::validate(&module).is_ok());
+}
+
+#[test]
+fn subtype_parent_invalid() {
+    for section in [
+        b"\x01\x0f\x03\x50\0\x5f\0\x50\0\x5f\0\x4f\x02\0\x01\x5f\0".as_slice(),
+        b"\x01\x06\x01\x50\x01\0\x5f\0".as_slice(),
+        b"\x01\x0c\x01\x4e\x02\x4f\x01\x01\x5f\0\x50\0\x5f\0".as_slice(),
+        b"\x01\x08\x02\x5f\0\x4f\x01\0\x5f\0".as_slice(),
+        b"\x01\x0a\x02\x4f\0\x5f\0\x50\x01\0\x5f\0".as_slice(),
+        b"\x01\x0b\x02\x50\0\x5f\0\x4f\x01\0\x5e\x7f\0".as_slice(),
+    ] {
+        assert!(matches!(Module::validate(&bytes(section)), Err(e) if e.kind == Kind::Invalid));
+    }
+}
+
+#[test]
+fn subtype_storage_invalid() {
+    for section in [
+        b"\x01\x0c\x02\x50\0\x5f\x01\x7f\0\x4f\x01\0\x5f\0".as_slice(),
+        b"\x01\x0e\x02\x50\0\x5f\x01\x7f\0\x4f\x01\0\x5f\x01\x7f\x01".as_slice(),
+        b"\x01\x0c\x02\x50\0\x5e\x6e\x01\x4f\x01\0\x5e\x6d\x01".as_slice(),
+        b"\x01\x0d\x02\x50\0\x5e\x64\x6e\0\x4f\x01\0\x5e\x6d\0".as_slice(),
+        b"\x01\x0c\x02\x50\0\x5e\x6e\0\x4f\x01\0\x5e\x70\0".as_slice(),
+        b"\x01\x0c\x02\x50\0\x5e\x78\0\x4f\x01\0\x5e\x77\0".as_slice(),
+        b"\x01\x0c\x02\x50\0\x5e\x7f\0\x4f\x01\0\x5e\x7d\0".as_slice(),
+        b"\x01\x0c\x02\x50\0\x5e\x7b\0\x4f\x01\0\x5e\x7e\0".as_slice(),
+    ] {
+        assert!(matches!(Module::validate(&bytes(section)), Err(e) if e.kind == Kind::Invalid));
+    }
+}
+
+#[test]
+fn subtype_function_invalid() {
+    for section in [
+        b"\x01\x0e\x02\x50\0\x60\x01\x6e\0\x4f\x01\0\x60\x01\x6d\0".as_slice(),
+        b"\x01\x0e\x02\x50\0\x60\0\x01\x6d\x4f\x01\0\x60\0\x01\x6e".as_slice(),
+        b"\x01\x0d\x02\x50\0\x60\0\0\x4f\x01\0\x60\x01\x7f\0".as_slice(),
+        b"\x01\x0d\x02\x50\0\x60\0\x01\x7f\x4f\x01\0\x60\0\0".as_slice(),
+    ] {
+        assert!(matches!(Module::validate(&bytes(section)), Err(e) if e.kind == Kind::Invalid));
+    }
+}
+
+#[test]
+fn subtype_group_invalid() {
+    for section in [
+        b"\x01\x08\x02\x5f\x01\x63\x01\0\x5f\0".as_slice(),
+        b"\x01\x09\x01\x4e\x02\x5e\x63\x02\0\x5f\0".as_slice(),
+        b"\x01\x0c\x02\x4e\x02\x60\0\x01\x64\x02\x5f\0\x5f\0".as_slice(),
+    ] {
+        assert!(matches!(Module::validate(&bytes(section)), Err(e) if e.kind == Kind::Invalid));
+    }
+}
+
+#[test]
+fn subtype_malformed() {
+    for section in [
+        b"\x01\x04\x01\x5e\x7f\x02".as_slice(),
+        b"\x01\x05\x01\x5f\x01\x63\x80".as_slice(),
+        b"\x01\x06\x01\x4e\x02\x5f\0\x5e".as_slice(),
+        b"\x01\x08\x02\x50\0\x5f\0\x4f\x01\x80".as_slice(),
+        b"\x01\x05\x01\x50\0\x5e\xff".as_slice(),
+    ] {
+        assert!(matches!(Module::validate(&bytes(section)), Err(e) if e.kind == Kind::Malformed));
+    }
+}
+
+#[test]
+fn subtype_unsupported() {
+    for section in [
+        b"\x01\x0f\x01\x4e\x82\0\x50\x80\0\x5f\0\x4f\x81\0\0\x5f\0".as_slice(),
+        b"\x01\x0e\x02\x5f\0\x4e\x02\x5f\x01\x63\x02\0\x5e\x63\x01\0".as_slice(),
+        b"\x01\x11\x02\x50\0\x5f\x01\x6e\0\x4f\x01\0\x5f\x02\x64\x6b\0\x78\x01".as_slice(),
+        b"\x01\x0d\x02\x50\0\x5e\x6d\x01\x4f\x01\0\x5e\x63\x6d\x01".as_slice(),
+        b"\x01\x10\x02\x50\0\x60\x01\x6d\x01\x6e\x4f\x01\0\x60\x01\x6e\x01\x6d".as_slice(),
+    ] {
+        assert!(matches!(Module::validate(&bytes(section)), Err(e) if e.kind == Kind::Unsupported));
+    }
+}
+
+fn check_aggregate(code: &[u8], kind: Kind) {
+    let mut module = bytes(
+        b"\x01\x10\x04\x5f\x02\x7e\0\x78\x01\x5e\x77\x01\x5e\x77\0\x60\0\0\x03\x02\x01\x03",
+    );
+    assert!(code.len() < 124);
+    let size = code.len() as u8;
+    module.extend_from_slice(&[10, size + 4, 1, size + 2, 0]);
+    module.extend_from_slice(code);
+    module.push(11);
+    assert!(matches!(Module::validate(&module), Err(e) if e.kind == kind));
+}
+
+#[test]
+fn aggregate_constructors() {
+    check_aggregate(b"\x42\0\x41\0\xfb\0\0\x1a", Kind::Unsupported);
+    check_aggregate(b"\x41\0\x42\0\xfb\0\0\x1a", Kind::Invalid);
+    check_aggregate(b"\xfb\x01\0\x1a", Kind::Unsupported);
+    check_aggregate(b"\xfb\x01\x01\x1a", Kind::Invalid);
+    check_aggregate(b"\xfb\x01\x04\x1a", Kind::Invalid);
+    check_aggregate(b"\x41\0\x41\0\xfb\x06\x01\x1a", Kind::Unsupported);
+    check_aggregate(b"\x42\0\x41\0\xfb\x06\x01\x1a", Kind::Invalid);
+    check_aggregate(b"\x41\0\xfb\x07\x01\x1a", Kind::Unsupported);
+    check_aggregate(b"\x41\0\xfb\x07\x03\x1a", Kind::Invalid);
+    check_aggregate(b"\x41\0\x41\0\xfb\x08\x01\x02\x1a", Kind::Unsupported);
+    check_aggregate(b"\x41\0\x41\0\xfb\x08\x01\x03\x1a", Kind::Invalid);
+    check_aggregate(b"\x42\0\x41\0\xfb\x08\x01\x02\x1a", Kind::Invalid);
+}
+
+#[test]
+fn aggregate_defaultability() {
+    for (tag, kind) in [(0x63u8, Kind::Unsupported), (0x64, Kind::Invalid)] {
+        let mut record = bytes(&[1, 9, 2, 0x5f, 1, tag, 0, 0, 0x60, 0, 0]);
+        record.extend_from_slice(b"\x03\x02\x01\x01\x0a\x08\x01\x06\0\xfb\x01\0\x1a\x0b");
+        assert!(matches!(Module::validate(&record), Err(e) if e.kind == kind));
+        let mut array = bytes(&[1, 8, 2, 0x5e, tag, 0, 0, 0x60, 0, 0]);
+        array.extend_from_slice(b"\x03\x02\x01\x01\x0a\x0a\x01\x08\0\x41\0\xfb\x07\0\x1a\x0b");
+        assert!(matches!(Module::validate(&array), Err(e) if e.kind == kind));
+    }
+}
+
+#[test]
+fn aggregate_access() {
+    check_aggregate(b"\xd0\0\xfb\x02\0\0\x1a", Kind::Unsupported);
+    check_aggregate(b"\xd0\0\xfb\x02\0\x01\x1a", Kind::Invalid);
+    check_aggregate(b"\xd0\0\xfb\x02\0\x02\x1a", Kind::Invalid);
+    check_aggregate(b"\xd0\0\xfb\x03\0\0\x1a", Kind::Invalid);
+    check_aggregate(b"\xd0\0\xfb\x03\0\x01\x1a", Kind::Unsupported);
+    check_aggregate(b"\xd0\0\xfb\x04\0\x01\x1a", Kind::Unsupported);
+    check_aggregate(b"\xd0\0\x42\0\xfb\x05\0\0", Kind::Invalid);
+    check_aggregate(b"\xd0\0\x41\0\xfb\x05\0\x01", Kind::Unsupported);
+    check_aggregate(b"\xd0\x01\x41\0\xfb\x0b\x01\x1a", Kind::Invalid);
+    check_aggregate(b"\xd0\x01\x41\0\xfb\x0c\x01\x1a", Kind::Unsupported);
+    check_aggregate(b"\xd0\x01\x41\0\xfb\x0d\x01\x1a", Kind::Unsupported);
+    check_aggregate(b"\xd0\x01\x41\0\x41\0\xfb\x0e\x01", Kind::Unsupported);
+    check_aggregate(b"\xd0\x02\x41\0\x41\0\xfb\x0e\x02", Kind::Invalid);
+    check_aggregate(b"\xd0\x01\xfb\x0f\x1a", Kind::Unsupported);
+    check_aggregate(b"\xd0\0\xfb\x0f\x1a", Kind::Invalid);
+}
+
+#[test]
+fn aggregate_fill_copy() {
+    check_aggregate(b"\xd0\x01\x41\0\x41\0\x41\0\xfb\x10\x01", Kind::Unsupported);
+    check_aggregate(b"\xd0\x02\x41\0\x41\0\x41\0\xfb\x10\x02", Kind::Invalid);
+    check_aggregate(b"\xd0\x01\x41\0\x42\0\x41\0\xfb\x10\x01", Kind::Invalid);
+    check_aggregate(
+        b"\xd0\x01\x41\0\xd0\x02\x41\0\x41\0\xfb\x11\x01\x02",
+        Kind::Unsupported,
+    );
+    check_aggregate(
+        b"\xd0\x02\x41\0\xd0\x01\x41\0\x41\0\xfb\x11\x02\x01",
+        Kind::Invalid,
+    );
+    check_aggregate(
+        b"\xd0\x01\x41\0\xd0\x02\x41\0\x42\0\xfb\x11\x01\x02",
+        Kind::Invalid,
+    );
+}
+
+#[test]
+fn segment_array_immutable_invalid() {
+    for section in [
+        b"\x01\x07\x02\x5e\x7f\0\x60\0\0\x03\x02\x01\x01\x0c\x01\x01\x0a\x10\x01\x0e\0\xd0\0\x41\0\x41\0\x41\0\xfb\x12\0\0\x0b\x0b\x03\x01\x01\0".as_slice(),
+        b"\x01\x07\x02\x5e\x70\0\x60\0\0\x03\x02\x01\x01\x09\x04\x01\x05\x70\0\x0a\x10\x01\x0e\0\xd0\0\x41\0\x41\0\x41\0\xfb\x13\0\0\x0b".as_slice(),
+    ] {
+        assert!(matches!(Module::validate(&bytes(section)), Err(e) if e.kind == Kind::Invalid));
+    }
+}
+
+#[test]
+fn segment_array_data_type_invalid() {
+    for section in [
+        b"\x01\x07\x02\x5e\x6e\x01\x60\0\0\x03\x02\x01\x01\x0c\x01\x01\x0a\x0d\x01\x0b\0\x41\0\x41\0\xfb\x09\0\0\x1a\x0b\x0b\x03\x01\x01\0".as_slice(),
+        b"\x01\x07\x02\x5e\x70\x01\x60\0\0\x03\x02\x01\x01\x0c\x01\x01\x0a\x10\x01\x0e\0\xd0\0\x41\0\x41\0\x41\0\xfb\x12\0\0\x0b\x0b\x03\x01\x01\0".as_slice(),
+    ] {
+        assert!(matches!(Module::validate(&bytes(section)), Err(e) if e.kind == Kind::Invalid));
+    }
+}
+
+#[test]
+fn segment_array_elem_type_invalid() {
+    for section in [
+        b"\x01\x07\x02\x5e\x7f\x01\x60\0\0\x03\x02\x01\x01\x09\x04\x01\x05\x70\0\x0a\x0d\x01\x0b\0\x41\0\x41\0\xfb\x0a\0\0\x1a\x0b".as_slice(),
+        b"\x01\x07\x02\x5e\x6b\x01\x60\0\0\x03\x02\x01\x01\x09\x04\x01\x05\x6d\0\x0a\x10\x01\x0e\0\xd0\0\x41\0\x41\0\x41\0\xfb\x13\0\0\x0b".as_slice(),
+        b"\x01\x08\x02\x5e\x63\0\x01\x60\0\0\x03\x02\x01\x01\x09\x04\x01\x05\x6a\0\x0a\x0d\x01\x0b\0\x41\0\x41\0\xfb\x0a\0\0\x1a\x0b".as_slice(),
+        b"\x01\x08\x02\x5e\x64\x70\x01\x60\0\0\x03\x02\x01\x01\x09\x04\x01\x05\x70\0\x0a\x10\x01\x0e\0\xd0\0\x41\0\x41\0\x41\0\xfb\x13\0\0\x0b".as_slice(),
+    ] {
+        assert!(matches!(Module::validate(&bytes(section)), Err(e) if e.kind == Kind::Invalid));
+    }
+}
+
+#[test]
+fn segment_array_index_invalid() {
+    for section in [
+        b"\x01\x07\x02\x5e\x7f\x01\x60\0\0\x03\x02\x01\x01\x0c\x01\x01\x0a\x0d\x01\x0b\0\x41\0\x41\0\xfb\x09\0\x01\x1a\x0b\x0b\x03\x01\x01\0".as_slice(),
+        b"\x01\x07\x02\x5e\x7f\x01\x60\0\0\x03\x02\x01\x01\x0c\x01\x01\x0a\x10\x01\x0e\0\xd0\0\x41\0\x41\0\x41\0\xfb\x12\0\x01\x0b\x0b\x03\x01\x01\0".as_slice(),
+        b"\x01\x07\x02\x5e\x70\x01\x60\0\0\x03\x02\x01\x01\x09\x04\x01\x05\x70\0\x0a\x0d\x01\x0b\0\x41\0\x41\0\xfb\x0a\0\x01\x1a\x0b".as_slice(),
+        b"\x01\x07\x02\x5e\x70\x01\x60\0\0\x03\x02\x01\x01\x09\x04\x01\x05\x70\0\x0a\x10\x01\x0e\0\xd0\0\x41\0\x41\0\x41\0\xfb\x13\0\x01\x0b".as_slice(),
+    ] {
+        assert!(matches!(Module::validate(&bytes(section)), Err(e) if e.kind == Kind::Invalid));
+    }
+}
+
+#[test]
+fn segment_array_data_count_malformed() {
+    for section in [
+        b"\x01\x07\x02\x5e\x7f\x01\x60\0\0\x03\x02\x01\x01\x0a\x0d\x01\x0b\0\x41\0\x41\0\xfb\x09\0\0\x1a\x0b\x0b\x03\x01\x01\0".as_slice(),
+        b"\x01\x07\x02\x5e\x7f\x01\x60\0\0\x03\x02\x01\x01\x0a\x10\x01\x0e\0\xd0\0\x41\0\x41\0\x41\0\xfb\x12\0\0\x0b\x0b\x03\x01\x01\0".as_slice(),
+    ] {
+        assert!(matches!(Module::validate(&bytes(section)), Err(e) if e.kind == Kind::Malformed));
+    }
+}
+
+#[test]
+fn segment_array_unsupported() {
+    for section in [
+        b"\x01\x07\x02\x5e\x78\0\x60\0\0\x03\x02\x01\x01\x0c\x01\x01\x0a\x0d\x01\x0b\0\x41\0\x41\0\xfb\x09\0\0\x1a\x0b\x0b\x03\x01\x01\0".as_slice(),
+        b"\x01\x07\x02\x5e\x7f\x01\x60\0\0\x03\x02\x01\x01\x0c\x01\x01\x0a\x10\x01\x0e\0\xd0\0\x41\0\x41\0\x41\0\xfb\x12\0\0\x0b\x0b\x03\x01\x01\0".as_slice(),
+        b"\x01\x07\x02\x5e\x6d\0\x60\0\0\x03\x02\x01\x01\x09\x04\x01\x05\x6b\0\x0a\x0d\x01\x0b\0\x41\0\x41\0\xfb\x0a\0\0\x1a\x0b".as_slice(),
+        b"\x01\x07\x02\x5e\x6a\x01\x60\0\0\x03\x02\x01\x01\x09\x05\x01\x05\x63\0\0\x0a\x10\x01\x0e\0\xd0\0\x41\0\x41\0\x41\0\xfb\x13\0\0\x0b".as_slice(),
+    ] {
+        assert!(matches!(Module::validate(&bytes(section)), Err(e) if e.kind == Kind::Unsupported));
+    }
+}
+
+#[test]
+fn recursive_abstract_globals() {
+    let module = bytes(
+        b"\x01\x08\x01\x4e\x01\x4f\0\x60\0\0\x03\x03\x01\x80\0\x06\x08\x01\x63\x70\0\xd2\x80\0\x0b\x0a\x04\x01\x02\0\x0b",
+    );
+    assert!(Module::validate(&module).is_ok());
+    let module = bytes(
+        b"\x01\x04\x01\x60\0\0\x03\x02\x01\0\x06\x07\x01\x64\x70\0\xd2\0\x0b\x0a\x04\x01\x02\0\x0b",
+    );
+    assert!(matches!(Module::validate(&module), Err(e) if e.kind == Kind::Unsupported));
+    for sections in [
+        b"\x01\x04\x01\x60\0\0\x03\x02\x01\0\x06\x07\x01\x64\x6e\0\xd2\0\x0b\x0a\x04\x01\x02\0\x0b".as_slice(),
+        b"\x01\x06\x02\x60\0\0\x5f\0\x03\x02\x01\0\x06\x07\x01\x64\x01\0\xd2\0\x0b\x0a\x04\x01\x02\0\x0b".as_slice(),
+    ] {
+        assert!(matches!(Module::validate(&bytes(sections)), Err(e) if e.kind == Kind::Invalid));
+    }
+}
+
+#[test]
+fn recursive_group_width_and_position() {
+    for sections in [
+        b"\x01\x0c\x02\x60\0\0\x4e\x02\x60\0\0\x60\0\0\x03\x02\x01\x01\x06\x07\x01\x64\0\0\xd2\0\x0b\x0a\x04\x01\x02\0\x0b".as_slice(),
+        b"\x01\x09\x01\x4e\x02\x60\0\0\x60\0\0\x03\x03\x01\x81\0\x06\x08\x01\x64\x80\0\0\xd2\0\x0b\x0a\x04\x01\x02\0\x0b".as_slice(),
+    ] {
+        assert!(matches!(Module::validate(&bytes(sections)), Err(e) if e.kind == Kind::Invalid));
+    }
+    let module = bytes(
+        b"\x01\x11\x02\x4e\x02\x60\0\0\x60\0\0\x4e\x02\x60\0\0\x60\0\0\x03\x02\x01\x03\x06\x07\x01\x64\x01\0\xd2\0\x0b\x0a\x04\x01\x02\0\x0b",
+    );
+    assert!(matches!(Module::validate(&module), Err(e) if e.kind == Kind::Unsupported));
+}
+
+#[test]
+fn recursive_local_and_prior_refs() {
+    let module = bytes(
+        b"\x01\x0c\x02\x60\x01\x64\0\0\x60\x01\x64\x81\0\0\x03\x02\x01\x01\x06\x07\x01\x64\0\0\xd2\0\x0b\x0a\x04\x01\x02\0\x0b",
+    );
+    assert!(matches!(Module::validate(&module), Err(e) if e.kind == Kind::Unsupported));
+    let module = bytes(
+        b"\x01\x0c\x02\x60\x01\x64\0\0\x60\x01\x64\x80\0\0\x03\x02\x01\x01\x06\x07\x01\x64\0\0\xd2\0\x0b\x0a\x04\x01\x02\0\x0b",
+    );
+    assert!(matches!(Module::validate(&module), Err(e) if e.kind == Kind::Invalid));
+}
+
+#[test]
+fn recursive_external_refs() {
+    let module = bytes(
+        b"\x01\x0f\x04\x5f\0\x5f\0\x60\x01\x64\0\0\x60\x01\x64\x01\0\x03\x02\x01\x03\x06\x07\x01\x64\x02\0\xd2\0\x0b\x0a\x04\x01\x02\0\x0b",
+    );
+    assert!(matches!(Module::validate(&module), Err(e) if e.kind == Kind::Unsupported));
+    let module = bytes(
+        b"\x01\x10\x04\x5f\0\x60\0\0\x60\x01\x64\0\0\x60\x01\x64\x01\0\x03\x02\x01\x03\x06\x07\x01\x64\x02\0\xd2\0\x0b\x0a\x04\x01\x02\0\x0b",
+    );
+    assert!(matches!(Module::validate(&module), Err(e) if e.kind == Kind::Invalid));
+}
+
+#[test]
+fn recursive_parent_chain() {
+    let module = bytes(
+        b"\x01\x14\x03\x50\0\x60\0\0\x50\x01\x80\0\x60\0\0\x4f\x01\x81\0\x60\0\0\x03\x02\x01\x02\x06\x07\x01\x64\0\0\xd2\0\x0b\x0a\x04\x01\x02\0\x0b",
+    );
+    assert!(matches!(Module::validate(&module), Err(e) if e.kind == Kind::Unsupported));
+    let module = bytes(
+        b"\x01\x14\x03\x50\0\x60\0\0\x50\x01\x80\0\x60\0\0\x4f\x01\x81\0\x60\0\0\x03\x02\x01\0\x06\x07\x01\x64\x02\0\xd2\0\x0b\x0a\x04\x01\x02\0\x0b",
+    );
+    assert!(matches!(Module::validate(&module), Err(e) if e.kind == Kind::Invalid));
+}
+
+#[test]
+fn abstract_body_wrong_family() {
+    let module = bytes(
+        b"\x01\x08\x01\x50\0\x60\x01\x6b\x01\x70\x03\x02\x01\0\x0a\x06\x01\x04\0\x20\0\x0b",
+    );
+    assert!(matches!(Module::validate(&module), Err(e) if e.kind == Kind::Invalid));
+}
+
+#[test]
+fn abstract_body_nullability() {
+    let nullable = bytes(
+        b"\x01\x09\x01\x50\0\x60\x01\x6d\x01\x64\x6d\x03\x02\x01\0\x0a\x06\x01\x04\0\x20\0\x0b",
+    );
+    assert!(matches!(Module::validate(&nullable), Err(e) if e.kind == Kind::Invalid));
+    let nonnull = bytes(
+        b"\x01\x09\x01\x50\0\x60\x01\x64\x6d\x01\x6d\x03\x02\x01\0\x0a\x06\x01\x04\0\x20\0\x0b",
+    );
+    assert!(matches!(Module::validate(&nonnull), Err(e) if e.kind == Kind::Unsupported));
+}
+
+#[test]
+fn abstract_body_ref_eq() {
+    let any = bytes(
+        b"\x01\x09\x01\x50\0\x60\x02\x6e\x6d\x01\x7f\x03\x02\x01\0\x0a\x09\x01\x07\0\x20\0\x20\x01\xd3\x0b",
+    );
+    assert!(matches!(Module::validate(&any), Err(e) if e.kind == Kind::Invalid));
+    let eq = bytes(
+        b"\x01\x09\x01\x50\0\x60\x02\x6b\x6d\x01\x7f\x03\x02\x01\0\x0a\x09\x01\x07\0\x20\0\x20\x01\xd3\x0b",
+    );
+    assert!(matches!(Module::validate(&eq), Err(e) if e.kind == Kind::Unsupported));
+}
+
+fn check_branch_ref(code: &[u8], kind: Kind) {
+    let mut module = bytes(
+        b"\x01\x0f\x04\x5f\0\x60\0\x02\x6e\x6e\x60\x01\x6e\0\x60\0\0\x03\x02\x01\x03",
+    );
+    assert!(code.len() < 124);
+    let size = code.len() as u8;
+    module.extend_from_slice(&[10, size + 4, 1, size + 2, 0]);
+    module.extend_from_slice(code);
+    module.push(11);
+    assert!(matches!(Module::validate(&module), Err(e) if e.kind == kind));
+}
+
+#[test]
+fn branch_ref_cast() {
+    check_branch_ref(
+        b"\x02\x64\0\xd0\x6e\xfb\x18\x01\0\x6e\0\0\x0b\x1a",
+        Kind::Unsupported,
+    );
+    check_branch_ref(
+        b"\x02\x64\0\xd0\x6e\xfb\x18\x03\0\x6e\0\0\x0b\x1a",
+        Kind::Invalid,
+    );
+    check_branch_ref(
+        b"\x02\x6d\x02\x64\x6e\xd0\x6e\xfb\x18\x03\x01\x6e\0\x0b\0\x0b\x1a",
+        Kind::Unsupported,
+    );
+    check_branch_ref(
+        b"\x02\x6d\x02\x64\x6e\xd0\x6e\xfb\x18\x01\x01\x6e\0\x0b\0\x0b\x1a",
+        Kind::Invalid,
+    );
+    check_branch_ref(
+        b"\x02\x6e\xd0\x6f\xfb\x18\x01\0\x6e\0\0\x0b\x1a",
+        Kind::Invalid,
+    );
+    check_branch_ref(b"\x02\x6e\0\xfb\x18\x03\0\x6d\x6e\0\x0b\x1a", Kind::Invalid);
+}
+
+#[test]
+fn branch_ref_cast_fail() {
+    check_branch_ref(
+        b"\x02\x64\x6e\xd0\x6e\xfb\x19\x03\0\x6e\0\0\x0b\x1a",
+        Kind::Unsupported,
+    );
+    check_branch_ref(
+        b"\x02\x64\x6e\xd0\x6e\xfb\x19\x01\0\x6e\0\0\x0b\x1a",
+        Kind::Invalid,
+    );
+    check_branch_ref(
+        b"\x02\x6e\x02\x64\0\xd0\x6e\xfb\x19\x01\x01\x6e\0\x0b\x0b\x1a",
+        Kind::Unsupported,
+    );
+    check_branch_ref(
+        b"\x02\x6e\x02\x64\0\xd0\x6e\xfb\x19\x03\x01\x6e\0\x0b\x0b\x1a",
+        Kind::Invalid,
+    );
+    check_branch_ref(b"\x02\x6e\0\xfb\x19\x03\0\x6b\x6a\0\x0b\x1a", Kind::Invalid);
+    check_branch_ref(b"\xd0\x6e\xfb\x19\x01\0\x6e\0\0", Kind::Invalid);
+}
+
+#[test]
+fn branch_ref_flags() {
+    check_branch_ref(
+        b"\x02\x6e\xd0\x6e\xd4\xfb\x18\0\0\x6e\0\x0b\x1a",
+        Kind::Unsupported,
+    );
+    check_branch_ref(
+        b"\x02\x6e\xd0\x6e\xd4\xfb\x18\x02\0\x6e\0\x0b\x1a",
+        Kind::Invalid,
+    );
+    check_branch_ref(
+        b"\x02\x6e\xd0\x6e\xfb\x18\x05\0\x6e\0\x0b\x1a",
+        Kind::Malformed,
+    );
+    check_branch_ref(
+        b"\x02\x6e\xd0\x6e\xfb\x19\x81\0\x6e\0\x0b\x1a",
+        Kind::Malformed,
+    );
+}
+
+#[test]
+fn branch_ref_null() {
+    check_branch_ref(b"\x02\x64\0\xd0\0\xd5\x01\x0b\x1a", Kind::Unsupported);
+    check_branch_ref(b"\x02\x64\0\xd0\x6d\xd5\x01\x0b\x1a", Kind::Invalid);
+    check_branch_ref(b"\x02\x6e\xd0\0\xd5\0\x0b\x1a", Kind::Invalid);
+    check_branch_ref(b"\x41\0\xd5\0\x1a", Kind::Invalid);
+}
+
+#[test]
+fn branch_ref_non_null() {
+    check_branch_ref(b"\x02\x64\0\xd0\0\xd6\0\0\x0b\x1a", Kind::Unsupported);
+    check_branch_ref(b"\x02\x64\0\xd0\x6d\xd6\0\0\x0b\x1a", Kind::Invalid);
+    check_branch_ref(b"\x02\x6e\xd0\0\xd6\0\x0b\x1a", Kind::Invalid);
+    check_branch_ref(b"\xd0\0\xd6\0", Kind::Invalid);
+}
+
+#[test]
+fn branch_ref_prefix() {
+    check_branch_ref(
+        b"\x02\x01\xd0\0\xd0\x6e\xfb\x18\x01\0\x6e\0\x0b\x1a\x1a",
+        Kind::Unsupported,
+    );
+    check_branch_ref(
+        b"\x02\x01\xd0\0\xd0\x6e\xfb\x18\x01\0\x6e\0\x1a\xd0\0\xd3\0\x0b\x1a\x1a",
+        Kind::Invalid,
+    );
+    check_branch_ref(
+        b"\x02\x01\xd0\0\xd0\x6e\xfb\x19\x01\0\x6e\0\x1a\xd0\0\xd3\0\x0b\x1a\x1a",
+        Kind::Invalid,
+    );
+    check_branch_ref(
+        b"\x02\x6e\xd0\0\xd0\x6e\xd5\0\x1a\xd0\0\xd3\0\x0b\x1a",
+        Kind::Invalid,
+    );
+    check_branch_ref(
+        b"\x02\x01\xd0\0\xd0\x6e\xd6\0\xd0\0\xd3\0\x0b\x1a\x1a",
+        Kind::Invalid,
+    );
+}
+
+#[test]
+fn branch_ref_if() {
+    check_branch_ref(b"\x02\x6e\xd0\0\x41\0\x0d\0\x0b\x1a", Kind::Unsupported);
+    check_branch_ref(
+        b"\x02\x6e\xd0\0\x41\0\x0d\0\xd0\0\xd3\0\x0b\x1a",
+        Kind::Invalid,
+    );
+    check_branch_ref(b"\x02\x6e\xd0\x70\x41\0\x0d\0\0\x0b\x1a", Kind::Invalid);
+    check_branch_ref(b"\xd0\0\x03\x02\x41\0\x0d\0\x1a\x0b", Kind::Unsupported);
+    check_branch_ref(
+        b"\xd0\0\x03\x02\x41\0\x0d\0\xd0\0\xd3\x1a\x0b",
+        Kind::Invalid,
+    );
+}
+
+#[test]
+fn branch_ref_select() {
+    check_branch_ref(b"\xd0\0\xd0\0\x41\0\x1c\x01\x63\0\x1a", Kind::Unsupported);
+    check_branch_ref(b"\xd0\0\xd0\0\x41\0\x1c\x01\x64\0\x1a", Kind::Invalid);
+    check_branch_ref(b"\xd0\0\xd0\x6f\x41\0\x1c\x01\x6e\x1a", Kind::Invalid);
+    check_branch_ref(
+        b"\xd0\0\xd0\0\x41\0\x1c\x01\x6e\xd0\0\xd3\x1a",
+        Kind::Invalid,
+    );
+    check_branch_ref(b"\xd0\0\xd0\0\x42\0\x1c\x01\x6e\x1a", Kind::Invalid);
+}
+
+#[test]
+fn refcalls_unreachable() {
+    let prefix =
+        b"\x01\x0a\x02\x60\x01\x7f\x01\x7f\x60\0\x01\x7f\x03\x03\x02\0\x01\x09\x05\x01\x03\0\x01\0";
+    for (constant, kind) in [(0x41u8, Kind::Unsupported), (0x42, Kind::Invalid)] {
+        for op in [0x14u8, 0x15] {
+            let mut module = bytes(prefix);
+            module.extend_from_slice(b"\x0a\x10\x02\x04\0\x20\0\x0b\x09\0\0");
+            module.extend_from_slice(&[constant, 0, 0xd2, 0, op, 0, 11]);
+            assert!(matches!(Module::validate(&module), Err(e) if e.kind == kind));
+        }
+        for code in [
+            b"\x0a\x11\x02\x04\0\x20\0\x0b\x0a\0\0\xd2\0\x14\0\x1a".as_slice(),
+            b"\x0a\x10\x02\x04\0\x20\0\x0b\x09\0\0\xd2\0\x15\0".as_slice(),
+        ] {
+            let mut module = bytes(prefix);
+            module.extend_from_slice(code);
+            module.extend_from_slice(&[constant, 0, 11]);
+            assert!(matches!(Module::validate(&module), Err(e) if e.kind == kind));
+        }
+    }
+}
+
+#[test]
+fn refcalls_typed_arguments() {
+    let prefix = b"\x01\x10\x04\x5f\0\x5e\x7f\0\x60\x01\x64\0\0\x60\x01\x63\x02\0\x03\x02\x01\x03";
+    for (kind, code) in [
+        (
+            Kind::Unsupported,
+            b"\x0a\x0b\x01\x09\0\xd0\0\xd4".as_slice(),
+        ),
+        (Kind::Invalid, b"\x0a\x0a\x01\x08\0\xd0\0".as_slice()),
+        (Kind::Invalid, b"\x0a\x0b\x01\x09\0\xd0\x01\xd4".as_slice()),
+        (Kind::Invalid, b"\x0a\x0b\x01\x09\0\xd0\x6f\xd4".as_slice()),
+    ] {
+        for op in [0x14u8, 0x15] {
+            let mut module = bytes(prefix);
+            module.extend_from_slice(code);
+            module.extend_from_slice(&[0x20, 0, op, 2, 11]);
+            assert!(matches!(Module::validate(&module), Err(e) if e.kind == kind));
+        }
+    }
+}
+
+#[test]
+fn refcalls_results() {
+    for (kind, types) in [
+        (
+            Kind::Unsupported,
+            b"\x64\0\x60\x01\x63\x02\x01\x63\0".as_slice(),
+        ),
+        (
+            Kind::Invalid,
+            b"\x63\0\x60\x01\x63\x02\x01\x64\0".as_slice(),
+        ),
+        (
+            Kind::Invalid,
+            b"\x64\0\x60\x01\x63\x02\x01\x64\x01".as_slice(),
+        ),
+    ] {
+        for op in [0x14u8, 0x15] {
+            let mut module = bytes(b"\x01\x12\x04\x5f\0\x5e\x7f\0\x60\0\x01");
+            module.extend_from_slice(types);
+            module.extend_from_slice(b"\x03\x02\x01\x03\x0a\x08\x01\x06\0\x20\0");
+            module.extend_from_slice(&[op, 2, 11]);
+            assert!(matches!(Module::validate(&module), Err(e) if e.kind == kind));
+        }
+    }
+}
+
+#[test]
+fn refcalls_indexed_field_variance() {
+    for (mutable, index, kind) in [
+        (0u8, 1u8, Kind::Unsupported),
+        (1, 0, Kind::Unsupported),
+        (1, 1, Kind::Invalid),
+    ] {
+        let mut module = bytes(b"\x01\x25\x06\x50\0\x5f\0\x4f\x01\0\x5f\0\x50\0\x5f\x01\x63\0");
+        module.extend_from_slice(&[mutable, 0x4f, 1, 2, 0x5f, 1, 0x63, index, mutable]);
+        module.extend_from_slice(b"\x60\x01\x63\x02\0\x60\x02\x63\x03\x63\x04\0\x03\x02\x01\x05");
+        module.extend_from_slice(b"\x0a\x0a\x01\x08\0\x20\0\x20\x01\x14\x04\x0b");
+        assert!(matches!(Module::validate(&module), Err(e) if e.kind == kind));
+    }
+}
+
+#[test]
+fn refcalls_recursive_identity() {
+    for (back, kind) in [(1u8, Kind::Unsupported), (0, Kind::Invalid)] {
+        let mut argument = bytes(b"\x01\x17\x04\x5f\x01\x63\0\0\x5f\x01\x63");
+        argument.push(back);
+        argument.extend_from_slice(b"\0\x60\x01\x63\0\0\x60\x02\x63\x01\x63\x02\0\x03\x02\x01\x03");
+        argument.extend_from_slice(b"\x0a\x0a\x01\x08\0\x20\0\x20\x01\x14\x02\x0b");
+        assert!(matches!(Module::validate(&argument), Err(e) if e.kind == kind));
+        let mut callee = bytes(b"\x01\x10\x03\x60\x01\x63\0\0\x60\x01\x63");
+        callee.push(back);
+        callee.extend_from_slice(
+            b"\0\x60\x01\x63\x01\0\x03\x02\x01\x02\x0a\x0a\x01\x08\0\xd0\0\x20\0\x15\0\x0b",
+        );
+        assert!(matches!(Module::validate(&callee), Err(e) if e.kind == kind));
+    }
+}
+
+#[test]
+fn refcalls_wrong_family() {
+    for (kind, prefix) in [
+        (
+            Kind::Unsupported,
+            b"\x01\x09\x02\x60\0\0\x60\x01\x63\0\0".as_slice(),
+        ),
+        (
+            Kind::Invalid,
+            b"\x01\x08\x02\x60\0\0\x60\x01\x70\0".as_slice(),
+        ),
+        (
+            Kind::Invalid,
+            b"\x01\x08\x02\x60\0\0\x60\x01\x6f\0".as_slice(),
+        ),
+    ] {
+        for op in [0x14u8, 0x15] {
+            let mut module = bytes(prefix);
+            module.extend_from_slice(b"\x03\x02\x01\x01\x0a\x08\x01\x06\0\x20\0");
+            module.extend_from_slice(&[op, 0, 11]);
+            assert!(matches!(Module::validate(&module), Err(e) if e.kind == kind));
+        }
+    }
+}
+
+#[test]
+fn refcalls_ref_eq() {
+    for (heap, kind) in [
+        (0u8, Kind::Unsupported),
+        (1, Kind::Unsupported),
+        (2, Kind::Invalid),
+    ] {
+        for code in [
+            b"\x20\0\x14\x02\xd0\0\xd3\x0b".as_slice(),
+            b"\xd0\0\x20\0\x14\x02\xd3\x0b".as_slice(),
+        ] {
+            let mut module = bytes(b"\x01\x11\x04\x5f\0\x5e\x7f\0\x60\0\x01\x63");
+            module.push(heap);
+            module.extend_from_slice(b"\x60\x01\x63\x02\x01\x7f\x03\x02\x01\x03\x0a\x0b\x01\x09\0");
+            module.extend_from_slice(code);
+            assert!(matches!(Module::validate(&module), Err(e) if e.kind == kind));
+        }
+    }
+}
+
+#[test]
+fn local_init_reads() {
+    for section in [
+        b"\x01\x04\x01\x60\0\0\x03\x02\x01\0\x0a\x0a\x01\x08\x01\x01\x64\x6f\x20\0\x1a\x0b".as_slice(),
+        b"\x01\x04\x01\x60\0\0\x03\x02\x01\0\x0a\x0a\x01\x08\x01\x01\x64\x70\x20\0\x1a\x0b".as_slice(),
+        b"\x01\x06\x01\x60\x01\x64\x6f\0\x03\x02\x01\0\x0a\x0e\x01\x0c\x01\x02\x64\x6f\x20\0\x21\x01\x20\x02\x1a\x0b".as_slice(),
+    ] {
+        assert!(matches!(Module::validate(&bytes(section)), Err(e) if e.kind == Kind::Invalid));
+    }
+}
+
+#[test]
+fn local_init_writes() {
+    for section in [
+        b"\x01\x08\x01\x60\x01\x64\x70\x01\x64\x70\x03\x02\x01\0\x0a\x06\x01\x04\0\x20\0\x0b".as_slice(),
+        b"\x01\x08\x01\x60\x01\x64\x6f\x01\x64\x6f\x03\x02\x01\0\x0a\x0d\x01\x0b\x01\x01\x64\x6f\x20\0\x21\x01\x20\x01\x0b".as_slice(),
+        b"\x01\x08\x01\x60\x01\x64\x6f\x01\x64\x6f\x03\x02\x01\0\x0a\x0e\x01\x0c\x01\x01\x64\x6f\x20\0\x22\x01\x1a\x20\x01\x0b".as_slice(),
+        b"\x01\x06\x01\x60\x01\x64\x6b\0\x03\x02\x01\0\x0a\x0e\x01\x0c\x01\x01\x64\x6d\x20\0\x21\x01\x20\x01\x1a\x0b".as_slice(),
+    ] {
+        assert!(matches!(Module::validate(&bytes(section)), Err(e) if e.kind == Kind::Unsupported));
+    }
+}
+
+#[test]
+fn local_init_assignment_type() {
+    for section in [
+        b"\x01\x05\x01\x60\x01\x6f\0\x03\x02\x01\0\x0a\x0b\x01\x09\x01\x01\x64\x6f\x20\0\x21\x01\x0b".as_slice(),
+        b"\x01\x06\x01\x60\x01\x64\x6f\0\x03\x02\x01\0\x0a\x0c\x01\x0a\x01\x01\x64\x70\x20\0\x22\x01\x1a\x0b".as_slice(),
+    ] {
+        assert!(matches!(Module::validate(&bytes(section)), Err(e) if e.kind == Kind::Invalid));
+    }
+}
+
+#[test]
+fn local_init_scope() {
+    for code in [
+        b"\x0a\x11\x01\x0f\x01\x01\x64\x6f\x20\0\x21\x01\x02\x40\x20\x01\x1a\x0b\x0b".as_slice(),
+        b"\x0a\x11\x01\x0f\x01\x01\x64\x6f\x03\x40\x20\0\x21\x01\x20\x01\x1a\x0b\x0b".as_slice(),
+        b"\x0a\x17\x01\x15\x01\x01\x64\x6f\x20\0\x21\x01\x41\0\x04\x40\x20\x01\x1a\x05\x20\x01\x1a\x0b\x0b".as_slice(),
+    ] {
+        let mut module = bytes(b"\x01\x06\x01\x60\x01\x64\x6f\0\x03\x02\x01\0");
+        module.extend_from_slice(code);
+        assert!(matches!(Module::validate(&module), Err(e) if e.kind == Kind::Unsupported));
+    }
+}
+
+#[test]
+fn local_init_isolation() {
+    for code in [
+        b"\x0a\x16\x01\x14\x01\x01\x64\x6f\x02\x40\x20\0\x21\x01\x20\0\x22\x01\x1a\x0b\x20\x01\x1a\x0b".as_slice(),
+        b"\x0a\x11\x01\x0f\x01\x01\x64\x6f\x03\x40\x20\0\x21\x01\x0b\x20\x01\x1a\x0b".as_slice(),
+        b"\x0a\x14\x01\x12\x01\x01\x64\x6f\x41\0\x04\x40\x20\0\x21\x01\x05\x20\x01\x1a\x0b\x0b".as_slice(),
+        b"\x0a\x18\x01\x16\x01\x01\x64\x6f\x41\0\x04\x40\x20\0\x21\x01\x05\x20\0\x21\x01\x0b\x20\x01\x1a\x0b".as_slice(),
+    ] {
+        let mut module = bytes(b"\x01\x06\x01\x60\x01\x64\x6f\0\x03\x02\x01\0");
+        module.extend_from_slice(code);
+        assert!(matches!(Module::validate(&module), Err(e) if e.kind == Kind::Invalid));
+    }
+}
+
+#[test]
+fn table_init_expr_nullable() {
+    for section in [
+        b"\x04\x09\x01\x40\0\x70\0\x01\xd0\x70\x0b".as_slice(),
+        b"\x04\x09\x01\x40\0\x6f\0\x01\xd0\x6f\x0b".as_slice(),
+        b"\x04\x0a\x01\x40\0\x63\x70\x04\x01\xd0\x70\x0b".as_slice(),
+        b"\x04\x0a\x01\x40\0\x63\x6f\x04\x01\xd0\x6f\x0b".as_slice(),
+    ] {
+        assert!(Module::validate(&bytes(section)).is_ok());
+    }
+}
+
+#[test]
+fn table_init_expr_invalid() {
+    for section in [
+        b"\x04\x05\x01\x64\x70\0\0".as_slice(),
+        b"\x04\x05\x01\x64\x6f\x04\x01".as_slice(),
+        b"\x04\x06\x01\x64\0\x01\0\0".as_slice(),
+        b"\x04\x0a\x01\x40\0\x64\x70\0\x01\xd0\x70\x0b".as_slice(),
+        b"\x04\x0a\x01\x40\0\x64\0\0\x01\xd0\x6f\x0b".as_slice(),
+        b"\x04\x09\x01\x40\0\x70\0\x01\xd0\x6f\x0b".as_slice(),
+        b"\x04\x0a\x01\x40\0\x63\x6f\x04\x01\xd0\x70\x0b".as_slice(),
+        b"\x04\x09\x01\x40\0\x6f\0\x01\xd2\0\x0b".as_slice(),
+        b"\x04\x09\x01\x40\0\x70\0\0\xd2\x01\x0b".as_slice(),
+        b"\x04\x09\x01\x40\0\x70\0\x01\x41\0\x0b".as_slice(),
+        b"\x04\x0a\x01\x40\0\x70\x01\x02\x01\xd0\x70\x0b".as_slice(),
+    ] {
+        let mut module = function(section);
+        module.extend_from_slice(ANSWER);
+        assert!(Module::validate(&module).err().map(|e| e.kind) == Some(Kind::Invalid));
+    }
+}
+
+#[test]
+fn table_init_expr_malformed() {
+    for section in [
+        b"\x04\x02\x01\x64".as_slice(),
+        b"\x04\x04\x01\x64\x70\0".as_slice(),
+        b"\x04\x05\x01\x64\x70\x05\0".as_slice(),
+        b"\x04\x08\x01\x40\0\x64\x70\0\x01\xd0".as_slice(),
+        b"\x04\x09\x01\x40\0\x64\x70\0\x01\xd0\x70".as_slice(),
+        b"\x04\x09\x01\x40\x01\x70\0\x01\xd0\x70\x0b".as_slice(),
+        b"\x04\x02\x01\x40".as_slice(),
+        b"\x04\x07\x01\x40\0\x70\0\x01\xd0".as_slice(),
+        b"\x04\x08\x01\x40\0\x70\0\x01\xd2\x80".as_slice(),
+        b"\x04\x08\x01\x40\0\x70\0\x01\xd0\x70".as_slice(),
+    ] {
+        assert!(Module::validate(&bytes(section)).err().map(|e| e.kind) == Some(Kind::Malformed));
+    }
+}
+
+#[test]
+fn exception_validation() {
+    let prefix = b"\0asm\x01\0\0\0\x01\x09\x02\x60\0\0\x60\x02\x7f\x7e\0\x03\x02\x01\0";
+    for (kind, code) in [
+        (Kind::Invalid, b"\x0a\x06\x01\x04\0\x08\0\x0b".as_slice()),
+        (
+            Kind::Invalid,
+            b"\x0d\x03\x01\0\0\x0a\x06\x01\x04\0\x08\x01\x0b".as_slice(),
+        ),
+        (
+            Kind::Invalid,
+            b"\x0d\x03\x01\0\x01\x0a\x08\x01\x06\0\x42\x02\x08\0\x0b".as_slice(),
+        ),
+        (
+            Kind::Invalid,
+            b"\x0d\x03\x01\0\x01\x0a\x0a\x01\x08\0\x42\x02\x41\x01\x08\0\x0b".as_slice(),
+        ),
+        (
+            Kind::Malformed,
+            b"\x0d\x03\x01\0\0\x0a\x05\x01\x03\0\x08\x80".as_slice(),
+        ),
+        (
+            Kind::Malformed,
+            b"\x0d\x03\x01\0\0\x0a\x0a\x01\x08\0\x08\x80\x80\x80\x80\x10\x0b".as_slice(),
+        ),
+        (
+            Kind::Malformed,
+            b"\x0d\x03\x01\0\0\x0a\x0b\x01\x09\0\x08\x80\x80\x80\x80\x80\0\x0b".as_slice(),
+        ),
+    ] {
+        let mut module = prefix.to_vec();
+        module.extend_from_slice(code);
+        assert!(Module::validate(&module).err().map(|e| e.kind) == Some(kind));
+    }
+}
+
+fn check_handler(code: &[u8], kind: Kind) {
+    let mut module = bytes(
+        b"\x01\x1a\x05\x60\0\0\x60\x02\x7f\x7e\0\x60\0\x02\x7f\x7e\x60\0\x03\x7f\x7e\x64\x69\x60\0\x02\x7e\x7f\x03\x02\x01\0\x0d\x03\x01\0\x01",
+    );
+    assert!(code.len() < 124);
+    let size = code.len() as u8;
+    module.extend_from_slice(&[10, size + 4, 1, size + 2, 0]);
+    module.extend_from_slice(code);
+    module.push(11);
+    assert!(matches!(Module::validate(&module), Err(e) if e.kind == kind));
+}
+
+#[test]
+fn handler_tagged() {
+    check_handler(
+        b"\x02\x02\x1f\x40\x01\0\0\0\x0b\0\x0b\x1a\x1a",
+        Kind::Unsupported,
+    );
+    check_handler(
+        b"\x02\x03\x1f\x40\x01\x01\0\0\x0b\0\x0b\x1a\x1a\x1a",
+        Kind::Unsupported,
+    );
+    check_handler(
+        b"\x02\x04\x1f\x40\x01\0\0\0\x0b\0\x0b\x1a\x1a",
+        Kind::Invalid,
+    );
+    check_handler(
+        b"\x02\x02\x1f\x40\x01\x01\0\0\x0b\0\x0b\x1a\x1a",
+        Kind::Invalid,
+    );
+    check_handler(
+        b"\x02\x03\x1f\x40\x01\0\0\0\x0b\0\x0b\x1a\x1a\x1a",
+        Kind::Invalid,
+    );
+}
+
+#[test]
+fn handler_catch_all() {
+    check_handler(b"\x1f\x40\x01\x02\0\x0b", Kind::Unsupported);
+    check_handler(
+        b"\x02\x64\x69\x1f\x40\x01\x03\0\x0b\0\x0b\x1a",
+        Kind::Unsupported,
+    );
+    check_handler(
+        b"\x02\x64\x69\x1f\x40\x01\x02\0\x0b\0\x0b\x1a",
+        Kind::Invalid,
+    );
+    check_handler(b"\x1f\x40\x01\x03\0\x0b", Kind::Invalid);
+}
+
+#[test]
+fn handler_immediates() {
+    check_handler(
+        b"\x02\x02\x1f\x40\x01\0\x01\0\x0b\0\x0b\x1a\x1a",
+        Kind::Invalid,
+    );
+    check_handler(b"\x1f\x40\x02\x02\0\x02\x01\x0b", Kind::Invalid);
+    check_handler(b"\x1f\x40\x01\x04\0\x0b", Kind::Malformed);
+}
+
+#[test]
+fn handler_throw_ref() {
+    check_handler(b"\xd0\x69\x0a", Kind::Unsupported);
+    check_handler(b"\0\x0a", Kind::Unsupported);
+    check_handler(b"\x0a", Kind::Invalid);
+    check_handler(b"\xd0\x70\x0a", Kind::Invalid);
+}
+
+#[test]
+fn tag_declarations() {
+    assert!(Module::validate(&bytes(b"\x0d\x01\0")).is_ok());
+    let types = b"\x01\x0a\x02\x60\0\x01\x7f\x60\x02\x7f\x7e\0";
+    let mut mixed = bytes(types);
+    mixed.extend_from_slice(b"\x03\x02\x01\0\x05\x03\x01\0\x01");
+    mixed.extend_from_slice(b"\x0d\x05\x02\0\x01\0\x01");
+    mixed.extend_from_slice(b"\x06\x06\x01\x7f\0\x41\x07\x0b");
+    mixed.extend_from_slice(b"\x07\x09\x02\x01t\x04\x01\x01f\0\0");
+    mixed.extend_from_slice(ANSWER);
+    let Ok(module) = Module::validate(&mixed) else {
+        panic!()
+    };
+    assert_eq!(module.function_count(), 1);
+    let exports = module.exports();
+    assert_eq!(exports.len(), 2);
+    let Some(tag) = exports.first() else { panic!() };
+    let Some(func) = exports.last() else { panic!() };
+    assert!(tag.name == "t" && tag.target == Target::Tag(1));
+    assert!(func.name == "f" && func.target == Target::Function(0));
+    constant(&mixed, 42);
+
+    for (kind, sections) in [
+        (Kind::Invalid, b"\x0d\x03\x01\0\0".as_slice()),
+        (Kind::Invalid, b"\x0d\x03\x01\0\x02".as_slice()),
+        (Kind::Invalid, b"\x07\x05\x01\x01t\x04\0".as_slice()),
+        (
+            Kind::Invalid,
+            b"\x0d\x03\x01\0\x01\x07\x05\x01\x01t\x04\x01".as_slice(),
+        ),
+        (Kind::Malformed, b"\x0d\x03\x01\x01\x01".as_slice()),
+        (Kind::Malformed, b"\x0d\x04\x01\x80\0\x01".as_slice()),
+        (Kind::Malformed, b"\x0d\x02\x01\0".as_slice()),
+        (Kind::Malformed, b"\x0d\x03\x01\0\x80".as_slice()),
+        (
+            Kind::Malformed,
+            b"\x0d\x07\x01\0\x80\x80\x80\x80\x10".as_slice(),
+        ),
+        (Kind::Malformed, b"\x0d\x01\0\x0d\x01\0".as_slice()),
+        (Kind::Malformed, b"\x0d\x01\0\x05\x01\0".as_slice()),
+        (Kind::Malformed, b"\x06\x01\0\x0d\x01\0".as_slice()),
+    ] {
+        let mut module = bytes(types);
+        module.extend_from_slice(sections);
+        assert!(Module::validate(&module).err().map(|e| e.kind) == Some(kind));
+    }
+}
+
+#[test]
+fn global_element_invalid() {
+    for sections in [
+        b"\x06\x06\x01\x70\x01\xd0\x70\x0b\x09\x07\x01\x05\x70\x01\x23\0\x0b".as_slice(),
+        b"\x06\x06\x01\x6f\0\xd0\x6f\x0b\x09\x07\x01\x07\x70\x01\x23\0\x0b".as_slice(),
+        b"\x06\x06\x01\x7f\0\x41\0\x0b\x09\x07\x01\x05\x6f\x01\x23\0\x0b".as_slice(),
+        b"\x09\x07\x01\x05\x70\x01\x23\0\x0b".as_slice(),
+        b"\x06\x06\x01\x70\0\xd0\x70\x0b\x09\x09\x01\x05\x70\x01\x23\0\x23\0\x0b".as_slice(),
+        b"\x04\x09\x01\x40\0\x70\0\x01\x23\0\x0b\x06\x06\x01\x70\0\xd0\x70\x0b".as_slice(),
+    ] {
+        assert!(Module::validate(&bytes(sections)).err().map(|e| e.kind) == Some(Kind::Invalid));
+    }
+}
+
+#[test]
+fn global_element_malformed() {
+    for sections in [
+        b"\x09\x05\x01\x05\x70\x01\x23".as_slice(),
+        b"\x09\x06\x01\x07\x6f\x01\x23\x80".as_slice(),
+        b"\x06\x06\x01\x70\0\xd0\x70\x0b\x09\x06\x01\x05\x70\x01\x23\0".as_slice(),
+    ] {
+        assert!(Module::validate(&bytes(sections)).err().map(|e| e.kind) == Some(Kind::Malformed));
+    }
+}
+
+#[test]
+fn element_validation() {
+    for (kind, segment) in [
+        (Kind::Invalid, b"\0\x41\0\x0b\x01\x01".as_slice()),
+        (Kind::Invalid, b"\x01\0\x01\x01".as_slice()),
+        (Kind::Invalid, b"\x03\0\x01\x01".as_slice()),
+        (Kind::Invalid, b"\x02\x02\x41\0\x0b\0\0".as_slice()),
+        (Kind::Invalid, b"\x02\x01\x42\0\x0b\0\0".as_slice()),
+        (Kind::Invalid, b"\0\x42\0\x0b\0".as_slice()),
+        (Kind::Invalid, b"\x06\x01\x41\0\x0b\x6f\0".as_slice()),
+        (Kind::Invalid, b"\x04\x41\0\x0b\x01\xd0\x6f\x0b".as_slice()),
+        (Kind::Invalid, b"\x05\x6f\x01\xd2\0\x0b".as_slice()),
+        (Kind::Invalid, b"\x06\0\x41\0\x0b\x6f\0".as_slice()),
+        (Kind::Invalid, b"\x07\x70\x01\xd2\x01\x0b".as_slice()),
+        (
+            Kind::Invalid,
+            b"\x05\x70\x01\xd2\xff\xff\xff\xff\x0f\x0b".as_slice(),
+        ),
+        (Kind::Malformed, b"\x08".as_slice()),
+        (Kind::Malformed, b"\x80".as_slice()),
+        (Kind::Malformed, b"\x01\x01\0".as_slice()),
+        (Kind::Malformed, b"\x02\x80".as_slice()),
+        (Kind::Malformed, b"\0\x41\0".as_slice()),
+        (Kind::Malformed, b"\x03\0\x01\x80".as_slice()),
+        (Kind::Malformed, b"\x05\x70\x01\xd2\0".as_slice()),
+        (Kind::Malformed, b"\x07\x70\x01\xd0".as_slice()),
+        (Kind::Malformed, b"\x05\x70\x01\xf3\0\x0b".as_slice()),
+        (
+            Kind::Malformed,
+            b"\x05\x70\x01\xd2\x80\x80\x80\x80\x10\x0b".as_slice(),
+        ),
+    ] {
+        let mut module = function(b"\x04\x07\x02\x70\0\x01\x6f\x04\x01");
+        assert!(segment.len() < 120);
+        module.extend_from_slice(&[9, segment.len() as u8 + 1, 1]);
+        module.extend_from_slice(segment);
+        module.extend_from_slice(ANSWER);
+        assert!(Module::validate(&module).err().map(|e| e.kind) == Some(kind));
+    }
+}
+
+#[test]
+fn table_access_validation() {
+    for (kind, code) in [
+        (Kind::Invalid, b"\x42\0\x25\0\xd1\x0b".as_slice()),
+        (Kind::Invalid, b"\x41\0\x25\x01\xd1\x0b".as_slice()),
+        (Kind::Invalid, b"\x41\0\xd0\x70\x26\0\x41\0\x0b".as_slice()),
+        (Kind::Invalid, b"\x42\0\xd0\x6f\x26\0\x41\0\x0b".as_slice()),
+        (Kind::Invalid, b"\x41\0\x25\x02\xd1\x0b".as_slice()),
+        (
+            Kind::Invalid,
+            b"\x41\0\xd0\x6f\x26\x02\x41\0\x0b".as_slice(),
+        ),
+        (Kind::Invalid, b"\xfc\x10\x02\x0b".as_slice()),
+        (Kind::Invalid, b"\xfc\x10\x01\x0b".as_slice()),
+        (Kind::Malformed, b"\x41\0\x25\x80".as_slice()),
+        (Kind::Malformed, b"\x41\0\xd0\x6f\x26\x80".as_slice()),
+        (Kind::Malformed, b"\xfc\x90".as_slice()),
+        (Kind::Malformed, b"\xfc\x10\x80".as_slice()),
+    ] {
+        let mut module = function(b"\x04\x07\x02\x6f\0\x02\x70\x04\x03");
+        assert!(code.len() < 120);
+        let size = code.len() as u8 + 1;
+        module.extend_from_slice(&[10, size + 2, 1, size, 0]);
+        module.extend_from_slice(code);
+        assert!(Module::validate(&module).err().map(|e| e.kind) == Some(kind));
+    }
+}
+
+#[test]
+fn table_grow_validation() {
+    for (kind, code) in [
+        (Kind::Invalid, b"\xd0\x70\x41\0\xfc\x0f\0\x0b".as_slice()),
+        (Kind::Invalid, b"\xd0\x6f\x42\0\xfc\x0f\0\x0b".as_slice()),
+        (
+            Kind::Invalid,
+            b"\xd0\x70\x41\0\xfc\x0f\x01\xa7\x0b".as_slice(),
+        ),
+        (
+            Kind::Invalid,
+            b"\xd0\x6f\x42\0\xfc\x0f\x01\xa7\x0b".as_slice(),
+        ),
+        (Kind::Invalid, b"\xd0\x70\x42\0\xfc\x0f\x01\x0b".as_slice()),
+        (Kind::Invalid, b"\xd0\x6f\x41\0\xfc\x0f\x02\x0b".as_slice()),
+        (Kind::Invalid, b"\0\xfc\x0f\x02\x0b".as_slice()),
+        (Kind::Invalid, b"\x41\0\xfc\x0f\0\x0b".as_slice()),
+        (Kind::Malformed, b"\xd0\x6f\x41\0\xfc\x0f\x80".as_slice()),
+    ] {
+        let mut module = function(b"\x04\x07\x02\x6f\0\x02\x70\x04\x03");
+        assert!(code.len() < 120);
+        let size = code.len() as u8 + 1;
+        module.extend_from_slice(&[10, size + 2, 1, size, 0]);
+        module.extend_from_slice(code);
+        assert!(Module::validate(&module).err().map(|e| e.kind) == Some(kind));
+    }
+}
+
+#[test]
+fn table_init_validation() {
+    for (kind, code) in [
+        (
+            Kind::Invalid,
+            b"\x42\0\x41\0\x41\0\xfc\x0c\0\0\x0b".as_slice(),
+        ),
+        (
+            Kind::Invalid,
+            b"\x41\0\x41\0\x41\0\xfc\x0c\0\x01\x0b".as_slice(),
+        ),
+        (
+            Kind::Invalid,
+            b"\x42\0\x42\0\x41\0\xfc\x0c\0\x01\x0b".as_slice(),
+        ),
+        (
+            Kind::Invalid,
+            b"\x42\0\x41\0\x42\0\xfc\x0c\0\x01\x0b".as_slice(),
+        ),
+        (Kind::Invalid, b"\x41\0\x41\0\xfc\x0c\0\0\x0b".as_slice()),
+        (
+            Kind::Invalid,
+            b"\x41\0\x41\0\x41\0\xfc\x0c\x01\0\x0b".as_slice(),
+        ),
+        (Kind::Invalid, b"\0\xfc\x0c\x01\0\x0b".as_slice()),
+        (Kind::Invalid, b"\0\xfc\x0c\x02\0\x0b".as_slice()),
+        (Kind::Invalid, b"\0\xfc\x0c\0\x02\x0b".as_slice()),
+        (Kind::Invalid, b"\0\xfc\x0d\x02\x0b".as_slice()),
+        (Kind::Malformed, b"\0\xfc\x0c\x80".as_slice()),
+        (Kind::Malformed, b"\0\xfc\x0c\0\x80".as_slice()),
+        (Kind::Malformed, b"\0\xfc\x0d\x80".as_slice()),
+    ] {
+        let mut module = bytes(
+            b"\x01\x04\x01\x60\0\0\x03\x02\x01\0\x04\x07\x02\x70\0\x01\x70\x04\x01\
+            \x09\x07\x02\x01\0\0\x05\x6f\0",
+        );
+        assert!(code.len() < 120);
+        let size = code.len() as u8 + 1;
+        module.extend_from_slice(&[10, size + 2, 1, size, 0]);
+        module.extend_from_slice(code);
+        assert!(Module::validate(&module).err().map(|e| e.kind) == Some(kind));
+    }
+}
+
+#[test]
+fn table_bulk_validation() {
+    for (kind, code) in [
+        (
+            Kind::Invalid,
+            b"\x42\0\xd0\x6f\x41\0\xfc\x11\0\x0b".as_slice(),
+        ),
+        (
+            Kind::Invalid,
+            b"\x41\0\xd0\x70\x41\0\xfc\x11\0\x0b".as_slice(),
+        ),
+        (
+            Kind::Invalid,
+            b"\x42\0\xd0\x6f\x41\0\xfc\x11\x01\x0b".as_slice(),
+        ),
+        (
+            Kind::Invalid,
+            b"\x41\0\x42\0\x42\0\xfc\x0e\0\x01\x0b".as_slice(),
+        ),
+        (
+            Kind::Invalid,
+            b"\x42\0\x41\0\x42\0\xfc\x0e\x01\0\x0b".as_slice(),
+        ),
+        (
+            Kind::Invalid,
+            b"\x42\0\x42\0\x41\0\xfc\x0e\x01\x01\x0b".as_slice(),
+        ),
+        (
+            Kind::Invalid,
+            b"\x41\0\x41\0\x41\0\xfc\x0e\0\x01\x0b".as_slice(),
+        ),
+        (
+            Kind::Invalid,
+            b"\x42\0\x42\0\x41\0\xfc\x0e\0\x01\x0b".as_slice(),
+        ),
+        (
+            Kind::Invalid,
+            b"\x41\0\x41\0\x41\0\xfc\x0e\0\x02\x0b".as_slice(),
+        ),
+        (
+            Kind::Invalid,
+            b"\x41\0\x41\0\x41\0\xfc\x0e\x02\0\x0b".as_slice(),
+        ),
+        (Kind::Invalid, b"\0\xfc\x11\x03\x0b".as_slice()),
+        (Kind::Invalid, b"\0\xfc\x0e\0\x03\x0b".as_slice()),
+        (Kind::Invalid, b"\0\xfc\x0e\x03\0\x0b".as_slice()),
+        (Kind::Malformed, b"\0\xfc\x11\x80".as_slice()),
+        (Kind::Malformed, b"\0\xfc\x0e\x80".as_slice()),
+        (Kind::Malformed, b"\0\xfc\x0e\0\x80".as_slice()),
+    ] {
+        let mut module = bytes(
+            b"\x01\x04\x01\x60\0\0\x03\x02\x01\0\x04\x0a\x03\x6f\0\x04\x6f\x04\x05\x70\0\x04",
+        );
+        assert!(code.len() < 120);
+        let size = code.len() as u8 + 1;
+        module.extend_from_slice(&[10, size + 2, 1, size, 0]);
+        module.extend_from_slice(code);
+        assert!(Module::validate(&module).err().map(|e| e.kind) == Some(kind));
+    }
+}
+
+#[test]
+fn valid_modules_outside_the_profile_are_unsupported() {
     reject(
         &bytes(b"\x01\x04\x01\x60\0\0\x02\x07\x01\x01m\x01f\0\0"),
         Kind::Unsupported,
         14,
     );
-    reject(&bytes(b"\x04\x04\x01\x70\0\0"), Kind::Unsupported, 8);
-    reject(&bytes(b"\x01\x05\x01\x60\0\x01\x7d"), Kind::Unsupported, 14);
     reject(
-        &bytes(b"\x01\x06\x01\x60\0\x01\x63\x70"),
+        &function(b"\x0a\x0b\x01\x09\0\x41\0\xfb\x1c\x1a\x41\0\x0b"),
         Kind::Unsupported,
-        14,
+        26,
     );
+    assert!(Module::validate(&bytes(b"\x01\x06\x01\x60\0\x01\x63\x70")).is_ok());
     reject(
         &bytes(b"\x01\x06\x01\x60\0\x01\x64\x70"),
         Kind::Unsupported,
         14,
     );
     reject(&bytes(b"\x01\x05\x01\x60\0\x01\x6e"), Kind::Unsupported, 14);
+}
+
+#[test]
+fn extended_global_validation() {
+    for section in [
+        b"\x06\x0b\x02\x7f\x01\x41\0\x0b\x7f\0\x23\0\x0b".as_slice(),
+        b"\x06\x0b\x02\x7f\0\x23\x01\x0b\x7f\0\x41\0\x0b".as_slice(),
+        b"\x06\x06\x01\x7f\0\x23\0\x0b".as_slice(),
+        b"\x06\x0b\x02\x7f\0\x41\0\x0b\x7e\0\x23\0\x0b".as_slice(),
+        b"\x06\x09\x01\x7f\0\x41\0\x42\0\x6a\x0b".as_slice(),
+        b"\x06\x07\x01\x7e\0\x42\0\x7e\x0b".as_slice(),
+        b"\x06\x08\x01\x7f\0\x41\0\x41\0\x0b".as_slice(),
+    ] {
+        assert!(Module::validate(&bytes(section)).err().map(|e| e.kind) == Some(Kind::Invalid));
+    }
+    for section in [
+        b"\x06\x05\x01\x7f\0\x23\x80".as_slice(),
+        b"\x06\x07\x01\x7e\0\x42\0\x42\x80".as_slice(),
+        b"\x06\x08\x01\x7f\0\x41\0\x41\0\x6b".as_slice(),
+    ] {
+        assert!(Module::validate(&bytes(section)).err().map(|e| e.kind) == Some(Kind::Malformed));
+    }
+}
+
+#[test]
+fn offset_validation() {
+    for section in [9, 11] {
+        for (ty, mutable, op, index) in [(126, 0, 66, 0), (127, 1, 65, 0), (127, 0, 65, 1)] {
+            let module = [
+                0, 97, 115, 109, 1, 0, 0, 0, 4, 4, 1, 112, 0, 1, 5, 3, 1, 0, 1, 6, 6, 1, ty,
+                mutable, op, 0, 11, section, 6, 1, 0, 35, index, 11, 0,
+            ];
+            assert!(Module::validate(&module).err().map(|e| e.kind) == Some(Kind::Invalid));
+        }
+    }
+}
+
+#[test]
+fn nullable_signatures_and_literals() {
+    let declared = bytes(
+        b"\x01\x04\x01\x60\0\0\x03\x02\x01\0\x06\x06\x01\x70\0\xd2\0\x0b\
+        \x0a\x04\x01\x02\0\x0b",
+    );
+    assert!(Module::validate(&declared).is_ok());
     reject(
-        &function(b"\x0a\x10\x01\x0e\0\x44\0\0\0\0\0\0\0\0\x1a\x41\0\x0b"),
-        Kind::Unsupported,
+        &function(b"\x0a\x09\x01\x07\0\xd2\0\x1a\x41\0\x0b"),
+        Kind::Invalid,
         24,
     );
+    assert!(Module::validate(&bytes(b"\x01\x05\x01\x60\0\x01\x70")).is_ok());
+    assert!(Module::validate(&function(b"\x0a\x09\x01\x07\0\xd0\x70\x1a\x41\0\x0b")).is_ok());
+    let raw = bytes(
+        b"\x01\x07\x01\x60\x02\x70\x6f\x01\x6f\x03\x02\x01\0\x0a\x06\x01\x04\0\xd0\x6f\x0b",
+    );
+    let Ok(module) = Module::validate(&raw) else {
+        panic!()
+    };
+    let Some(signature) = module.signature(0) else {
+        panic!()
+    };
+    assert!(signature.parameters.as_slice() == &[ValueType::FuncRef, ValueType::ExternRef]);
+    assert!(signature.results.as_slice() == &[ValueType::ExternRef]);
+}
+
+#[test]
+fn simd_operand_type_and_truncated_constant() {
+    let splat = function(b"\x0a\x0b\x01\x09\0\x41\0\xfd\x11\x1a\x41\0\x0b");
+    assert!(Module::validate(&splat).is_ok());
+    reject(
+        &bytes(
+            b"\x01\x06\x01\x60\x01\x7b\x01\x7b\x03\x02\x01\0\
+            \x0a\x0b\x01\x09\0\x20\0\x41\0\xfd\xea\x01\x0b",
+        ),
+        Kind::Invalid,
+        29,
+    );
+    let truncated = bytes(
+        b"\x06\x14\x01\x7b\0\xfd\x0c\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f",
+    );
+    assert!(Module::validate(&truncated).err().map(|e| e.kind) == Some(Kind::Malformed));
 }
 
 #[test]
@@ -168,6 +1615,43 @@ fn expanded_locals() {
 
 #[test]
 fn binary_leb128() {
+    reject(&bytes(b"\x01\x05\x01\xe0\x7f\0\0"), Kind::Malformed, 11);
+    reject(&bytes(b"\x01\x04\x01\x5e\x78\x02"), Kind::Malformed, 13);
+    reject(&bytes(b"\x01\x04\x01\x5e\x78\x01"), Kind::Unsupported, 11);
+    reject(
+        &bytes(b"\x01\x07\x01\x5f\x02\x7f\0\x77\x02"),
+        Kind::Malformed,
+        16,
+    );
+    reject(
+        &bytes(b"\x01\x0a\x01\x60\x01\x63\x80\x80\x80\x80\x08\0"),
+        Kind::Invalid,
+        14,
+    );
+    reject(
+        &bytes(b"\x01\x0a\x01\x60\x01\x63\x80\x80\x80\x80\x70\0"),
+        Kind::Malformed,
+        14,
+    );
+    reject(&bytes(b"\x01\x05\x01\x60\0\x01\x64"), Kind::Malformed, 15);
+    reject(
+        &bytes(b"\x01\x06\x01\x60\x01\x63\0\0"),
+        Kind::Unsupported,
+        13,
+    );
+    reject(&bytes(b"\x09\x04\x01\x05\x7f\0"), Kind::Malformed, 12);
+    reject(
+        &bytes(b"\x01\x04\x01\x60\0\0\x03\x02\x01\0\x0a\x06\x01\x04\0\0\xff\x0b"),
+        Kind::Malformed,
+        24,
+    );
+    assert!(Module::validate(&bytes(b"\x05\x08\x01\0\x80\x80\x80\x80\x80\0")).is_ok());
+    assert!(Module::validate(&bytes(b"\x05\x0d\x01\x01\0\x81\x80\x80\x80\x80\x80\x80\x80\x80\0")).is_ok());
+    reject(
+        &bytes(b"\x05\x07\x01\0\x80\x80\x80\x80\x10"),
+        Kind::Invalid,
+        11,
+    );
     constant(
         &function(b"\0\x02\0\xff\x0a\x06\x01\x04\0\x41\x2a\x0b\0\x01\0"),
         42,
@@ -191,6 +1675,10 @@ fn binary_leb128() {
         u32::MAX,
     );
     constant(
+        &function(b"\x0a\x0a\x01\x08\0\x41\xff\xff\xff\xff\x07\x0b"),
+        0x7fffffff,
+    );
+    constant(
         &function(b"\x0a\x0a\x01\x08\0\x41\x80\x80\x80\x80\x78\x0b"),
         0x80000000,
     );
@@ -205,6 +1693,790 @@ fn binary_leb128() {
         Kind::Malformed,
         25,
     );
+}
+
+fn data_instruction_rejected(sections: &[u8], kind: Kind) {
+    let mut module = bytes(b"\x01\x04\x01\x60\0\0\x03\x02\x01\0");
+    module.extend_from_slice(sections);
+    module.extend_from_slice(b"\x0b\x04\x01\x01\x01x");
+    let Err(error) = Module::validate(&module) else {
+        panic!()
+    };
+    assert!(error.kind == kind);
+}
+
+#[test]
+fn memory_init_validation() {
+    data_instruction_rejected(
+        b"\x05\x03\x01\0\x01\x0a\x0e\x01\x0c\0\x41\0\x41\0\x41\0\xfc\x08\0\0\x0b",
+        Kind::Malformed,
+    );
+    data_instruction_rejected(
+        b"\x05\x03\x01\0\x01\x0c\x01\x01\x0a\x0e\x01\x0c\0\x41\0\x41\0\x41\0\xfc\x08\x01\0\x0b",
+        Kind::Invalid,
+    );
+    data_instruction_rejected(
+        b"\x05\x03\x01\0\x01\x0c\x01\x01\x0a\x0e\x01\x0c\0\x41\0\x41\0\x41\0\xfc\x08\0\x01\x0b",
+        Kind::Invalid,
+    );
+    data_instruction_rejected(
+        b"\x0c\x01\x01\x0a\x0e\x01\x0c\0\x41\0\x41\0\x41\0\xfc\x08\0\0\x0b",
+        Kind::Invalid,
+    );
+    data_instruction_rejected(
+        b"\x05\x03\x01\0\x01\x0c\x01\x01\x0a\x0e\x01\x0c\0\x41\0\x42\0\x41\0\xfc\x08\0\0\x0b",
+        Kind::Invalid,
+    );
+}
+
+#[test]
+fn data_drop_validation() {
+    data_instruction_rejected(b"\x0a\x07\x01\x05\0\xfc\x09\0\x0b", Kind::Malformed);
+    data_instruction_rejected(
+        b"\x0c\x01\x01\x0a\x07\x01\x05\0\xfc\x09\x01\x0b",
+        Kind::Invalid,
+    );
+}
+
+pub fn indexed_module(code: &[u8]) -> Vec<u8> {
+    assert!(code.len() < 125);
+    let size = code.len() as u8 + 1;
+    let mut module = bytes(
+        b"\x01\x19\x04\x60\x01\x7f\x02\x7e\x7f\x60\x02\x7e\x7f\x02\x7e\x7f\
+        \x60\x02\x7e\x7f\x01\x7f\x60\0\x02\x7e\x7f\x03\x02\x01\0\x07\x05\x01\x01x\0\0",
+    );
+    module.extend_from_slice(&[10, size + 2, 1, size, 0]);
+    module.extend_from_slice(code);
+    module
+}
+
+#[test]
+fn indexed_block_types() {
+    for code in [
+        b"\x02\x04\0\x0b\x0b".as_slice(),
+        b"\x02\xff\xff\xff\xff\x0f\0\x0b\x0b".as_slice(),
+        b"\x41\0\x42\0\x02\x01\x0b\x0b".as_slice(),
+        b"\x41\0\x04\x03\x42\0\x41\0\x0b\x0b".as_slice(),
+        b"\x02\x03\0\x42\0\x41\0\x0e\x01\0\x01\x0b\x0b".as_slice(),
+    ] {
+        assert!(Module::validate(&indexed_module(code)).err().map(|e| e.kind) == Some(Kind::Invalid));
+    }
+    for code in [
+        b"\x02\x80".as_slice(),
+        b"\x02\xc0\x7f\0\x0b\0\x0b".as_slice(),
+        b"\x02\xff\x7f\x41\0\x0b\0\x0b".as_slice(),
+        b"\x02\x83\x80\x80\x80\x10\0\x0b\x0b".as_slice(),
+        b"\x02\x83\x80\x80\x80\x80\0\0\x0b\x0b".as_slice(),
+    ] {
+        assert!(Module::validate(&indexed_module(code)).err().map(|e| e.kind) == Some(Kind::Malformed));
+    }
+}
+
+#[test]
+fn br_table_checks_every_target_and_operand() {
+    for body in [
+        b"\x0a\x0f\x01\x0d\0\x02\x7e\0\x41\0\x0e\x01\0\x01\x0b\xa7\x0b".as_slice(),
+        b"\x0a\x10\x01\x0e\0\x02\x7e\0\x1b\x41\0\x0e\x01\0\x01\x0b\xa7\x0b".as_slice(),
+    ] {
+        assert!(Module::validate(&function(body)).is_ok());
+    }
+    for code in [
+        b"\x41\x2a\x41\0\x0e\x02\0\x01\0\x0b".as_slice(),
+        b"\x41\x2a\x41\0\x0e\x01\0\x01\x0b".as_slice(),
+        b"\x41\x2a\x41\0\x0e\0\xff\xff\xff\xff\x0f\x0b".as_slice(),
+        b"\x02\x40\x41\x2a\x41\0\x0e\x01\0\x01\x0b\x41\0\x0b".as_slice(),
+        b"\x02\x7e\x41\x2a\x41\0\x0e\x01\x01\0\x0b\xa7\x0b".as_slice(),
+        b"\x02\x7e\0\x42\0\x41\0\x0e\x01\0\x01\x0b\xa7\x0b".as_slice(),
+        b"\x02\x7e\0\x41\0\x41\0\x0e\x01\0\x01\x0b\xa7\x0b".as_slice(),
+        b"\x02\x40\0\x41\0\x0e\x01\0\x01\x0b\x41\0\x0b".as_slice(),
+        b"\x41\x2a\x42\0\x0e\0\0\x0b".as_slice(),
+        b"\x41\0\x0e\0\0\x0b".as_slice(),
+    ] {
+        assert!(code.len() < 125);
+        let mut module = function(&[10, code.len() as u8 + 3, 1, code.len() as u8 + 1, 0]);
+        module.extend_from_slice(code);
+        assert!(Module::validate(&module).err().map(|e| e.kind) == Some(Kind::Invalid));
+    }
+}
+
+#[test]
+fn br_table_unreachable_labels() {
+    for (inner, outer, code, kind) in [
+        (
+            b"\x7f\x7f",
+            b"\x7f\x7e",
+            b"\0\x0e\x01\0\x01".as_slice(),
+            Kind::Unsupported,
+        ),
+        (
+            b"\x7e\x7f",
+            b"\x7f\x7f",
+            b"\0\x41\x01\x41\0\x0e\x01\0\x01".as_slice(),
+            Kind::Unsupported,
+        ),
+        (
+            b"\x7f\x7f",
+            b"\x7f\x7e",
+            b"\0\x41\x01\x41\0\x0e\x01\0\x01".as_slice(),
+            Kind::Invalid,
+        ),
+        (
+            b"\x7f\x7f",
+            b"\x7f\x7e",
+            b"\0\xd4\x41\0\x0e\x01\0\x01".as_slice(),
+            Kind::Invalid,
+        ),
+        (
+            b"\x7f\x7f",
+            b"\x7f\x7e",
+            b"\0\x42\0\x0e\x01\0\x01".as_slice(),
+            Kind::Invalid,
+        ),
+        (
+            b"\x7f\x7f",
+            b"\x7f\x7e",
+            b"\x41\x01\x41\x01\x41\0\x0e\x01\0\x01".as_slice(),
+            Kind::Invalid,
+        ),
+        (
+            b"\x7f\x7f",
+            b"\x7f\x7e",
+            b"\x41\x01\x42\x01\x41\0\x0e\x01\0\x01".as_slice(),
+            Kind::Invalid,
+        ),
+        (
+            b"\x7f\x7f",
+            b"\x7f\x7e",
+            b"\0\x0e\x01\0\x02".as_slice(),
+            Kind::Invalid,
+        ),
+    ] {
+        let mut module = bytes(b"\x01\x0e\x03\x60\0\0\x60\0\x02");
+        module.extend_from_slice(inner);
+        module.extend_from_slice(b"\x60\0\x02");
+        module.extend_from_slice(outer);
+        assert!(code.len() < 100);
+        let size = code.len() as u8;
+        module.extend_from_slice(b"\x03\x02\x01\0");
+        module.extend_from_slice(&[10, size + 17, 1, size + 15, 0]);
+        module.extend_from_slice(b"\x42\0\xa7\x1a\x02\x02\x02\x01");
+        module.extend_from_slice(code);
+        module.extend_from_slice(b"\x0b\0\x0b\x1a\x1a\x0b");
+        assert!(Module::validate(&module).err().map(|e| e.kind) == Some(kind));
+    }
+}
+
+#[test]
+fn block_reference_shorthands() {
+    for op in 2u8..=4 {
+        for ty in 0x69u8..=0x74 {
+            let mut code = if op == 4 {
+                b"\x41\0".to_vec()
+            } else {
+                Vec::new()
+            };
+            code.extend_from_slice(&[op, ty, 0xd0, ty]);
+            if op == 4 {
+                code.extend_from_slice(&[5, 0xd0, ty]);
+            }
+            code.extend_from_slice(b"\x0b\x1a\x41\0\x0b");
+            assert!(code.len() < 100);
+            let size = code.len() as u8;
+            let mut module = function(&[10, size + 3, 1, size + 1, 0]);
+            module.extend_from_slice(&code);
+            let kind = Module::validate(&module).err().map(|e| e.kind);
+            assert!(kind == if ty == 0x6f || ty == 0x70 { None } else { Some(Kind::Unsupported) });
+            let module = function(&[10, 10, 1, 8, 0, op, ty, 0x0b, 0x1a, 0x41, 0, 0x0b]);
+            assert!(Module::validate(&module).err().map(|e| e.kind) == Some(Kind::Invalid));
+        }
+    }
+}
+
+#[test]
+fn reserved_opcodes() {
+    for code in [
+        b"\x06".as_slice(),
+        b"\xfb\x1f".as_slice(),
+        b"\xfc\x12".as_slice(),
+        b"\xfd\x9a\x01".as_slice(),
+    ] {
+        assert!(code.len() <= 3);
+        let mut module = bytes(&[6, code.len() as u8 + 4, 1, 0x7f, 0]);
+        module.extend_from_slice(code);
+        module.push(11);
+        reject(&module, Kind::Malformed, 13);
+        let mut module = bytes(&[6, code.len() as u8 + 6, 1, 0x7f, 0, 0x41, 0]);
+        module.extend_from_slice(code);
+        module.push(11);
+        reject(&module, Kind::Malformed, 15);
+    }
+    for op in [
+        0x06u8, 0x07, 0x09, 0x16, 0x18, 0x19, 0x1d, 0x1e, 0x27, 0xc5, 0xcf, 0xd7, 0xfa, 0xfe, 0xff,
+    ] {
+        reject(&function(&[10, 6, 1, 4, 0, 0, op, 11]), Kind::Malformed, 25);
+    }
+    reject(
+        &function(&[10, 7, 1, 5, 0, 0, 0xfb, 31, 11]),
+        Kind::Malformed,
+        25,
+    );
+    reject(
+        &function(&[10, 7, 1, 5, 0, 0, 0xfc, 18, 11]),
+        Kind::Malformed,
+        25,
+    );
+    reject(
+        &function(&[10, 8, 1, 6, 0, 0, 0xfd, 0x9a, 1, 11]),
+        Kind::Malformed,
+        25,
+    );
+    reject(
+        &function(&[10, 8, 1, 6, 0, 0, 0xfd, 0x94, 2, 11]),
+        Kind::Malformed,
+        25,
+    );
+    reject(
+        &function(&[10, 7, 1, 5, 0, 0, 0xfb, 30, 11]),
+        Kind::Unsupported,
+        25,
+    );
+    reject(
+        &function(&[10, 6, 1, 4, 0, 0, 0x0a, 11]),
+        Kind::Unsupported,
+        25,
+    );
+    for prefix in [0xfbu8, 0xfc] {
+        reject(&function(&[10, 5, 1, 3, 0, 0, prefix]), Kind::Malformed, 26);
+        reject(
+            &function(&[10, 6, 1, 4, 0, 0, prefix, 128]),
+            Kind::Malformed,
+            26,
+        );
+        reject(
+            &function(&[10, 11, 1, 9, 0, 0, prefix, 128, 128, 128, 128, 16, 11]),
+            Kind::Malformed,
+            26,
+        );
+    }
+}
+
+#[test]
+fn br_table_malformed_immediates() {
+    for suffix in [
+        b"".as_slice(),
+        b"\x80".as_slice(),
+        b"\x02\0".as_slice(),
+        b"\x01\x80".as_slice(),
+        b"\0".as_slice(),
+        b"\x01\0".as_slice(),
+        b"\x01\0\x80".as_slice(),
+        b"\x80\x80\x80\x80\x10\0\x0b".as_slice(),
+        b"\x01\x80\x80\x80\x80\x10\0\x0b".as_slice(),
+        b"\0\x80\x80\x80\x80\x80\0\x0b".as_slice(),
+    ] {
+        assert!(suffix.len() < 120);
+        let size = suffix.len() as u8 + 6;
+        let mut module = function(&[10, size + 2, 1, size, 0, 65, 42, 65, 0, 14]);
+        module.extend_from_slice(suffix);
+        assert!(Module::validate(&module).err().map(|e| e.kind) == Some(Kind::Malformed));
+    }
+}
+
+#[test]
+fn explicit_mixed_aliases() {
+    for sections in [
+        b"\x04\x04\x01\x70\0\x01\x09\x0c\x01\x06\0\x41\0\x0b\x63\x70\x01\xd0\x70\x0b".as_slice(),
+        b"\x04\x06\x01\x63\x6f\x01\x01\x02\x09\x0b\x01\x06\0\x41\0\x0b\x6f\x01\xd0\x6f\x0b".as_slice(),
+        b"\x04\x0a\x01\x63\x70\x05\x01\x80\x80\x80\x80\x10".as_slice(),
+    ] {
+        assert!(Module::validate(&bytes(sections)).is_ok());
+    }
+}
+
+#[test]
+fn explicit_invalid() {
+    for sections in [
+        b"\x09\x09\x01\x05\x70\x01\xd0\x70\xd0\x70\x0b".as_slice(),
+        b"\x04\x05\x01\x63\x6f\0\x01\x09\x08\x01\x06\0\x41\0\x0b\x70\0".as_slice(),
+        b"\x04\x04\x01\x70\x04\x01\x09\x09\x01\x06\0\x42\0\x0b\x63\x6f\0".as_slice(),
+        b"\x09\x08\x01\x05\x63\x70\x01\xd0\x6f\x0b".as_slice(),
+        b"\x04\x05\x01\x63\x70\0\x01\x09\x0c\x01\x06\0\x41\0\x0b\x63\x70\x01\xd0\x6f\x0b".as_slice(),
+        b"\x09\x08\x01\x07\x63\x6f\x01\xd0\x70\x0b".as_slice(),
+    ] {
+        assert!(Module::validate(&bytes(sections)).err().map(|e| e.kind) == Some(Kind::Invalid));
+    }
+}
+
+#[test]
+fn explicit_truncated() {
+    for sections in [
+        b"\x04\x02\x01\x63".as_slice(),
+        b"\x09\x03\x01\x05\x63".as_slice(),
+        b"\x04\x04\x01\x70\0\x01\x09\x07\x01\x06\0\x41\0\x0b\x63".as_slice(),
+        b"\x09\x03\x01\x07\x63".as_slice(),
+    ] {
+        assert!(Module::validate(&bytes(sections)).err().map(|e| e.kind) == Some(Kind::Malformed));
+    }
+}
+
+#[test]
+fn heap_decode_abstract() {
+    for heap in 0x69u8..0x75 {
+        reject(&bytes(&[4, 5, 1, 0x64, heap, 0, 1]), Kind::Invalid, 11);
+        reject(&bytes(&[4, 4, 1, 0x64, heap, 0]), Kind::Malformed, 14);
+        let module = function(&[10, 7, 1, 5, 0, 0xd0, heap, 0xd1, 11]);
+        if matches!(heap, 0x6f | 0x70 | 0x72 | 0x73) {
+            assert!(Module::validate(&module).is_ok());
+        } else {
+            reject(&module, Kind::Unsupported, 25);
+        }
+    }
+}
+
+#[test]
+fn heap_decode_reserved() {
+    for heap in [0x68u8, 0x75] {
+        reject(&bytes(&[4, 5, 1, 0x64, heap, 0, 1]), Kind::Malformed, 12);
+        reject(
+            &function(&[10, 7, 1, 5, 0, 0xd0, heap, 0xd1, 11]),
+            Kind::Malformed,
+            25,
+        );
+    }
+}
+
+#[test]
+fn heap_decode_s33() {
+    let types = [1, 7, 2, 0x60, 0, 0, 0x60, 0, 0];
+    let mut table = bytes(&types);
+    table.extend_from_slice(&[4, 6, 1, 0x64, 0x81, 0, 0, 1]);
+    reject(&table, Kind::Invalid, 20);
+    let mut truncated = bytes(&types);
+    truncated.extend_from_slice(&[4, 5, 1, 0x64, 0x81, 0, 0]);
+    reject(&truncated, Kind::Malformed, 24);
+    reject(
+        &function(&[10, 8, 1, 6, 0, 0xd0, 0x80, 0, 0xd1, 11]),
+        Kind::Unsupported,
+        25,
+    );
+    for (last, kind) in [(0x0fu8, Kind::Invalid), (0x10, Kind::Malformed)] {
+        let module = function(&[10, 11, 1, 9, 0, 0xd0, 255, 255, 255, 255, last, 0xd1, 11]);
+        reject(&module, kind, 25);
+    }
+}
+
+#[test]
+fn heap_index_uses() {
+    for sections in [
+        b"\x06\x07\x01\x63\0\0\xd0\x73\x0b".as_slice(),
+        b"\x04\x05\x01\x63\0\0\x0a".as_slice(),
+        b"\x09\x05\x01\x05\x64\0\0".as_slice(),
+    ] {
+        assert!(Module::validate(&bytes(sections)).err().map(|e| e.kind) == Some(Kind::Invalid));
+    }
+    for (index, kind) in [(0u8, Kind::Unsupported), (1u8, Kind::Invalid)] {
+        for module in [
+            function(&[10, 8, 1, 6, 1, 1, 0x63, index, 0, 11]),
+            function(&[10, 11, 1, 9, 0, 2, 0x64, index, 0, 11, 26, 0, 11]),
+            function(&[10, 11, 1, 9, 0, 3, 0x64, index, 0, 11, 26, 0, 11]),
+            function(&[
+                10, 15, 1, 13, 0, 65, 0, 4, 0x64, index, 0, 5, 0, 11, 26, 0, 11,
+            ]),
+            function(&[10, 10, 1, 8, 0, 0, 28, 1, 0x64, index, 26, 11]),
+        ] {
+            assert!(Module::validate(&module).err().map(|e| e.kind) == Some(kind));
+        }
+    }
+    for (last, kind) in [
+        (0u8, Kind::Unsupported),
+        (0x0f, Kind::Invalid),
+        (0x10, Kind::Malformed),
+    ] {
+        let table = bytes(&[
+            1, 4, 1, 0x60, 0, 0, 4, 9, 1, 0x63, 128, 128, 128, 128, last, 0, 1,
+        ]);
+        assert!(Module::validate(&table).err().map(|e| e.kind) == Some(kind));
+        let block = function(&[
+            10, 15, 1, 13, 0, 2, 0x63, 128, 128, 128, 128, last, 0, 11, 26, 0, 11,
+        ]);
+        assert!(Module::validate(&block).err().map(|e| e.kind) == Some(kind));
+    }
+    assert!(Module::validate(&function(b"\x0a\x0b\x01\x09\0\x02\x63\x70\0\x0b\x1a\0\x0b")).is_ok());
+}
+
+#[test]
+fn nonnull_validation() {
+    reject(
+        &function(&[10, 7, 1, 5, 0, 0, 0xd4, 0x45, 11]),
+        Kind::Invalid,
+        26,
+    );
+    reject(
+        &function(&[10, 9, 1, 7, 0, 0, 0xd4, 65, 0, 27, 11]),
+        Kind::Invalid,
+        28,
+    );
+    reject(
+        &function(&[10, 11, 1, 9, 0, 0, 0xd4, 65, 1, 65, 0, 27, 11]),
+        Kind::Invalid,
+        30,
+    );
+    assert!(Module::validate(&function(&[10, 8, 1, 6, 0, 0, 0xd4, 26, 0x45, 11])).is_ok());
+    reject(
+        &function(&[10, 6, 1, 4, 0, 0xd4, 0xd1, 11]),
+        Kind::Invalid,
+        24,
+    );
+    for op in [0x41u8, 0x42] {
+        reject(
+            &function(&[10, 8, 1, 6, 0, op, 0, 0xd4, 0xd1, 11]),
+            Kind::Invalid,
+            26,
+        );
+    }
+    reject(
+        &function(&[10, 9, 1, 7, 0, 0, 65, 0, 0xd4, 0xd1, 11]),
+        Kind::Invalid,
+        27,
+    );
+    for ty in [0x70u8, 0x6f] {
+        let module = bytes(&[
+            1, 5, 1, 96, 0, 1, ty, 3, 2, 1, 0, 10, 6, 1, 4, 0, 0, 0xd4, 11,
+        ]);
+        assert!(Module::validate(&module).is_ok());
+    }
+}
+
+#[test]
+fn nullheap_invalid() {
+    for (ty, wrong) in [(0x70u8, 0x72u8), (0x6f, 0x73)] {
+        for module in [
+            bytes(&[
+                1, 5, 1, 96, 0, 1, ty, 3, 2, 1, 0, 10, 6, 1, 4, 0, 208, wrong, 11,
+            ]),
+            bytes(&[6, 6, 1, ty, 0, 208, wrong, 11]),
+            bytes(&[4, 9, 1, 64, 0, ty, 0, 1, 208, wrong, 11]),
+            bytes(&[9, 7, 1, 5, ty, 1, 208, wrong, 11]),
+        ] {
+            assert!(Module::validate(&module).err().map(|e| e.kind) == Some(Kind::Invalid));
+        }
+    }
+}
+
+#[test]
+fn nullheap_declared_unsupported() {
+    for ty in [0x73u8, 0x72] {
+        for module in [
+            bytes(&[1, 5, 1, 96, 0, 1, ty]),
+            bytes(&[6, 6, 1, ty, 0, 208, ty, 11]),
+            bytes(&[4, 4, 1, ty, 0, 1]),
+            bytes(&[9, 7, 1, 5, ty, 1, 208, ty, 11]),
+        ] {
+            assert!(Module::validate(&module).err().map(|e| e.kind) == Some(Kind::Unsupported));
+        }
+    }
+}
+
+#[test]
+fn longref_invalid() {
+    for sections in [
+        b"\x01\x08\x01\x60\x01\x63\x70\x01\x63\x6f\x03\x02\x01\0\x0a\x06\x01\x04\0\x20\0\x0b".as_slice(),
+        b"\x06\x07\x01\x63\x6f\0\xd0\x70\x0b".as_slice(),
+    ] {
+        assert!(Module::validate(&bytes(sections)).err().map(|e| e.kind) == Some(Kind::Invalid));
+    }
+    for code in [
+        b"\x0a\x09\x01\x07\x01\x01\x63\x6f\x20\0\x0b".as_slice(),
+        b"\x0a\x0a\x01\x08\0\x02\x63\x70\xd0\x6f\x0b\x0b".as_slice(),
+        b"\x0a\x0a\x01\x08\0\x03\x63\x70\xd0\x6f\x0b\x0b".as_slice(),
+        b"\x0a\x0f\x01\x0d\0\x41\0\x04\x63\x70\xd0\x70\x05\xd0\x6f\x0b\x0b".as_slice(),
+        b"\x0a\x0e\x01\x0c\0\xd0\x6f\xd0\x6f\x41\0\x1c\x01\x63\x70\x0b".as_slice(),
+    ] {
+        let mut module = bytes(b"\x01\x05\x01\x60\0\x01\x70\x03\x02\x01\0");
+        module.extend_from_slice(code);
+        assert!(Module::validate(&module).err().map(|e| e.kind) == Some(Kind::Invalid));
+    }
+}
+
+#[test]
+fn longref_truncated() {
+    for sections in [
+        b"\x01\x04\x01\x60\x01\x63".as_slice(),
+        b"\x01\x05\x01\x60\0\x01\x63".as_slice(),
+        b"\x06\x02\x01\x63".as_slice(),
+    ] {
+        assert!(Module::validate(&bytes(sections)).err().map(|e| e.kind) == Some(Kind::Malformed));
+    }
+    for code in [
+        b"\x0a\x05\x01\x03\x01\x01\x63".as_slice(),
+        b"\x0a\x05\x01\x03\0\x02\x63".as_slice(),
+        b"\x0a\x05\x01\x03\0\x03\x63".as_slice(),
+        b"\x0a\x07\x01\x05\0\x41\0\x04\x63".as_slice(),
+        b"\x0a\x0c\x01\x0a\0\xd0\x70\xd0\x70\x41\0\x1c\x01\x63".as_slice(),
+    ] {
+        assert!(Module::validate(&function(code)).err().map(|e| e.kind) == Some(Kind::Malformed));
+    }
+}
+
+#[test]
+fn refcode_declarations() {
+    for declaration in [
+        b"\x07\x05\x01\x01x\0\0".as_slice(),
+        b"\x06\x06\x01\x70\0\xd2\0\x0b".as_slice(),
+        b"\x09\x05\x01\x01\0\x01\0".as_slice(),
+        b"\x09\x05\x01\x03\0\x01\0".as_slice(),
+        b"\x09\x07\x01\0\x41\0\x0b\x01\0".as_slice(),
+        b"\x09\x0a\x01\x05\x70\x02\xd0\x70\x0b\xd2\0\x0b".as_slice(),
+        b"\x09\x0a\x01\x07\x70\x02\xd0\x70\x0b\xd2\0\x0b".as_slice(),
+        b"\x09\x0c\x01\x04\x41\0\x0b\x02\xd0\x70\x0b\xd2\0\x0b".as_slice(),
+    ] {
+        let mut module = bytes(
+            b"\x01\x09\x02\x60\0\x01\x7f\x60\0\x01\x70\x03\x03\x02\0\x01\x04\x04\x01\x70\0\x02",
+        );
+        module.extend_from_slice(declaration);
+        module.extend_from_slice(b"\x0a\x0b\x02\x04\0\x41\x2a\x0b\x04\0\xd2\0\x0b");
+        assert!(Module::validate(&module).is_ok());
+    }
+}
+
+#[test]
+fn refcode_undeclared() {
+    for declaration in [
+        b"".as_slice(),
+        b"\x07\x05\x01\x01x\0\x01".as_slice(),
+        b"\x06\x06\x01\x7f\0\x41\x01\x0b".as_slice(),
+        b"\x06\x06\x01\x70\0\xd0\x70\x0b".as_slice(),
+        b"\x09\x05\x01\x03\0\x01\x01".as_slice(),
+        b"\x09\x07\x01\x05\x70\x01\xd0\x70\x0b".as_slice(),
+    ] {
+        let mut module = bytes(b"\x01\x09\x02\x60\0\x01\x7f\x60\0\x01\x70\x03\x03\x02\0\x01");
+        module.extend_from_slice(declaration);
+        module.extend_from_slice(b"\x0a\x0b\x02\x04\0\x41\x2a\x0b\x04\0\xd2\0\x0b");
+        assert!(Module::validate(&module).err().map(|e| e.kind) == Some(Kind::Invalid));
+    }
+}
+
+#[test]
+fn local_count_overflow() {
+    for (last, kind) in [(0u8, Kind::Limit), (1u8, Kind::Malformed)] {
+        let mut module = function(b"\x0a\x0c\x01\x0a\x02\xff\xff\xff\xff\x0f\x7f");
+        module.push(last);
+        module.extend_from_slice(b"\x7e\x0b");
+        assert!(Module::validate(&module).err().map(|e| e.kind) == Some(kind));
+    }
+}
+
+#[test]
+fn refcode_immediates() {
+    for (code, kind) in [
+        (b"\x0a\x06\x01\x04\0\xd2\x01\x0b".as_slice(), Kind::Invalid),
+        (
+            b"\x0a\x0a\x01\x08\0\xd2\xff\xff\xff\xff\x0f\x0b".as_slice(),
+            Kind::Invalid,
+        ),
+        (b"\x0a\x04\x01\x02\0\xd2".as_slice(), Kind::Malformed),
+        (b"\x0a\x05\x01\x03\0\xd2\x80".as_slice(), Kind::Malformed),
+        (
+            b"\x0a\x0a\x01\x08\0\xd2\x80\x80\x80\x80\x10\x0b".as_slice(),
+            Kind::Malformed,
+        ),
+    ] {
+        let mut module = bytes(b"\x01\x05\x01\x60\0\x01\x70\x03\x02\x01\0\x07\x05\x01\x01x\0\0");
+        module.extend_from_slice(code);
+        assert!(Module::validate(&module).err().map(|e| e.kind) == Some(kind));
+    }
+}
+
+fn check_typed_table(sections: &[u8], kind: Kind) {
+    assert!(matches!(Module::validate(&bytes(sections)), Err(e) if e.kind == kind));
+}
+
+#[test]
+fn typed_table_nonnullable_segment() {
+    check_typed_table(
+        b"\x01\x04\x01\x60\0\0\x03\x02\x01\0\x04\x0a\x01\x40\0\x64\x70\0\x01\xd2\0\x0b\
+          \x09\x09\x01\x04\x41\0\x0b\x01\xd2\0\x0b\x0a\x04\x01\x02\0\x0b",
+        Kind::Invalid,
+    );
+    check_typed_table(
+        b"\x01\x04\x01\x60\0\0\x03\x02\x01\0\x04\x0a\x01\x40\0\x64\x70\0\x01\xd2\0\x0b\
+          \x09\x0c\x01\x06\0\x41\0\x0b\x64\x70\x01\xd2\0\x0b\x0a\x04\x01\x02\0\x0b",
+        Kind::Unsupported,
+    );
+}
+
+#[test]
+fn typed_table_indexed_segment() {
+    check_typed_table(
+        b"\x01\x04\x01\x60\0\0\x03\x02\x01\0\x04\x05\x01\x63\0\0\x01\
+          \x09\x07\x01\0\x41\0\x0b\x01\0\x0a\x04\x01\x02\0\x0b",
+        Kind::Invalid,
+    );
+    check_typed_table(
+        b"\x01\x08\x02\x60\0\0\x60\x01\x7f\0\x03\x02\x01\0\x04\x05\x01\x63\x01\0\x01\
+          \x09\x0c\x01\x06\0\x41\0\x0b\x64\0\x01\xd2\0\x0b\x0a\x04\x01\x02\0\x0b",
+        Kind::Invalid,
+    );
+    check_typed_table(
+        b"\x01\x08\x02\x60\0\0\x60\x01\x7f\0\x03\x02\x01\0\x04\x05\x01\x63\0\0\x01\
+          \x09\x0c\x01\x06\0\x41\0\x0b\x64\0\x01\xd2\0\x0b\x0a\x04\x01\x02\0\x0b",
+        Kind::Unsupported,
+    );
+}
+
+#[test]
+fn typed_table_indirect_family() {
+    check_typed_table(
+        b"\x01\x06\x02\x60\0\0\x5f\0\x03\x02\x01\0\x04\x05\x01\x63\x01\0\x01\
+          \x0a\x09\x01\x07\0\x41\0\x11\0\0\x0b",
+        Kind::Invalid,
+    );
+    check_typed_table(
+        b"\x01\x06\x02\x60\0\0\x5f\0\x03\x02\x01\0\x04\x05\x01\x63\x01\0\x01\
+          \x0a\x09\x01\x07\0\x41\0\x13\0\0\x0b",
+        Kind::Invalid,
+    );
+    check_typed_table(
+        b"\x01\x06\x02\x60\0\0\x5f\0\x03\x02\x01\0\x04\x05\x01\x63\0\0\x01\
+          \x0a\x09\x01\x07\0\x41\0\x11\0\0\x0b",
+        Kind::Unsupported,
+    );
+}
+
+#[test]
+fn typed_table_tail_results() {
+    check_typed_table(
+        b"\x01\x09\x02\x60\0\x01\x7f\x60\0\x01\x7e\x03\x02\x01\0\x04\x05\x01\x63\x01\0\x01\
+          \x0a\x09\x01\x07\0\x41\0\x13\x01\0\x0b",
+        Kind::Invalid,
+    );
+    check_typed_table(
+        b"\x01\x09\x02\x60\0\x01\x7f\x60\0\x01\x7e\x03\x02\x01\0\x04\x05\x01\x63\x01\0\x01\
+          \x0a\x09\x01\x07\0\x41\0\x13\0\0\x0b",
+        Kind::Unsupported,
+    );
+}
+
+#[test]
+fn typed_table_address64() {
+    check_typed_table(
+        b"\x01\x04\x01\x60\0\0\x04\x05\x01\x63\0\x04\x01\
+          \x09\x09\x01\x06\0\x41\0\x0b\x63\0\0",
+        Kind::Invalid,
+    );
+    check_typed_table(
+        b"\x01\x04\x01\x60\0\0\x04\x05\x01\x63\0\0\x01\
+          \x09\x09\x01\x06\0\x42\0\x0b\x63\0\0",
+        Kind::Invalid,
+    );
+    check_typed_table(
+        b"\x01\x04\x01\x60\0\0\x03\x02\x01\0\x04\x05\x01\x63\0\x04\x01\
+          \x0a\x09\x01\x07\0\x41\0\x11\0\0\x0b",
+        Kind::Invalid,
+    );
+    check_typed_table(
+        b"\x01\x04\x01\x60\0\0\x03\x02\x01\0\x04\x05\x01\x63\0\x04\x01\
+          \x0a\x09\x01\x07\0\x42\0\x11\0\0\x0b",
+        Kind::Unsupported,
+    );
+}
+
+#[test]
+fn typed_table_array_globals() {
+    check_typed_table(
+        b"\x01\x04\x01\x5e\x78\0\x06\x0d\x01\x64\0\0\x41\0\x41\0\xfb\x09\0\0\x0b\
+          \x0c\x01\x01\x0b\x03\x01\x01\0",
+        Kind::Invalid,
+    );
+    check_typed_table(
+        b"\x01\x04\x01\x5e\x70\0\x06\x0d\x01\x64\0\0\x41\0\x41\0\xfb\x0a\0\0\x0b\
+          \x09\x04\x01\x05\x70\0",
+        Kind::Invalid,
+    );
+    check_typed_table(
+        b"\x01\x04\x01\x5e\x70\0\x06\x09\x01\x64\0\0\xfb\x08\0\0\x0b\
+          \x09\x04\x01\x05\x70\0",
+        Kind::Unsupported,
+    );
+}
+
+#[test]
+fn indirect_signature_and_indices() {
+    for op in [17, 19] {
+        for (args, ty, table) in [
+            (b"\x41\x01\x41\0".as_slice(), 3, 0),
+            (b"\x41\x01\x41\0".as_slice(), 0, 3),
+            (b"\x41\x01\x41\0".as_slice(), 0, 2),
+            (b"\x41\x01\x41\0".as_slice(), 0, 1),
+            (b"\x41\x01\x42\0".as_slice(), 0, 0),
+            (b"\x41\0".as_slice(), 0, 0),
+            (b"\x42\x01\x41\0".as_slice(), 0, 0),
+            (b"\x41\0".as_slice(), 2, 0),
+        ] {
+            let mut module = bytes(
+                b"\x01\x0f\x03\x60\x01\x7f\x01\x7f\x60\x01\x7e\x01\x7f\x60\0\x01\x7e\
+                \x03\x02\x01\0\x04\x0a\x03\x70\0\x04\x70\x04\x04\x6f\0\x01",
+            );
+            assert!(args.len() < 120);
+            let size = args.len() as u8 + 5;
+            module.extend_from_slice(&[10, size + 2, 1, size, 0]);
+            module.extend_from_slice(args);
+            module.extend_from_slice(&[op, ty, table, 11]);
+            assert!(Module::validate(&module).err().map(|e| e.kind) == Some(Kind::Invalid));
+        }
+    }
+}
+
+#[test]
+fn indirect_malformed_immediates() {
+    for op in [17, 19] {
+        for suffix in [
+            b"".as_slice(),
+            b"\x80".as_slice(),
+            b"\x80\x80\x80\x80\x10\x0b".as_slice(),
+            b"\0".as_slice(),
+            b"\0\x80".as_slice(),
+            b"\0\x80\x80\x80\x80\x10\x0b".as_slice(),
+        ] {
+            let mut module = function(b"\x04\x04\x01\x70\0\x01");
+            assert!(suffix.len() < 120);
+            let size = suffix.len() as u8 + 4;
+            module.extend_from_slice(&[10, size + 2, 1, size, 0, 65, 0, op]);
+            module.extend_from_slice(suffix);
+            assert!(Module::validate(&module).err().map(|e| e.kind) == Some(Kind::Malformed));
+        }
+    }
+}
+
+#[test]
+fn tail_call_checks_signature_and_index() {
+    for sections in [
+        b"\x01\x09\x02\x60\0\x01\x7f\x60\0\x01\x7e\x03\x03\x02\0\x01\
+          \x0a\x0b\x02\x04\0\x12\x01\x0b\x04\0\x42\0\x0b"
+        .as_slice(),
+        b"\x01\x06\x01\x60\x01\x7f\x01\x7f\x03\x02\x01\0\
+          \x0a\x08\x01\x06\0\x42\0\x12\0\x0b"
+        .as_slice(),
+        b"\x01\x06\x01\x60\x01\x7f\x01\x7f\x03\x02\x01\0\
+          \x0a\x06\x01\x04\0\x12\0\x0b"
+        .as_slice(),
+    ] {
+        assert!(Module::validate(&bytes(sections)).err().map(|e| e.kind) == Some(Kind::Invalid));
+    }
+    let unknown = function(b"\x0a\x06\x01\x04\0\x12\x01\x0b");
+    assert!(Module::validate(&unknown).err().map(|e| e.kind) == Some(Kind::Invalid));
+}
+
+#[test]
+fn tail_call_malformed_immediates() {
+    for body in [
+        b"\x0a\x04\x01\x02\0\x12".as_slice(),
+        b"\x0a\x05\x01\x03\0\x12\x80".as_slice(),
+        b"\x0a\x0a\x01\x08\0\x12\x80\x80\x80\x80\x10\x0b".as_slice(),
+        b"\x0a\x0b\x01\x09\0\x12\x80\x80\x80\x80\x80\0\x0b".as_slice(),
+    ] {
+        assert!(Module::validate(&function(body)).err().map(|e| e.kind) == Some(Kind::Malformed));
+    }
 }
 
 #[test]
@@ -278,4 +2550,517 @@ fn check_even_unexported_code() {
         30,
     );
     assert!(matches!(Module::validate(&function(b"\x0a\x06\x01\x04\0\0\x52\x0b")), Ok(_)));
+}
+
+#[test]
+fn text_literals() {
+    for input in [
+        b"(i32.load offset=0xffff_ffff_ffff_ffff align=0x8)".as_slice(),
+        b"(i8x16.extract_lane_s (@tag -1) 0xff)".as_slice(),
+        b"(i8x16.shuffle 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)".as_slice(),
+        b"(func i32.const 4_294_967_295 drop i32.const -0x8000_0000 drop)".as_slice(),
+        b"(func i64.const 18446744073709551615 drop i64.const -9223372036854775808 drop)".as_slice(),
+        b"(func (drop (i64.const +0x7fff_ffff_ffff_ffff)))".as_slice(),
+        b"(func i32.const(; (; nested ;) ;) (@meta (i32.const bad)) ;; skip\n+1 drop)".as_slice(),
+        b"(func f32.const -1_2.3_4E+0_1 drop f64.const +0xA_b.C_dp-1_0 drop)".as_slice(),
+        b"(f32.const 340282356779733661637539395458142568447)".as_slice(),
+        b"(f32.const 0x1.fffffefp127)".as_slice(),
+        b"(f64.const -0x1.fffffffffffff7fp1023)".as_slice(),
+        b"(v128.const f64x2 0e9999999999999999999999999 1e-9999999999999999999999999)".as_slice(),
+        b"(func f32.const -nan:0x7f_ffff drop f64.const nan:0xf_ffff_ffff_ffff drop)".as_slice(),
+        b"(func v128.const i8x16 -128 +127 255 0xff 0 1 2 3 4 5 6 7 8 9 10 11 drop)".as_slice(),
+        b"(func v128.const i16x8 65535 -32768 0 0 0 0 0 0 drop)".as_slice(),
+        b"(func v128.const i32x4 0 1 (; skip ;) -2 0xffff_ffff drop)".as_slice(),
+        b"(func v128.const (@tag) i64x2 0xffffffffffffffff (@lane) -1 drop)".as_slice(),
+        b"(func v128.const f32x4 +inf -nan 1. 0x1.p0 drop)".as_slice(),
+        b"(func v128.const f64x2 -inf +nan:0x1 drop)".as_slice(),
+    ] {
+        assert!(wasm::check_text_tokens(input).is_ok());
+    }
+
+    for input in [
+        b"(i32.const 4294967296)".as_slice(),
+        b"(i32.const +2147483648)".as_slice(),
+        b"(i32.const -0x8000_0001)".as_slice(),
+        b"(i64.const 18446744073709551616)".as_slice(),
+        b"(i64.const +0x8000000000000000)".as_slice(),
+        b"(i64.const -9223372036854775809)".as_slice(),
+        b"(i32.const (@meta 1) (; 0 ;))".as_slice(),
+        b"(i64.const ;; 123\n(@a) 0x_FF)".as_slice(),
+        b"(i32.const 1__2)".as_slice(),
+        b"(i64.const 1.0)".as_slice(),
+        b"(f32.const .5)".as_slice(),
+        b"(f32.const 340282356779733661637539395458142568448)".as_slice(),
+        b"(f32.const -0x1.ffffffp127)".as_slice(),
+        b"(f64.const 0x1.fffffffffffff8p1023)".as_slice(),
+        b"(v128.const f64x2 0 -1.8e308)".as_slice(),
+        b"(f32.const -1e9999999999999999999999999)".as_slice(),
+        b"(f64.const 1e+)".as_slice(),
+        b"(f32.const 0x1.pA)".as_slice(),
+        b"(f64.const 0x1._2p0)".as_slice(),
+        b"(f32.const -nan:0x0_0)".as_slice(),
+        b"(f32.const nan:0x800000)".as_slice(),
+        b"(f64.const +nan:0x10_0000_0000_0000)".as_slice(),
+        b"(v128.const i8x16 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 256)".as_slice(),
+        b"(v128.const i16x8 0 0 0 0 0 0 0 -32769)".as_slice(),
+        b"(v128.const i32x4 1 2 3)".as_slice(),
+        b"(v128.const i64x2 0 (@lane 1) 1_)".as_slice(),
+        b"(v128.const f32x4 0 0 0 nan:0x800000)".as_slice(),
+        b"(v128.const f64x2 0 nan:0x0)".as_slice(),
+        b"(v128.const i128x1 0)".as_slice(),
+        b"(i32.load align=0)".as_slice(),
+        b"(i32.load align=7)".as_slice(),
+        b"(i64.store offset=18446744073709551616)".as_slice(),
+        b"(i8x16.extract_lane_s -1)".as_slice(),
+        b"(i32x4.replace_lane 256)".as_slice(),
+        b"(i8x16.shuffle 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14)".as_slice(),
+    ] {
+        assert!(matches!(wasm::check_text_tokens(input), Err(e) if e.kind == Kind::Malformed));
+    }
+}
+
+const SEGMENT_PROVIDER: &[u8] = b"\0asm\x01\0\0\0\x04\x05\x01\x70\x01\x01\x02\x05\x04\x01\x01\x01\x02\
+    \x06\x06\x01\x7f\0\x41\0\x0b\x07\x0d\x03\x01t\x01\0\x01m\x02\0\x01g\x03\0";
+
+#[test]
+fn segment_bounds_elements_first() {
+    let Ok(provider) = Module::validate(SEGMENT_PROVIDER) else {
+        panic!()
+    };
+    let mut module = bytes(b"\x02\x10\x02\x01p\x01t\x01\x70\0\0\x01p\x01m\x02\0\0");
+    module.extend_from_slice(b"\x09\x0c\x02\x03\0\0\x04\x41\x01\x0b\x01\xd0\x70\x0b");
+    module.extend_from_slice(b"\x0b\x07\x01\0\x41\x7f\x0b\x01x");
+    assert!(matches!(wasm::check_segment_bounds(&module, "p", &provider, false), Ok(Some(wasm::Fault::ElementBounds(1)))));
+    assert!(matches!(wasm::check_segment_bounds(&module, "p", &provider, true), Err(e) if e.kind == Kind::Unsupported));
+}
+
+#[test]
+fn segment_bounds_data_growth() {
+    let Ok(provider) = Module::validate(SEGMENT_PROVIDER) else {
+        panic!()
+    };
+    let mut module = bytes(b"\x02\x08\x01\x01p\x01m\x02\0\0");
+    module.extend_from_slice(b"\x0b\x11\x02\0\x41\xff\xff\x03\x0b\x01x\0\x41\x80\x80\x04\x0b\x01y");
+    assert!(matches!(wasm::check_segment_bounds(&module, "p", &provider, false), Ok(Some(wasm::Fault::DataBounds(1)))));
+    assert!(matches!(wasm::check_segment_bounds(&module, "p", &provider, true), Err(e) if e.kind == Kind::Unsupported));
+    let beyond = bytes(b"\x02\x08\x01\x01p\x01m\x02\0\0\x0b\x09\x01\0\x41\x80\x80\x08\x0b\x01x");
+    assert!(matches!(wasm::check_segment_bounds(&beyond, "p", &provider, true), Ok(Some(wasm::Fault::DataBounds(0)))));
+}
+
+#[test]
+fn segment_bounds_aliased_and_defined_tables() {
+    let Ok(provider) = Module::validate(SEGMENT_PROVIDER) else {
+        panic!()
+    };
+    let tables = bytes(
+        b"\x02\x11\x02\x01p\x01t\x01\x70\0\0\x01p\x01t\x01\x70\0\0\x04\x04\x01\x70\0\0",
+    );
+    let mut fits = tables.as_slice().to_vec();
+    fits.extend_from_slice(b"\x09\x08\x01\x02\x01\x41\x01\x0b\0\0");
+    assert!(matches!(wasm::check_segment_bounds(&fits, "p", &provider, false), Ok(None)));
+    assert!(matches!(wasm::check_segment_bounds(&fits, "p", &provider, true), Ok(None)));
+    let mut beyond = tables.as_slice().to_vec();
+    beyond.extend_from_slice(b"\x09\x08\x01\x02\x01\x41\x03\x0b\0\0");
+    assert!(matches!(wasm::check_segment_bounds(&beyond, "p", &provider, true), Ok(Some(wasm::Fault::ElementBounds(0)))));
+    let mut local = tables;
+    local.extend_from_slice(b"\x09\x08\x01\x02\x02\x41\x01\x0b\0\0");
+    assert!(matches!(wasm::check_segment_bounds(&local, "p", &provider, true), Ok(Some(wasm::Fault::ElementBounds(0)))));
+}
+
+#[test]
+fn segment_bounds_errors() {
+    let Ok(provider) = Module::validate(SEGMENT_PROVIDER) else {
+        panic!()
+    };
+    let memory = bytes(b"\x02\x08\x01\x01p\x01m\x02\0\0");
+    let global = bytes(b"\x02\x08\x01\x01p\x01g\x03\x7f\0");
+    let start = bytes(
+        b"\x01\x04\x01\x60\0\0\x02\x08\x01\x01p\x01m\x02\0\0\x03\x02\x01\0\x08\x01\0\x0a\x04\x01\x02\0\x0b",
+    );
+    let invalid = bytes(b"\x02\x08\x01\x01p\x01m\x02\0\0\x0b\x07\x01\x02\x01\x41\0\x0b\0");
+    assert!(matches!(wasm::check_segment_bounds(&memory, "q", &provider, false), Err(e) if e.kind == Kind::Unsupported));
+    assert!(matches!(wasm::check_segment_bounds(&global, "p", &provider, false), Err(e) if e.kind == Kind::Unsupported));
+    assert!(matches!(wasm::check_segment_bounds(&start, "p", &provider, false), Err(e) if e.kind == Kind::Unsupported));
+    assert!(matches!(wasm::check_segment_bounds(&invalid, "p", &provider, false), Err(e) if e.kind == Kind::Invalid));
+}
+
+#[test]
+fn typed_import_immutable_global() {
+    let provider = bytes(
+        b"\x01\x04\x01\x60\0\0\x03\x02\x01\0\x06\x07\x01\x64\0\0\xd2\0\x0b\
+          \x07\x05\x01\x01g\x03\0\x09\x05\x01\x03\0\x01\0\x0a\x04\x01\x02\0\x0b",
+    );
+    let wide = bytes(b"\x02\x08\x01\x01p\x01g\x03\x70\0");
+    let nullable = bytes(b"\x01\x04\x01\x60\0\0\x02\x09\x01\x01p\x01g\x03\x63\0\0");
+    let unrelated = bytes(b"\x01\x05\x01\x60\x01\x7f\0\x02\x09\x01\x01p\x01g\x03\x63\0\0");
+    assert!(matches!(wasm::check_typed_imports(&wide, "p", &provider), Ok(wasm::ImportStatus::Compatible)));
+    assert!(matches!(wasm::check_typed_imports(&nullable, "p", &provider), Ok(wasm::ImportStatus::Compatible)));
+    assert!(matches!(wasm::check_typed_imports(&unrelated, "p", &provider), Ok(wasm::ImportStatus::Incompatible)));
+}
+
+#[test]
+fn typed_import_global_declared_type() {
+    let provider = bytes(
+        b"\x01\x04\x01\x60\0\0\x03\x02\x01\0\x06\x06\x01\x70\0\xd2\0\x0b\
+          \x07\x05\x01\x01g\x03\0\x09\x05\x01\x03\0\x01\0\x0a\x04\x01\x02\0\x0b",
+    );
+    let narrow = bytes(b"\x01\x04\x01\x60\0\0\x02\x09\x01\x01p\x01g\x03\x63\0\0");
+    assert!(matches!(wasm::check_typed_imports(&narrow, "p", &provider), Ok(wasm::ImportStatus::Incompatible)));
+}
+
+#[test]
+fn typed_import_mutable_global() {
+    let provider = bytes(
+        b"\x01\x04\x01\x60\0\0\x06\x07\x01\x63\0\x01\xd0\0\x0b\x07\x05\x01\x01g\x03\0",
+    );
+    let shifted = bytes(
+        b"\x01\x08\x02\x60\x01\x7f\0\x60\0\0\x02\x09\x01\x01p\x01g\x03\x63\x01\x01",
+    );
+    let wide = bytes(b"\x02\x08\x01\x01p\x01g\x03\x70\x01");
+    let immutable = bytes(b"\x01\x04\x01\x60\0\0\x02\x09\x01\x01p\x01g\x03\x63\0\0");
+    assert!(matches!(wasm::check_typed_imports(&shifted, "p", &provider), Ok(wasm::ImportStatus::Compatible)));
+    assert!(matches!(wasm::check_typed_imports(&wide, "p", &provider), Ok(wasm::ImportStatus::Incompatible)));
+    assert!(matches!(wasm::check_typed_imports(&immutable, "p", &provider), Ok(wasm::ImportStatus::Incompatible)));
+}
+
+#[test]
+fn typed_import_table_elements() {
+    let provider = bytes(b"\x01\x04\x01\x60\0\0\x04\x05\x01\x63\0\0\x01\x07\x05\x01\x01t\x01\0");
+    let shifted = bytes(
+        b"\x01\x08\x02\x60\x01\x7f\0\x60\0\0\x02\x0a\x01\x01p\x01t\x01\x63\x01\0\x01",
+    );
+    let wide = bytes(b"\x02\x09\x01\x01p\x01t\x01\x70\0\x01");
+    let unrelated = bytes(b"\x01\x05\x01\x60\x01\x7f\0\x02\x0a\x01\x01p\x01t\x01\x63\0\0\x01");
+    assert!(matches!(wasm::check_typed_imports(&shifted, "p", &provider), Ok(wasm::ImportStatus::Compatible)));
+    assert!(matches!(wasm::check_typed_imports(&wide, "p", &provider), Ok(wasm::ImportStatus::Incompatible)));
+    assert!(matches!(wasm::check_typed_imports(&unrelated, "p", &provider), Ok(wasm::ImportStatus::Incompatible)));
+}
+
+#[test]
+fn typed_import_recursive_tag() {
+    let provider = bytes(
+        b"\x01\x09\x01\x4e\x02\x60\0\0\x60\0\0\x0d\x03\x01\0\x01\x07\x05\x01\x01e\x04\0",
+    );
+    let shifted = bytes(
+        b"\x01\x0c\x02\x60\0\0\x4e\x02\x60\0\0\x60\0\0\x02\x08\x01\x01p\x01e\x04\0\x02",
+    );
+    let sibling = bytes(b"\x01\x09\x01\x4e\x02\x60\0\0\x60\0\0\x02\x08\x01\x01p\x01e\x04\0\0");
+    let singleton = bytes(b"\x01\x07\x02\x60\0\0\x60\0\0\x02\x08\x01\x01p\x01e\x04\0\x01");
+    assert!(matches!(wasm::check_typed_imports(&shifted, "p", &provider), Ok(wasm::ImportStatus::Compatible)));
+    assert!(matches!(wasm::check_typed_imports(&sibling, "p", &provider), Ok(wasm::ImportStatus::Incompatible)));
+    assert!(matches!(wasm::check_typed_imports(&singleton, "p", &provider), Ok(wasm::ImportStatus::Incompatible)));
+}
+
+#[test]
+fn typed_import_function_subtyping() {
+    let provider = bytes(
+        b"\x01\x0c\x02\x50\0\x60\0\0\x4f\x01\0\x60\0\0\x03\x02\x01\x01\
+          \x07\x05\x01\x01f\0\0\x0a\x04\x01\x02\0\x0b",
+    );
+    let parent = bytes(b"\x01\x06\x01\x50\0\x60\0\0\x02\x07\x01\x01p\x01f\0\0");
+    let unrelated = bytes(b"\x01\x04\x01\x60\0\0\x02\x07\x01\x01p\x01f\0\0");
+    assert!(matches!(wasm::check_typed_imports(&parent, "p", &provider), Ok(wasm::ImportStatus::Compatible)));
+    assert!(matches!(wasm::check_typed_imports(&unrelated, "p", &provider), Ok(wasm::ImportStatus::Incompatible)));
+}
+
+#[test]
+fn typed_import_function_supertype() {
+    let provider = bytes(
+        b"\x01\x06\x01\x50\0\x60\0\0\x03\x02\x01\0\x07\x05\x01\x01f\0\0\x0a\x04\x01\x02\0\x0b",
+    );
+    let child = bytes(b"\x01\x0c\x02\x50\0\x60\0\0\x4f\x01\0\x60\0\0\x02\x07\x01\x01p\x01f\0\x01");
+    assert!(matches!(wasm::check_typed_imports(&child, "p", &provider), Ok(wasm::ImportStatus::Incompatible)));
+}
+
+#[test]
+fn typed_import_tag_invariance() {
+    let provider = bytes(
+        b"\x01\x0c\x02\x50\0\x60\0\0\x4f\x01\0\x60\0\0\x0d\x03\x01\0\x01\x07\x05\x01\x01e\x04\0",
+    );
+    let parent = bytes(b"\x01\x06\x01\x50\0\x60\0\0\x02\x08\x01\x01p\x01e\x04\0\0");
+    assert!(matches!(wasm::check_typed_imports(&parent, "p", &provider), Ok(wasm::ImportStatus::Incompatible)));
+}
+
+#[test]
+fn typed_import_names() {
+    let provider = bytes(b"\x01\x04\x01\x60\0\0\x0d\x03\x01\0\0\x07\x05\x01\x01e\x04\0");
+    let shifted = bytes(b"\x01\x07\x02\x60\0\0\x60\0\0\x02\x08\x01\x01p\x01e\x04\0\x01");
+    let absent = bytes(b"\x01\x04\x01\x60\0\0\x02\x08\x01\x01p\x01x\x04\0\0");
+    assert!(matches!(wasm::check_typed_imports(&shifted, "p", &provider), Ok(wasm::ImportStatus::Compatible)));
+    assert!(matches!(wasm::check_typed_imports(&absent, "p", &provider), Ok(wasm::ImportStatus::Unknown)));
+    assert!(matches!(wasm::check_typed_imports(&shifted, "q", &provider), Err(e) if e.kind == Kind::Unsupported));
+}
+
+#[test]
+fn reexport_function_subtype() {
+    let provider = bytes(
+        b"\x01\x0c\x02\x50\0\x60\0\0\x4f\x01\0\x60\0\0\x03\x03\x02\0\x01\
+          \x07\x09\x02\x01b\0\x01\x01a\0\0\x0a\x07\x02\x02\0\x0b\x02\0\x0b",
+    );
+    let relay = bytes(
+        b"\x01\x09\x02\x60\0\0\x50\0\x60\0\0\x02\x0d\x02\x01p\x01b\0\x01\x01p\x01a\0\x01\
+          \x07\x09\x02\x01x\0\x01\x01y\0\0",
+    );
+    let child = bytes(b"\x01\x0c\x02\x50\0\x60\0\0\x4f\x01\0\x60\0\0\x02\x07\x01\x01r\x01y\0\x01");
+    let parent = bytes(b"\x01\x0c\x02\x50\0\x60\0\0\x4f\x01\0\x60\0\0\x02\x07\x01\x01r\x01x\0\x01");
+    let unrelated = bytes(b"\x01\x04\x01\x60\0\0\x02\x07\x01\x01r\x01y\0\0");
+    assert!(matches!(wasm::check_reexports(&child, "r", &relay, "p", &provider), Ok(wasm::ImportStatus::Compatible)));
+    assert!(matches!(wasm::check_reexports(&parent, "r", &relay, "p", &provider), Ok(wasm::ImportStatus::Incompatible)));
+    assert!(matches!(wasm::check_reexports(&unrelated, "r", &relay, "p", &provider), Ok(wasm::ImportStatus::Incompatible)));
+}
+
+#[test]
+fn reexport_global_precision() {
+    let provider = bytes(
+        b"\x01\x04\x01\x60\0\0\x03\x02\x01\0\x06\x0c\x02\x64\0\0\xd2\0\x0b\x70\0\xd2\0\x0b\
+          \x07\x09\x02\x01a\x03\0\x01b\x03\x01\x09\x05\x01\x03\0\x01\0\x0a\x04\x01\x02\0\x0b",
+    );
+    let relay = bytes(
+        b"\x02\x0f\x02\x01p\x01b\x03\x70\0\x01p\x01a\x03\x70\0\
+          \x07\x09\x02\x01x\x03\x01\x01y\x03\0",
+    );
+    let narrow = bytes(b"\x01\x08\x02\x60\x01\x7f\0\x60\0\0\x02\x09\x01\x01r\x01x\x03\x64\x01\0");
+    let wide = bytes(b"\x01\x04\x01\x60\0\0\x02\x09\x01\x01r\x01y\x03\x63\0\0");
+    let other = bytes(b"\x01\x05\x01\x60\x01\x7f\0\x02\x09\x01\x01r\x01x\x03\x63\0\0");
+    assert!(matches!(wasm::check_reexports(&narrow, "r", &relay, "p", &provider), Ok(wasm::ImportStatus::Compatible)));
+    assert!(matches!(wasm::check_reexports(&wide, "r", &relay, "p", &provider), Ok(wasm::ImportStatus::Incompatible)));
+    assert!(matches!(wasm::check_reexports(&other, "r", &relay, "p", &provider), Ok(wasm::ImportStatus::Incompatible)));
+}
+
+#[test]
+fn reexport_tag_identity() {
+    let provider = bytes(
+        b"\x01\x09\x01\x4e\x02\x60\0\0\x60\0\0\x0d\x03\x01\0\x01\x07\x05\x01\x01e\x04\0",
+    );
+    let relay = bytes(
+        b"\x01\x0c\x02\x60\0\0\x4e\x02\x60\0\0\x60\0\0\x02\x08\x01\x01p\x01e\x04\0\x02\
+          \x07\x05\x01\x01x\x04\0",
+    );
+    let same = bytes(b"\x01\x09\x01\x4e\x02\x60\0\0\x60\0\0\x02\x08\x01\x01r\x01x\x04\0\x01");
+    let sibling = bytes(b"\x01\x09\x01\x4e\x02\x60\0\0\x60\0\0\x02\x08\x01\x01r\x01x\x04\0\0");
+    let singleton = bytes(b"\x01\x04\x01\x60\0\0\x02\x08\x01\x01r\x01x\x04\0\0");
+    assert!(matches!(wasm::check_reexports(&same, "r", &relay, "p", &provider), Ok(wasm::ImportStatus::Compatible)));
+    assert!(matches!(wasm::check_reexports(&sibling, "r", &relay, "p", &provider), Ok(wasm::ImportStatus::Incompatible)));
+    assert!(matches!(wasm::check_reexports(&singleton, "r", &relay, "p", &provider), Ok(wasm::ImportStatus::Incompatible)));
+}
+
+#[test]
+fn reexport_table_limits() {
+    let provider = bytes(
+        b"\x01\x04\x01\x60\0\0\x04\x06\x01\x63\0\x01\x02\x04\x07\x05\x01\x01t\x01\0",
+    );
+    let relay = bytes(
+        b"\x01\x08\x02\x60\x01\x7f\0\x60\0\0\x02\x0a\x01\x01p\x01t\x01\x63\x01\0\x01\
+          \x07\x05\x01\x01x\x01\0",
+    );
+    let exact = bytes(b"\x01\x04\x01\x60\0\0\x02\x0b\x01\x01r\x01x\x01\x63\0\x01\x02\x04");
+    let minimum = bytes(b"\x01\x04\x01\x60\0\0\x02\x0a\x01\x01r\x01x\x01\x63\0\0\x03");
+    let maximum = bytes(b"\x01\x04\x01\x60\0\0\x02\x0b\x01\x01r\x01x\x01\x63\0\x01\x01\x03");
+    let wide = bytes(b"\x02\x09\x01\x01r\x01x\x01\x70\0\x01");
+    assert!(matches!(wasm::check_reexports(&exact, "r", &relay, "p", &provider), Ok(wasm::ImportStatus::Compatible)));
+    assert!(matches!(wasm::check_reexports(&minimum, "r", &relay, "p", &provider), Ok(wasm::ImportStatus::Incompatible)));
+    assert!(matches!(wasm::check_reexports(&maximum, "r", &relay, "p", &provider), Ok(wasm::ImportStatus::Incompatible)));
+    assert!(matches!(wasm::check_reexports(&wide, "r", &relay, "p", &provider), Ok(wasm::ImportStatus::Incompatible)));
+}
+
+#[test]
+fn reexport_kind_indices() {
+    let provider = bytes(
+        b"\x01\x04\x01\x60\0\0\x03\x02\x01\0\x04\x04\x01\x70\0\x01\x0d\x03\x01\0\0\
+          \x06\x06\x01\x70\x01\xd0\x70\x0b\x07\x11\x04\x01t\x01\0\x01f\0\0\x01g\x03\0\x01e\x04\0\
+          \x0a\x04\x01\x02\0\x0b",
+    );
+    let relay = bytes(
+        b"\x01\x04\x01\x60\0\0\x02\x1d\x04\x01p\x01e\x04\0\0\x01p\x01g\x03\x70\x01\
+          \x01p\x01f\0\0\x01p\x01t\x01\x70\0\x01\x07\x11\x04\x01a\0\0\x01b\x01\0\x01c\x04\0\x01d\x03\0",
+    );
+    let all = bytes(
+        b"\x01\x04\x01\x60\0\0\x02\x1d\x04\x01r\x01d\x03\x70\x01\x01r\x01b\x01\x70\0\x01\
+          \x01r\x01c\x04\0\0\x01r\x01a\0\0",
+    );
+    let wrong_kind = bytes(b"\x01\x04\x01\x60\0\0\x02\x07\x01\x01r\x01c\0\0");
+    let immutable = bytes(b"\x02\x08\x01\x01r\x01d\x03\x70\0");
+    assert!(matches!(wasm::check_reexports(&all, "r", &relay, "p", &provider), Ok(wasm::ImportStatus::Compatible)));
+    assert!(matches!(wasm::check_reexports(&wrong_kind, "r", &relay, "p", &provider), Ok(wasm::ImportStatus::Incompatible)));
+    assert!(matches!(wasm::check_reexports(&immutable, "r", &relay, "p", &provider), Ok(wasm::ImportStatus::Incompatible)));
+}
+
+#[test]
+fn reexport_first_mismatch() {
+    let provider = bytes(b"\x04\x04\x01\x70\0\x01\x07\x05\x01\x01t\x01\0");
+    let relay = bytes(b"\x02\x09\x01\x01p\x01t\x01\x70\0\x01\x07\x05\x01\x01x\x01\0");
+    let wrong_first = bytes(b"\x02\x11\x02\x01r\x01x\x01\x70\0\x02\x01r\x01t\x01\x70\0\x01");
+    let missing_first = bytes(b"\x02\x11\x02\x01r\x01t\x01\x70\0\x01\x01r\x01x\x01\x70\0\x02");
+    assert!(matches!(wasm::check_reexports(&wrong_first, "r", &relay, "p", &provider), Ok(wasm::ImportStatus::Incompatible)));
+    assert!(matches!(wasm::check_reexports(&missing_first, "r", &relay, "p", &provider), Ok(wasm::ImportStatus::Unknown)));
+}
+
+#[test]
+fn reexport_relay_errors() {
+    let provider = bytes(b"\x04\x04\x01\x70\0\x01\x07\x05\x01\x01t\x01\0");
+    let relay = bytes(b"\x02\x09\x01\x01p\x01t\x01\x70\0\x01\x07\x05\x01\x01x\x01\0");
+    let missing = bytes(b"\x02\x09\x01\x01p\x01z\x01\x70\0\x01\x07\x05\x01\x01x\x01\0");
+    let mismatch = bytes(b"\x02\x09\x01\x01p\x01t\x01\x70\0\x02\x07\x05\x01\x01x\x01\0");
+    let invalid = bytes(b"\x02\x09\x01\x01p\x01t\x01\x70\0\x01\x07\x05\x01\x01x\x01\x01");
+    let consumer = bytes(b"\x02\x09\x01\x01r\x01x\x01\x70\0\x01");
+    assert!(matches!(wasm::check_reexports(&consumer, "r", &relay, "p", &provider), Ok(wasm::ImportStatus::Compatible)));
+    assert!(matches!(wasm::check_reexports(&consumer, "q", &relay, "p", &provider), Err(e) if e.kind == Kind::Unsupported));
+    assert!(matches!(wasm::check_reexports(&consumer, "r", &relay, "q", &provider), Err(e) if e.kind == Kind::Unsupported));
+    assert!(matches!(wasm::check_reexports(&consumer, "r", &missing, "p", &provider), Err(e) if e.kind == Kind::Unsupported));
+    assert!(matches!(wasm::check_reexports(&consumer, "r", &mismatch, "p", &provider), Err(e) if e.kind == Kind::Unsupported));
+    assert!(matches!(wasm::check_reexports(&consumer, "r", &invalid, "p", &provider), Err(e) if e.kind == Kind::Invalid));
+}
+
+#[test]
+fn import_diagnostics() {
+    let mut source = bytes(b"\x01\x05\x01\x60\x01\x7f\0\x03\x02\x01\0");
+    source.extend_from_slice(b"\x04\x05\x01\x70\x01\x02\x04\x05\x04\x01\x01\x02\x04");
+    source.extend_from_slice(b"\x0d\x03\x01\0\0\x06\x06\x01\x7f\x01\x41\0\x0b");
+    source.extend_from_slice(b"\x07\x15\x05\x01f\0\0\x01t\x01\0\x01m\x02\0\x01g\x03\0\x01e\x04\0");
+    source.extend_from_slice(b"\x0a\x04\x01\x02\0\x0b");
+    let Ok(provider) = Module::validate(&source) else {
+        panic!()
+    };
+    let mut all = bytes(b"\x01\x08\x02\x60\0\0\x60\x01\x7f\0");
+    all.extend_from_slice(b"\x02\x26\x05\x01p\x01f\0\x01\x01p\x01t\x01\x70\x01\x01\x05");
+    all.extend_from_slice(b"\x01p\x01m\x02\x01\x01\x05\x01p\x01g\x03\x7f\x01\x01p\x01e\x04\0\x01");
+    assert!(matches!(wasm::check_imports(&all, "p", &provider), Ok(wasm::ImportStatus::Compatible)));
+    assert!(matches!(wasm::check_imports(&all, "q", &provider), Err(e) if e.kind == Kind::Unsupported));
+
+    let absent = bytes(b"\x02\x08\x01\x01p\x01x\x02\0\0");
+    assert!(matches!(wasm::check_imports(&absent, "p", &provider), Ok(wasm::ImportStatus::Unknown)));
+    let mut consumer = bytes(b"\x01\x04\x01\x60\0\0\x02\x08\x01\x01p\x01x\x02\0\0\x03\x02\x01\0");
+    assert!(matches!(wasm::check_imports(&consumer, "p", &provider), Err(e) if e.kind == Kind::Malformed));
+    consumer.extend_from_slice(b"\x0a\x04\x01\x02\0\x0b");
+    assert!(matches!(wasm::check_imports(&consumer, "p", &provider), Ok(wasm::ImportStatus::Unknown)));
+    let invalid_body = bytes(
+        b"\x01\x04\x01\x60\0\0\x02\x08\x01\x01p\x01x\x02\0\0\x03\x02\x01\0\x0a\x05\x01\x03\0\x1a\x0b",
+    );
+    assert!(matches!(wasm::check_imports(&invalid_body, "p", &provider), Err(e) if e.kind == Kind::Invalid));
+    for sections in [
+        b"\x02\x08\x01\x01p\x01g\x02\0\0".as_slice(),
+        b"\x02\x08\x01\x01p\x01g\x03\x7f\0".as_slice(),
+        b"\x02\x09\x01\x01p\x01m\x02\x01\x03\x04".as_slice(),
+        b"\x02\x0a\x01\x01p\x01t\x01\x70\x01\x01\x03".as_slice(),
+        b"\x01\x04\x01\x60\0\0\x02\x07\x01\x01p\x01f\0\0".as_slice(),
+        b"\x01\x04\x01\x60\0\0\x02\x08\x01\x01p\x01e\x04\0\0".as_slice(),
+    ] {
+        assert!(matches!(
+            wasm::check_imports(&bytes(sections), "p", &provider),
+            Ok(wasm::ImportStatus::Incompatible)
+        ));
+    }
+    let invalid = bytes(b"\x02\x0e\x02\x01p\x01x\x02\0\0\x01p\x01f\0\0");
+    let malformed = bytes(b"\x02\x0d\x02\x01p\x01g\x02\0\0\x01p\x01f\0");
+    assert!(matches!(wasm::check_imports(&invalid, "p", &provider), Err(e) if e.kind == Kind::Invalid));
+    assert!(matches!(wasm::check_imports(&malformed, "p", &provider), Err(e) if e.kind == Kind::Malformed));
+    assert!(matches!(wasm::check_imports(&all, "p", &provider), Ok(wasm::ImportStatus::Compatible)));
+
+    let memory = bytes(b"\x05\x03\x01\0\0\x07\x05\x01\x01g\x02\0");
+    let Ok(other) = Module::validate(&memory) else {
+        panic!()
+    };
+    let providers = [("q", &other), ("p", &provider)];
+    let both = bytes(b"\x02\x0f\x02\x01p\x01g\x03\x7f\x01\x01q\x01g\x02\0\0");
+    assert!(matches!(wasm::check_imports_from(&both, &providers), Ok(wasm::ImportStatus::Compatible)));
+    let ambiguous = [("p", &provider), ("q", &other), ("p", &other)];
+    assert!(matches!(wasm::check_imports_from(&both, &ambiguous), Err(e) if e.kind == Kind::Unsupported));
+    assert!(matches!(wasm::check_imports_from(&both, &[("p", &provider)]), Err(e) if e.kind == Kind::Unsupported));
+
+    let wrong = bytes(b"\x02\x0f\x02\x01p\x01g\x03\x7f\x01\x01q\x01g\x03\x7f\x01");
+    let unknown = bytes(b"\x02\x0f\x02\x01p\x01g\x03\x7f\x01\x01q\x01m\x02\0\0");
+    assert!(matches!(wasm::check_imports_from(&wrong, &providers), Ok(wasm::ImportStatus::Incompatible)));
+    assert!(matches!(wasm::check_imports_from(&unknown, &providers), Ok(wasm::ImportStatus::Unknown)));
+
+    let wrong_first = bytes(b"\x02\x0f\x02\x01p\x01g\x02\0\0\x01q\x01m\x03\x7f\x01");
+    let unknown_first = bytes(b"\x02\x0f\x02\x01q\x01m\x03\x7f\x01\x01p\x01g\x02\0\0");
+    assert!(matches!(wasm::check_imports_from(&wrong_first, &providers), Ok(wasm::ImportStatus::Incompatible)));
+    assert!(matches!(wasm::check_imports_from(&unknown_first, &providers), Ok(wasm::ImportStatus::Unknown)));
+}
+
+#[test]
+fn text_type_uses() {
+    for input in [
+        b"(type (struct (field $a i32)))(type (struct (field $a i32)))".as_slice(),
+        b"(type $s (struct))(func struct.get $s 4294967295 array.new_fixed 0 0)".as_slice(),
+        b"(func (try_table (catch 0 0) (catch_all 0)))".as_slice(),
+        b"(table 0 funcref)(elem (table 0) (offset (i32.const 0)) func)".as_slice(),
+        b"(import \"m\" \"f\" (func $x))(memory $x 1)(table $x 1 funcref)(export \"x\" (func $x))".as_slice(),
+        b"(table 1 funcref)(elem (i32.const 0))(elem $e declare func)".as_slice(),
+        b"(func v128.load8_lane 3 v128.store8_lane 1 2 v128.load16_lane $m offset=3 align=2 7)".as_slice(),
+        b"(func block $a end $\"\\61\" if $\"a\" else $a end $\"\\u{61}\")".as_slice(),
+        b"(type $x(func(param i32)))(func(type $\"\\78\")(param i32))".as_slice(),
+        b"(func block $a loop $a i32.const 1 if $b else $b end $b end end $a)".as_slice(),
+        b"(func(block $a (if (i32.const 0) (then loop $l end $l) (else (if (then))))))".as_slice(),
+        b"(func if $a (if (then) (else)) else end $a)".as_slice(),
+        b"(func (if (then block end) (else)))".as_slice(),
+        b"(func(param)(param i32 i64)(param $x f32)(result)(result f32)local.get $x)".as_slice(),
+        b"(type $t(func(param $a i32)(param i64)(result i64 i32)))(func(type $t)(param i32 i64)(result i64)(result i32)local.get 1 local.get 0)".as_slice(),
+        b"(type(func))(type $t(func(param i32)))(func(type 1)(param $x i32))".as_slice(),
+        b"(type $t(func))(type $u(func))(func(type $u))(func(type 0))".as_slice(),
+        b"(module(func $f(export \"f\")(type $t)(; (result i64) (; ;) ;)(param $x i32);; (type 0)\n(result i32)local.get $x)(type $t(func(param i32)(result i32))))".as_slice(),
+        b"(func $f(import \"m\" \"f\")(param i32 i64)(result f32 f64))".as_slice(),
+        b"(type $t(func(param i32)(result i32)))(func(result i32)i32.const 1(block $b(type $t)(param i32)(result i32)(loop(type 0))))".as_slice(),
+        b"(func(result i32)(if(result i32)(i32.const 0)(then(i32.const 1))(else(i32.const 2))))".as_slice(),
+        b"(table 1 funcref)(func(result i32)(call_indirect(param i32)(result i32)(i32.const 2)(i32.const 0)))".as_slice(),
+    ] {
+        assert!(wasm::check_module_tokens(input).is_ok());
+    }
+
+    for input in [
+        b"(type (struct (field $a i32) (field $\"\\61\" i64)))".as_slice(),
+        b"(type (struct))(func struct.get 0 4294967296)".as_slice(),
+        b"(type (array i64))(func array.new_fixed 0 4294967296)".as_slice(),
+        b"(func (try_table (catch_all)))".as_slice(),
+        b"(func (try_table (catch 0)))".as_slice(),
+        b"(func)(export \"a\" (func 0 0))".as_slice(),
+        b"(table 1 funcref)(elem (table 0) (offset (i32.const 0)))".as_slice(),
+        b"(import \"m\" \"f\" (func $f))(func $\"\\66\")".as_slice(),
+        b"(table $a (import \"m\" \"t\") 1 funcref)(table $a 0 funcref)".as_slice(),
+        b"(memory $a 0)(memory $a 1)".as_slice(),
+        b"(elem $e func)(elem $e declare func)".as_slice(),
+        b"(data $x \"\")(data $x \"\")".as_slice(),
+        b"(elem $e declare)".as_slice(),
+        b"(elem)".as_slice(),
+        b"(func v128.store8_lane 0 offset=1)".as_slice(),
+        b"(func v128.load32_lane $m 1 align=2)".as_slice(),
+        b"(func v128.store64_lane 256)".as_slice(),
+        b"(func(result i32)(param i32)unreachable)".as_slice(),
+        b"(func block $a end $b)".as_slice(),
+        b"(func block $a end $\"\\62\")".as_slice(),
+        b"(func(param $a i32)(local $\"\\61\" i32))".as_slice(),
+        b"(func block end $x)".as_slice(),
+        b"(func loop $outer block $inner end $outer end)".as_slice(),
+        b"(func if $a else $b end $a)".as_slice(),
+        b"(func if else else end)".as_slice(),
+        b"(func block else end)".as_slice(),
+        b"(func if (then) end)".as_slice(),
+        b"(func (if (then) (else) (else)))".as_slice(),
+        b"(func (if i32.const 1 (then)))".as_slice(),
+        b"(func (if (else)))".as_slice(),
+        b"(func (block end))".as_slice(),
+        b"(func loop)".as_slice(),
+        b"(type $t(func(param i32)))(func(param i32)(type $t))".as_slice(),
+        b"(type(func(result i32)))(func(result i32)(type 0)unreachable)".as_slice(),
+        b"(type(func))(func(type 0)(type 0))".as_slice(),
+        b"(type $t(func))(type $u(func))(func(type $t $u))".as_slice(),
+        b"(type $t(func))(type $t(func))".as_slice(),
+        b"(type(func(result i32)(param i32)))".as_slice(),
+        b"(func(param $x i32 i64))".as_slice(),
+        b"(func(param $x))".as_slice(),
+        b"(func(param $x i32)(param $x i64))".as_slice(),
+        b"(func(result $x i32)unreachable)".as_slice(),
+        b"(func(local i32)(param i32))".as_slice(),
+        b"(type $t(func(param i32)(result i32)))(func(type $t)(result i32)unreachable)".as_slice(),
+        b"(type(func))(type(func(param i64)))(func(type 1)(param i32))".as_slice(),
+        b"(type $t(func(param i32 i64)))(func(type $t)(param i64 i32))".as_slice(),
+        b"(type(func(result i32)))(func(type 0)(result i64)unreachable)".as_slice(),
+        b"(func(i32.const 0)(block(param $x i32)(drop)))".as_slice(),
+        b"(type $t(func))(func(loop(type $t)(result i32)(i32.const 0))drop)".as_slice(),
+        b"(func(i32.const 0)(if(result i32)(param i32)(i32.const 1)(then)(else))drop)".as_slice(),
+        b"(table 1 funcref)(func(call_indirect(param $x i32)(i32.const 1)(i32.const 0)))".as_slice(),
+        b"(type(func))(table 1 funcref)(func(call_indirect(type 0)(param i32)(i32.const 1)(i32.const 0)))".as_slice(),
+    ] {
+        assert!(matches!(wasm::check_module_tokens(input), Err(e) if e.kind == Kind::Malformed));
+    }
 }

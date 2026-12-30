@@ -14,12 +14,12 @@ from RattleLanguage.Syntax use
 from RattleLanguage.Target use Target as Platform, wasm_js
 from RattleLanguage.Value use Value
 from RattleMemory.Memory use Memory
-from RattleWasm.Binary use byte, continued, positive, terminal, terminal64
+from RattleWasm.Binary use byte, continued, continued64, positive, terminal, terminal64
 from RattleWasm.Execution use copies, declared, group, none-left, zeros
 from RattleWasm.Machine use
     Callee, Invocation, Store, by-end, callee, frame, here as exported, invocation, out, pages
 from RattleWasm.Module use
-    Decodes, Module, Valid, bounded-memory, code-content, code-entry, context-with, decoded,
+    Decodes, Module, Valid, bounded-memory, code-content, code-entry, context-counted, decoded,
     done as done-items, export-content, function, function-content, function-export, global-content,
     global-entry, i32-constant, index, item, known, memory, memory-content, memory-export,
     resolved-none, resolved-one, start, type-content, typed-none, typed-one, uncounted, value-type,
@@ -47,6 +47,7 @@ from native.Decide use ℕ_discrete
 from native.List use length
 from std.Bool use Bool, false, true
 from std.List use List, List-discrete, [], ◌++◌, ◌∷◌
+from std.Logic use inr
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -83,7 +84,9 @@ abbrev pub sum-module : Module
 sum-module = record {
   types = [ binary, binary ];
   functions = [ 0, 1, 0 ];
-  memory = some (record { minimum = 257; maximum = 8192 });
+  tables = [];
+  memory = some (record { minimum = 257; maximum = 8192; wide = false });
+  extra = [];
   globals = [ record { mutable = true; scalar = i32; value = 16777216 } ];
   exports = [
     record { name = [ 115, 117, 109 ]; target = function 2 },
@@ -91,13 +94,17 @@ sum-module = record {
   ];
   codes = [ record { locals = sum-locals; code = sum-code }, len-entry,
       record { locals = []; code = entry-code } ];
+  elements = [];
   segments = [];
+  declared = none;
+  tags = [];
+  initializer = none;
 }
 
 abbrev inside : Context
 inside =
-    context-with [ record { mutable = true; scalar = i32 } ] true [ binary, binary, binary ] binary
-      sum-locals
+    context-counted [ record { mutable = true; scalar = i32 } ] true false [] none [] []
+      [ [ 0 ], [ 3, 0 ], [] ] [] sum-module.types [ binary, binary, binary ] binary sum-locals
 
 overflow : {ls : Labels} {rest : List ℕ} → Expression inside ([] ∷ ls) 11 (0 ∷ 11 ∷ rest) [] [] rest
 overflow = then trap end
@@ -147,11 +154,11 @@ taken-typed = then (get (byte omega) refl) (
                                                             then (set (byte omega) refl) (
                                                             then (get (byte omega) refl) (
                                                             then
-                                                            (load-typed refl refl omega (
-                                                            aligned (byte omega) omega omega
-                                                            (terminal64 omega omega
-                                                            λ last. absurd omega)
-                                                            omega))
+                                                            (load-typed refl refl omega
+                                                            (aligned (byte omega) omega omega (
+                                                            terminal64 omega omega
+                                                            λ last. absurd omega))
+                                                            (inr omega))
                                                             (then (set (byte omega) refl) (
                                                             then (get (byte omega) refl) (
                                                             then (set (byte omega) refl) (
@@ -300,7 +307,7 @@ sum-emits ctx slice len =
                                   (loads tt
                                     (through-pointer (copied refl (one-get (byte omega) no-gets)))
                                     (aligned (byte omega) omega omega
-                                      (terminal64 omega omega λ last. absurd omega) omega)
+                                      (terminal64 omega omega λ last. absurd omega))
                                     (byte omega) refl omega
                                     (sets (casts (copied refl (one-get (byte omega) no-gets)))
                                       (byte omega) refl omega
@@ -380,9 +387,9 @@ sum-decodes =
               (byte omega) omega omega
               (memory-content (
                 bounded-memory (byte omega)
-                  (continued omega omega omega (terminal omega omega λ last. absurd omega))
-                  (continued omega omega omega (terminal omega omega λ last. absurd omega)) omega
-                  omega)))
+                  (continued64 omega omega omega (terminal64 omega omega λ last. absurd omega))
+                  (continued64 omega omega omega (terminal64 omega omega λ last. absurd omega))
+                  omega omega)))
             (byte omega) omega omega
             (global-content (
               vector (byte omega) (
@@ -413,9 +420,12 @@ pub sum-valid : Valid sum-module
 sum-valid = record {
   functions = [ binary, binary, binary ];
   resolved = resolved-one refl (resolved-one refl (resolved-one refl resolved-none));
-  bodies = typed-one sum-body (typed-one len-body (typed-one entry-body typed-none));
+  bodies = typed-one refl sum-body (typed-one refl len-body (typed-one refl entry-body typed-none));
   exported = refl;
   placed = refl;
+  element-bounds = λ _ _ _ _ h _. grind h;
+  starting = λ _ h. grind h;
+  counted = uncounted;
 }
 
 -- Whatever the MIR function returns for a slice, in a program that has `len`, calling the export

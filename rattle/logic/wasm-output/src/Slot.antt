@@ -17,7 +17,7 @@ from RattleLanguage.Target use Target as Platform, wasm_js
 from RattleLanguage.Types use array_of, scalar
 from RattleLanguage.Value use Value
 from RattleMemory.Memory use Memory
-from RattleWasm.Binary use byte, continued, more, positive, terminal, terminal64
+from RattleWasm.Binary use byte, continued64, more, positive, terminal64
 from RattleWasm.Execution use copies, declared, group, none-left, zeros
 from RattleWasm.Machine use Invocation, Store, callee, here as exported, invocation
 from RattleWasm.Module use
@@ -47,6 +47,7 @@ from native.Decide use ℕ_discrete
 from native.List use length
 from std.Bool use Bool, false, true
 from std.List use List, List-discrete, [], ◌++◌, ◌∷◌
+from std.Logic use inr
 from std.Option use Option, none, some
 from std.Path use refl, subst, ◌≡◌
 
@@ -68,18 +69,26 @@ abbrev pub slot-module : Module
 slot-module = record {
   types = [ unary ];
   functions = [ 0 ];
-  memory = some (record { minimum = 257; maximum = 8192 });
+  tables = [];
+  memory = some (record { minimum = 257; maximum = 8192; wide = false });
+  extra = [];
   globals = [ record { mutable = true; scalar = i32; value = 16777216 } ];
   exports = [
     record { name = name; target = function 0 },
     record { name = [ 109, 101, 109, 111, 114, 121 ]; target = memory },
   ];
   codes = [ record { locals = slot-locals; code = slot-code } ];
+  elements = [];
   segments = [];
+  declared = none;
+  tags = [];
+  initializer = none;
 }
 
 abbrev inside : Context
-inside = context-with [ record { mutable = true; scalar = i32 } ] true [ unary ] unary slot-locals
+inside =
+    record (context-with [ record { mutable = true; scalar = i32 } ] true [ unary ] unary
+      slot-locals) { refs = [ [ 0 ], [ 1, 0 ], [] ] }
 
 overflow : {ls : Labels} {rest : List ℕ} → Expression inside ([] ∷ ls) 11 (0 ∷ 11 ∷ rest) [] [] rest
 overflow = then trap end
@@ -118,7 +127,7 @@ slot-emits {sites} =
       omega
       (puts tt (through-pointer (copied refl (one-get (byte omega) no-gets)))
         (bytely (positive omega omega λ last. absurd omega) omega)
-        (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega)
+        (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
         (assigns (copied refl (one-get (byte omega) no-gets)) (byte omega) refl omega (
           sets
             (narrows {ls' = [ [ i32 ] ]} (copied refl (one-get (byte omega) no-gets))
@@ -127,10 +136,9 @@ slot-emits {sites} =
             (byte omega) refl omega
             (puts tt (through-pointer (copied refl (one-get (byte omega) no-gets)))
               (copied refl (one-get (byte omega) no-gets))
-              (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega)
+              (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
               (loads tt (through-pointer (copied refl (one-get (byte omega) no-gets)))
-                (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega)
-                  omega)
+                (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
                 (byte omega) refl omega
                 (sets (casts (copied refl (one-get (byte omega) no-gets))) (byte omega) refl omega
                   done))))))
@@ -153,17 +161,17 @@ pub wide-access : {sites : Sites}
         []
 wide-access =
     loads-wide tt half (copied refl (one-get (byte omega) no-gets))
-      (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega)
-      (byte omega) refl omega
+      (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega)) (byte omega)
+      refl omega
       (puts-wide tt half (copied refl (one-get (byte omega) no-gets))
         (copied refl (one-get (byte omega) no-gets))
-        (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega)
+        (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
         (loads-wide tt full (copied refl (one-get (byte omega) no-gets))
-          (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega)
+          (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
           (byte omega) refl omega
           (puts-wide tt full (copied refl (one-get (byte omega) no-gets))
             (copied refl (one-get (byte omega) no-gets))
-            (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega)
+            (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
             (returns (λ e. omega) (copied refl (one-get (byte omega) no-gets))))))
 
 abbrev field : Place
@@ -197,12 +205,12 @@ field-access {sites = sites} deep =
     store-at {path = field} {off = 12} {dest = copy 0} tt full store-number
       (last-word sites.1.1 deep) (immediate (copied refl (one-get (byte omega) no-gets)))
       (copied refl (one-get (byte omega) no-gets))
-      (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega)
+      (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
       (load-at {path = field} {off = 12} {source = copy 0} tt full numeric
         (last-word sites.1.1 deep)
         (added (copied refl (one-get (byte omega) no-gets))
           (positive omega omega λ last. absurd omega))
-        (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega) omega)
+        (aligned (byte omega) omega omega (terminal64 omega omega λ last. absurd omega))
         (byte omega) refl omega (returns (λ e. omega) (copied refl (one-get (byte omega) no-gets))))
 
 abbrev sections : List ℕ
@@ -235,9 +243,9 @@ slot-decodes =
               (byte omega) omega omega
               (memory-content (
                 bounded-memory (byte omega)
-                  (continued omega omega omega (terminal omega omega λ last. absurd omega))
-                  (continued omega omega omega (terminal omega omega λ last. absurd omega)) omega
-                  omega)))
+                  (continued64 omega omega omega (terminal64 omega omega λ last. absurd omega))
+                  (continued64 omega omega omega (terminal64 omega omega λ last. absurd omega))
+                  omega omega)))
             (byte omega) omega omega
             (global-content (
               vector (byte omega) (
@@ -272,9 +280,10 @@ slot-body = then (global-get (byte omega) refl) (
                       then (get (byte omega) refl) (
                         then (const (positive omega omega λ last. absurd omega)) (
                           then
-                            (store-typed refl refl omega (
-                              aligned (byte omega) omega omega
-                                (terminal64 omega omega λ last. absurd omega) omega))
+                            (store-typed refl refl omega
+                              (aligned (byte omega) omega omega
+                                (terminal64 omega omega λ last. absurd omega))
+                              (inr omega))
                             (then (get (byte omega) refl) (
                               then (set (byte omega) refl) (
                                 then (get (byte omega) refl) (
@@ -289,17 +298,17 @@ slot-body = then (global-get (byte omega) refl) (
                                             then (get (byte omega) refl) (
                                               then (get (byte omega) refl) (
                                                 then
-                                                  (store-typed refl refl omega (
-                                                    aligned (byte omega) omega omega
-                                                      (terminal64 omega omega λ last. absurd omega)
-                                                      omega))
+                                                  (store-typed refl refl omega
+                                                    (aligned (byte omega) omega omega
+                                                      (terminal64 omega omega λ last. absurd omega))
+                                                    (inr omega))
                                                   (then (get (byte omega) refl) (
                                                     then
-                                                      (load-typed refl refl omega (
-                                                        aligned (byte omega) omega omega
-                                                          (terminal64 omega omega
-                                                            λ last. absurd omega)
-                                                          omega))
+                                                      (load-typed refl refl omega
+                                                        (aligned (byte omega) omega omega (
+                                                          terminal64 omega omega
+                                                            λ last. absurd omega))
+                                                        (inr omega))
                                                       (then (set (byte omega) refl) (
                                                         then (get (byte omega) refl) (
                                                           then (set (byte omega) refl) (
@@ -319,9 +328,12 @@ pub slot-valid : Valid slot-module
 slot-valid = record {
   functions = [ unary ];
   resolved = resolved-one refl resolved-none;
-  bodies = typed-one slot-body typed-none;
+  bodies = typed-one refl slot-body typed-none;
   exported = refl;
   placed = refl;
+  element-bounds = λ _ _ _ _ h _. grind h;
+  starting = λ _ h. grind h;
+  counted = uncounted;
 }
 
 -- Whatever the MIR function returns for a number, calling the export with the number's word

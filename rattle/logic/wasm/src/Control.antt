@@ -1,15 +1,15 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
-from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.List use
-    drop, get_elem?, get_elem?-eq-get_or, get_or, length, length-drop, length-take_of_le, take,
-    take-append-drop, take-length, take-suc
+    drop, get_elem?, get_elem?-eq-get_or, get_or, length, length-append, length-drop,
+    length-take_of_le, take, take-append-drop, take-append_of_le, take-length, take-suc, take_left,
+    take_of_length-le
 from native.Nat use sub-zero
-from std.Bool use Bool, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use some, some-injective
-from std.Path use ap, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 mod _ {A : Type 0} where
   abbrev pub AtDepth : List A → ℕ → A → List A → Type 0
@@ -36,6 +36,61 @@ mod _ {A : Type 0} where
           sym (take-append-drop (length labels - depth) labels) ∙ ap (λ xs. xs ++ inner) keep),
         keep)
 
+  get_elem?-append-mid : (outer inner : List A) (target : A)
+      → get_elem? ((outer ++ [ target ]) ++ inner) (length outer) ≡ some target
+  get_elem?-append-mid [] inner target = refl
+  get_elem?-append-mid (x ∷ xs) inner target = get_elem?-append-mid xs inner target
+
+  pub AtDepth-fits : {labels : List A} {depth : ℕ} {target : A} {outer : List A}
+      → AtDepth labels depth target outer
+      → depth < length labels
+  AtDepth-fits {labels = labels} {depth = depth} {target = target} {outer = outer}
+        (inner, ilen, labels-is) =
+      omega only (ap length labels-is, length-append (outer ++ [ target ]) inner,
+        length-append outer [ target ], ilen)
+
+  pub AtDepth-outer : {labels : List A} {depth : ℕ} {target : A} {outer : List A}
+      → AtDepth labels depth target outer
+      → outer ≡ take (length labels - depth - 1) labels
+  AtDepth-outer {labels = labels} {depth = depth} {target = target} {outer = outer}
+        (inner, ilen, labels-is) =
+      let i-is : length labels - depth - 1 ≡ length outer = omega only (ap length labels-is,
+        length-append (outer ++ [ target ]) inner, length-append outer [ target ], ilen) in
+      let taken : take (length labels - depth - 1) labels
+          ≡ take (length outer) ((outer ++ [ target ]) ++ inner) =
+        rw i-is (ap (take (length outer)) labels-is) in
+      let lt : length outer ≤ length (outer ++ [ target ]) =
+        omega only (length-append outer [ target ]) in
+      let a : take (length outer) ((outer ++ [ target ]) ++ inner)
+          ≡ take (length outer) (outer ++ [ target ]) =
+        take-append_of_le (length outer) (outer ++ [ target ]) inner lt in
+      let b : take (length outer) (outer ++ [ target ]) ≡ outer = take_left outer [ target ] in
+      sym (taken ∙ a ∙ b)
+
+  pub AtDepth-target : {labels : List A} {depth : ℕ} {target : A} {outer : List A}
+      → AtDepth labels depth target outer
+      → get_elem? labels (length labels - depth - 1) ≡ some target
+  AtDepth-target {labels = labels} {depth = depth} {target = target} {outer = outer}
+        (inner, ilen, labels-is) =
+      let i-is : length labels - depth - 1 ≡ length outer = omega only (ap length labels-is,
+        length-append (outer ++ [ target ]) inner, length-append outer [ target ], ilen) in
+      let e : get_elem? ((outer ++ [ target ]) ++ inner) (length outer) ≡ some target =
+        get_elem?-append-mid outer inner target in
+      ap (λ l. get_elem? l (length labels - depth - 1)) labels-is
+      ∙ ap (λ k. get_elem? ((outer ++ [ target ]) ++ inner) k) i-is
+      ∙ e
+
+  pub AtDepth-unique : {labels : List A} {depth : ℕ} {target target' : A} {outer outer' : List A}
+      → AtDepth labels depth target outer
+      → AtDepth labels depth target' outer'
+      → (target ≡ target') × (outer ≡ outer')
+  AtDepth-unique {labels = labels} {depth = depth} {target = target} {target' = target'}
+        {outer = outer} {outer' = outer'} first second =
+      let outer-same : outer ≡ outer' = AtDepth-outer first ∙ sym (AtDepth-outer second) in
+      let target-same : target ≡ target' =
+        some-injective _ _ (sym (AtDepth-target first) ∙ AtDepth-target second) in
+      (target-same, outer-same)
+
   abbrev pub AtBase : List A → ℕ → List A → Type 0
   AtBase stack base prefix =
       (length prefix ≡ base) × ((temporaries : List A) × (stack ≡ prefix ++ temporaries))
@@ -44,6 +99,30 @@ mod _ {A : Type 0} where
       (stack : List A) (base : ℕ) → base ≤ length stack → AtBase stack base (take base stack)
   restore stack base fits =
       (length-take_of_le base stack fits, (drop base stack, sym (take-append-drop base stack)))
+
+  pub AtBase-prefix : {stack : List A} {base : ℕ} {prefix : List A}
+      → AtBase stack base prefix
+      → prefix ≡ take base stack
+  AtBase-prefix {stack = stack} {base = base} {prefix = prefix} (plen, (temps, stack-is)) =
+      let hle : base ≤ length prefix = omega only plen in
+      let hge : length prefix ≤ base = omega only plen in
+      let a : take base (prefix ++ temps) ≡ take base prefix =
+        take-append_of_le base prefix temps hle in
+      let b : take base prefix ≡ prefix = take_of_length-le prefix hge in
+      let c : take base stack ≡ take base (prefix ++ temps) = ap (take base) stack-is in
+      sym b ∙ sym a ∙ sym c
+
+  pub AtBase-unique : {stack : List A} {base : ℕ} {prefix prefix' : List A}
+      → AtBase stack base prefix
+      → AtBase stack base prefix'
+      → prefix ≡ prefix'
+  AtBase-unique first second = AtBase-prefix first ∙ sym (AtBase-prefix second)
+
+  pub get_elem?-some :
+      {l : List A} {i : ℕ} → i < length l → (value : A) × (get_elem? l i ≡ some value)
+  get_elem?-some {l = []} {i = i} h = absurd (omega only h)
+  get_elem?-some {l = x ∷ xs} {i = zero} h = (x, refl)
+  get_elem?-some {l = x ∷ xs} {i = suc i} h = get_elem?-some {l = xs} {i = i} (omega only h)
 
   pub top : (stack : List A) (value : A)
       → 0 < length stack
@@ -54,28 +133,71 @@ mod _ {A : Type 0} where
       sym (take-length stack) ∙ (rw (sub-zero (length stack)) at hit.1)
 
 abbrev pub BranchReady :
-    {L V : Type 0} → (ℕ → ℕ → Bool → L) → (ℕ → ℕ → L) → List L → List V → ℕ → Type 0
+    {L V : Type 0} → (ℕ → ℕ → ℕ → L) → (ℕ → ℕ → ℕ → L) → List L → List V → ℕ → Type 0
 BranchReady {L = L} exit repeat labels stack depth =
     (depth < length labels)
-    × ((outer : List L) (base entry : ℕ)
-        → AtDepth labels depth (repeat base entry) outer
-        → base ≤ length stack)
-    × ((outer : List L) (base after : ℕ) (keep : Bool)
+    × ((outer : List L) (base entry keep : ℕ)
+        → AtDepth labels depth (repeat base entry keep) outer
+        → base + keep ≤ length stack)
+    × ((outer : List L) (base after keep : ℕ)
         → AtDepth labels depth (exit base after keep) outer
-        → (base ≤ length stack) × (keep ≡ true → base < length stack))
+        → base + keep ≤ length stack)
 
-pub data Taken {L V : Type 0} (exit : ℕ → ℕ → Bool → L) (repeat : ℕ → ℕ → L) (labels : List L)
-    (stack : List V) (depth : ℕ) : List L → List V → ℕ → Type 0 where
-  restart : {outer : List L} {prefix : List V} {base entry : ℕ}
-      → AtDepth labels depth (repeat base entry) outer
-      → AtBase stack base prefix
-      → Taken exit repeat labels stack depth (outer ++ [ repeat base entry ]) prefix entry
-  leave : {outer : List L} {prefix : List V} {base after : ℕ}
-      → AtDepth labels depth (exit base after false) outer
-      → AtBase stack base prefix
-      → Taken exit repeat labels stack depth outer prefix after
-  deliver : {outer : List L} {prefix body : List V} {value : V} {base after : ℕ}
-      → AtDepth labels depth (exit base after true) outer
-      → stack ≡ body ++ [ value ]
-      → AtBase body base prefix
-      → Taken exit repeat labels stack depth outer (prefix ++ [ value ]) after
+pub data Taken {L V : Type 0} (exit repeat : ℕ → ℕ → ℕ → L) (labels : List L) (stack : List V)
+    (depth : ℕ) : List L → List V → ℕ → Type 0 where
+  restart : {outer : List L} {prefix temps values : List V} {base entry keep : ℕ}
+      → AtDepth labels depth (repeat base entry keep) outer
+      → stack ≡ prefix ++ temps ++ values
+      → length prefix ≡ base
+      → length values ≡ keep
+      → Taken exit repeat labels stack depth
+          (outer ++ [ repeat base entry keep ])
+          (prefix ++ values)
+          entry
+  leave : {outer : List L} {prefix temps values : List V} {base after keep : ℕ}
+      → AtDepth labels depth (exit base after keep) outer
+      → stack ≡ prefix ++ temps ++ values
+      → length prefix ≡ base
+      → length values ≡ keep
+      → Taken exit repeat labels stack depth outer (prefix ++ values) after
+
+pub branch-split : {V : Type 0} (stack : List V) (base keep : ℕ)
+    → base + keep ≤ length stack
+    → (temps : List V) × (stack ≡ take base (take (length stack - keep) stack)
+          ++ temps
+          ++ drop (length stack - keep) stack)
+      × (length (take base (take (length stack - keep) stack)) ≡ base)
+      × (length (drop (length stack - keep) stack) ≡ keep)
+branch-split stack base keep fits =
+    let start = length stack - keep in
+    let body = take start stack in
+    let values = drop start stack in
+    let size = length-take_of_le start stack omega in
+    let (plen, (temps, split)) = restore body base (omega only (size, fits)) in
+    (temps, sym (take-append-drop start stack) ∙ ap (λ xs. xs ++ values) split, plen,
+      omega only (length-drop start stack, fits))
+
+pub branch-restart :
+    {L V : Type 0} {exit repeat : ℕ → ℕ → ℕ → L} {labels : List L} {stack : List V} {depth : ℕ}
+    → BranchReady exit repeat labels stack depth
+    → (outer : List L) (base entry keep : ℕ) → AtDepth labels depth (repeat base entry keep) outer
+    → Taken exit repeat labels stack depth
+        (outer ++ [ repeat base entry keep ])
+        (take base (take (length stack - keep) stack) ++ drop (length stack - keep) stack)
+        entry
+branch-restart {stack = stack} ready outer base entry keep at =
+    let (temps, split, plen, vlen) =
+      branch-split stack base keep (ready.1 outer base entry keep at) in
+    restart {temps = temps} {base = base} {entry = entry} {keep = keep} at split plen vlen
+
+pub branch-leave :
+    {L V : Type 0} {exit repeat : ℕ → ℕ → ℕ → L} {labels : List L} {stack : List V} {depth : ℕ}
+    → BranchReady exit repeat labels stack depth
+    → (outer : List L) (base after keep : ℕ) → AtDepth labels depth (exit base after keep) outer
+    → Taken exit repeat labels stack depth outer
+        (take base (take (length stack - keep) stack) ++ drop (length stack - keep) stack)
+        after
+branch-leave {stack = stack} ready outer base after keep at =
+    let (temps, split, plen, vlen) =
+      branch-split stack base keep (ready.2 outer base after keep at) in
+    leave {temps = temps} {base = base} {after = after} {keep = keep} at split plen vlen

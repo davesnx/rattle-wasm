@@ -3,14 +3,38 @@
 
 from RattleGenerated.Prelude use ThisTarget
 mod Arity ⦃this_target : ThisTarget⦄ where
-from Rattle.wasm.crate.needs use validate-impl-Checker-arity-returns-goal
+from Rattle.wasm.crate.proofs.Decoding use ref-func-at
+from Rattle.wasm.specs use no-signature
+from RattleWasm.Typing use ref-func
+from native.List use get_or, length-map
+from Rattle.wasm.crate.needs use validate-impl-Checker-m-arity-returns-goal, validate-impl-Checker-m-float_arity-returns-goal, validate-impl-Checker-m-memory_width-returns-goal
 from Rattle.wasm.crate.proofs.Decoding use
-    call-step, const32-step, const64-step, copy-step, fill-step, get-map, get-step, global-get-step,
+    call-step, const32-step, const64-step, float32-step, float64-step, copy-step, sat-at, select-at, fill-step, get-map, get-step, global-get-step,
     global-set-step, grow-step, load-step, memory-present, plain-at, resolve-at, set-step,
         size-step,
-    store-step, tee-step
-from Rattle.wasm.specs use global-type, has-memory, scalar
+    store-step, tee-step, v128-at, vector-at, lane-at, shuffle-at, bitselect-at,
+    vload-at, vload-lane-at, vstore-at, relaxed-at, init-at, drop-data-at, null-at,
+    table-get-at, table-set-at, table-size-at, table-fill-at, table-copy-at, table-grow-at,
+    table-init-at, elem-drop-at, extra-load-step, extra-store-step, size-extra-at, grow-extra-at,
+    indexed-copy-at, extra-fill-at, extra-init-at
+from Prim.Native.Nat use suc, ℕ, ◌-◌
+from native.List use get_elem?
+from Rattle.wasm.specs use widths
+from Rattle.wasm.specs use limits-of, checker-context, global-type, scalar, signature, stacked, table-of
+from Rattle.wasm.crate.needs use validate-impl-Checker-m-indirect_inputs-returns-goal
 from RattleWasm.Numeric use
+    fceil as numeric-fceil, ffloor as numeric-ffloor, ftrunc as numeric-ftrunc, fnearest as numeric-fnearest, fsqrt as numeric-fsqrt, fadd as numeric-fadd, fsub as numeric-fsub, fmul as numeric-fmul, fdiv as numeric-fdiv, fmin as numeric-fmin, fmax as numeric-fmax,
+    deq as numeric-deq, dne as numeric-dne, dlt as numeric-dlt, dgt as numeric-dgt, dle as numeric-dle, dge as numeric-dge,
+    dabs as numeric-dabs, dneg as numeric-dneg, dceil as numeric-dceil, dfloor as numeric-dfloor, dtrunc as numeric-dtrunc, dnearest as numeric-dnearest, dsqrt as numeric-dsqrt,
+    to-f32-u32 as numeric-to-f32-u32, to-f32-s64 as numeric-to-f32-s64, to-f32-u64 as numeric-to-f32-u64, demote as numeric-demote, to-f64-s32 as numeric-to-f64-s32, to-f64-u32 as numeric-to-f64-u32, to-f64-s64 as numeric-to-f64-s64, to-f64-u64 as numeric-to-f64-u64, promote as numeric-promote,
+    as-double as numeric-as-double, double-bits as numeric-double-bits,
+    double-sign as numeric-double-sign, dadd as numeric-dadd, dsub as numeric-dsub, dmul as numeric-dmul, ddiv as numeric-ddiv, dmin as numeric-dmin, dmax as numeric-dmax,
+    fabs as numeric-fabs, fneg as numeric-fneg, as-float as numeric-as-float, copy-sign as numeric-copy-sign,
+    feq as numeric-feq, fne as numeric-fne, flt as numeric-flt, fgt as numeric-fgt, fle as numeric-fle, fge as numeric-fge,
+    divs32 as numeric-divs32, rems32 as numeric-rems32, divs64 as numeric-divs64, rems64 as numeric-rems64,
+    sar32 as numeric-sar32, rotl32 as numeric-rotl32, rotr32 as numeric-rotr32,
+    sar64 as numeric-sar64, rotl64 as numeric-rotl64, rotr64 as numeric-rotr64,
+    pop32 as numeric-pop32, pop64 as numeric-pop64, extend16 as numeric-extend16, extend8-wide as numeric-extend8-wide, extend16-wide as numeric-extend16-wide, extend32-wide as numeric-extend32-wide,
     add32 as numeric-add32, add64 as numeric-add64, and32 as numeric-and32, and64 as numeric-and64,
     clz32 as numeric-clz32, clz64 as numeric-clz64, convert as numeric-convert, ctz32 as
         numeric-ctz32,
@@ -19,7 +43,9 @@ from RattleWasm.Numeric use
         numeric-extend-s,
     extend-u as numeric-extend-u, extend8 as numeric-extend8, ge32 as numeric-ge32, ge64 as
         numeric-ge64,
-    gt64 as numeric-gt64, gtu32 as numeric-gtu32, le64 as numeric-le64, leu32 as numeric-leu32,
+    gt64 as numeric-gt64, gts32 as numeric-gts32, les32 as numeric-les32, ges32 as numeric-ges32,
+    lts64 as numeric-lts64, gts64 as numeric-gts64, les64 as numeric-les64, ges64 as numeric-ges64,
+    gtu32 as numeric-gtu32, le64 as numeric-le64, leu32 as numeric-leu32,
     lt32 as numeric-lt32, lt64 as numeric-lt64, lts32 as numeric-lts32, mul32 as numeric-mul32,
     mul64 as numeric-mul64, ne32 as numeric-ne32, ne64 as numeric-ne64, or32 as numeric-or32,
     or64 as numeric-or64, reinterpret as numeric-reinterpret, rem32 as numeric-rem32, rem64 as
@@ -27,15 +53,67 @@ from RattleWasm.Numeric use
     shl32 as numeric-shl32, shl64 as numeric-shl64, shr32 as numeric-shr32, shr64 as numeric-shr64,
     sub32 as numeric-sub32, sub64 as numeric-sub64, wrap as numeric-wrap, xor32 as numeric-xor32,
     xor64 as numeric-xor64
-from RattleWasm.Typing use binary-op, unary-op
+from RattleWasm.Numeric use trunc168, trunc169, trunc170, trunc171, trunc174, trunc175, trunc176, trunc177
+from RattleWasm.Typing use typed-select, truncate, binary-op, nop, truncate-sat, unary-op, vector-const, vector-op, vector-unary, lane-get, lane-put, vector-shuffle, vector-select
+from RattleWasm.Typing use relaxed-one, relaxed-two, relaxed-three
+from RattleWasm.Typing use size-extra, grow-extra, width-first, width-next, copy-indexed, fill-extra, init-extra
+from RattleWasm.Typing use vload, vload-lane, vstore, memory-init, data-drop, ref-null, table-get, table-set, table-size, table-fill, table-copy, table-grow, table-init, elem-drop
+from Rattle.wasm.types use Element, Limits, Select, I32, I64, F32, F64, V128, FuncRef, ExternRef, Saturate, Truncate
 from std.Bool use true
-from std.Path use refl, ◌≡◌
-from std.Logic use inl, inr
+from std.List use List, map, ◌++◌
+from RattleWasm.Module use Limits as ModelLimits
+from std.Option use some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+from std.Logic use inl, inr, ◌⊎◌
 
-pub validate-impl-Checker-arity-returns {𝓁} : validate-impl-Checker-arity-returns-goal {𝓁}
-validate-impl-Checker-arity-returns known =
+pub validate-impl-Checker-m-indirect_inputs-returns {𝓁} :
+    validate-impl-Checker-m-indirect_inputs-returns-goal {𝓁}
+validate-impl-Checker-m-indirect_inputs-returns known P holds =
+    let m = known.args.self.now.«module».now in
+    let f = known.in-Some.field-0.now in
+    let t = known.in-Some-get.field-0.now in
+    let typed = (rw (known.in-Some.is, known.deref.ensures.value) at
+        known.get-signature.ensures.value).1 in
+    let found = (rw (known.in-Some-get.is, known.deref-2.ensures.value) at
+        known.get-table.ensures.value).1 in
+    let first = (rw known.in_ok-pop_all.is at (known.pop_all.ensures.value P holds)).1 in
+    let selector = known.address_operand-selector.result.now in
+    let popped = (rw known.in_ok-pop_all-2.is at
+        (known.pop_all-2.ensures.value (λ s. P (stacked selector s)) first)).1 in
+    (t, get-map signature m.types known.args.type_index f typed,
+      get-map table-of m.tables known.args.table_index t found, grind_qf,
+      λ s junk instances adjust.
+        rw (known.address_operand-selector.ensures.value
+              (stacked known.as_slice-parameters.result.now (s ++ junk)),
+            known.as_slice-parameters.ensures.value)
+          at (popped s junk instances adjust))
+
+extra-width : (extra : List Limits) (i : ℕ) (l : Limits)
+    → get_elem? extra i ≡ some l → get_elem? (widths extra) i ≡ some l.wide
+extra-width extra i l found =
+    get-map {A = ModelLimits} (λ x. x.wide) (map limits-of extra) i (limits-of l)
+      (get-map limits-of extra i l found)
+
+pub validate-impl-Checker-m-memory_width-returns {𝓁} : validate-impl-Checker-m-memory_width-returns-goal {𝓁}
+validate-impl-Checker-m-memory_width-returns known =
     let checked = known.args.self.now.«module».now in
-    elim known.match-op.branch [
+    elim known.if-index-eq0.branch [
+      | inl way ↦
+          let has = memory-present checked.memory (grind_qf only (way)) in
+          rw (way.value-is, way.if-index-eq0.is, way.wide_memory.ensures.value) (width-first has)
+      | inr way ↦
+          let i = known.args.index in
+          let next : i ≡ suc (i - 1) = omega (way.if-index-eq0.is) in
+          let found = (rw way.in-Some.is at way.get-limits.ensures.value).1 in
+          let typed = extra-width checked.extra (i - 1) way.in-Some.field-0.now
+              (rw way.deref.ensures.value at found) in
+          rw (way.value-is, next) (width-next typed)
+    ]
+
+pub validate-impl-Checker-m-arity-returns {𝓁} : validate-impl-Checker-m-arity-returns-goal {𝓁}
+validate-impl-Checker-m-arity-returns known =
+    let checked = known.args.self.now.«module».now in
+    elim known.after-match-op.branch [
   | inl way ↦
         let (t, at-function,
             at-type) = rw way.in-Some.is at way.signature-signature.ensures.value in
@@ -79,71 +157,29 @@ validate-impl-Checker-arity-returns known =
         rw (way.value-is, way.one-in-GlobalSet.ensures.value) (λ here tail decoded s.
             global-set-step typed way.if-not-mutable.is (rw way.in-GlobalSet.is at decoded))
   | inr (inr (inr (inr (inr (inr (inl way)))))) ↦
-        let has : has-memory checked.memory ≡ true = elim known.not-then-is_none.branch [
-          | inl other ↦ memory-present _ (rw other.if-is_none.is at known.is_none.ensures.value)
-          | inr other ↦
-            elim other.matches!match-op.branch [
-              | inl guard ↦ absurd (grind (guard.value-is, other.matches!if.is))
-              | inr guard ↦ absurd (grind (rw way.in-Load.is at guard.matches!in_default.is))
-            ]
-        ] in
-        rw (way.value-is, way.one-in-Load.ensures.value) (λ here tail decoded s. load-step has (rw
-            way.in-Load.is at decoded))
+        let (has, bound) = way.invalid_address.ensures.value (grind_qf only (way)) in
+        rw (way.value-is, way.one-in-Load.ensures.value) (λ here tail decoded s.
+            rw (way.address.ensures.value s) (load-step has bound (rw way.in-Load.is at decoded)))
   | inr (inr (inr (inr (inr (inr (inr (inl way))))))) ↦
-        let has : has-memory checked.memory ≡ true = elim known.not-then-is_none.branch [
-          | inl other ↦ memory-present _ (rw other.if-is_none.is at known.is_none.ensures.value)
-          | inr other ↦
-            elim other.matches!match-op.branch [
-              | inl guard ↦ absurd (grind (guard.value-is, other.matches!if.is))
-              | inr guard ↦ absurd (grind (rw way.in-Store.is at guard.matches!in_default.is))
-            ]
-        ] in
-        rw (way.value-is, way.addressed.ensures.value) (λ here tail decoded s. store-step has (rw
-            way.in-Store.is at decoded))
+        let (has, bound) = way.invalid_address-in-Store.ensures.value (grind_qf only (way)) in
+        rw way.value-is (λ here tail decoded s.
+            rw (way.addressed.ensures.value s) (store-step has bound (rw way.in-Store.is at decoded)))
   | inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))) ↦
-        let has : has-memory checked.memory ≡ true = elim known.not-then-is_none.branch [
-          | inl other ↦ memory-present _ (rw other.if-is_none.is at known.is_none.ensures.value)
-          | inr other ↦
-            elim other.matches!match-op.branch [
-              | inl guard ↦ absurd (grind (guard.value-is, other.matches!if.is))
-              | inr guard ↦ absurd (grind (rw way.in-MemoryCopy.is at guard.matches!in_default.is))
-            ]
-        ] in
-        rw (way.value-is) (λ here tail decoded s. copy-step has (rw way.in-MemoryCopy.is at
-            decoded))
+        let has = memory-present checked.memory (grind_qf only (way)) in
+        rw way.value-is (λ here tail decoded s.
+            rw (way.copy_operands.ensures.value s) (copy-step has (rw way.in-MemoryCopy.is at decoded)))
   | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))) ↦
-        let has : has-memory checked.memory ≡ true = elim known.not-then-is_none.branch [
-          | inl other ↦ memory-present _ (rw other.if-is_none.is at known.is_none.ensures.value)
-          | inr other ↦
-            elim other.matches!match-op.branch [
-              | inl guard ↦ absurd (grind (guard.value-is, other.matches!if.is))
-              | inr guard ↦ absurd (grind (rw way.in-MemoryFill.is at guard.matches!in_default.is))
-            ]
-        ] in
-        rw (way.value-is) (λ here tail decoded s. fill-step has (rw way.in-MemoryFill.is at
-            decoded))
+        let has = memory-present checked.memory (grind_qf only (way)) in
+        rw way.value-is (λ here tail decoded s.
+            rw (way.fill_operands.ensures.value s) (fill-step has (rw way.in-MemoryFill.is at decoded)))
   | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))) ↦
-        let has : has-memory checked.memory ≡ true = elim known.not-then-is_none.branch [
-          | inl other ↦ memory-present _ (rw other.if-is_none.is at known.is_none.ensures.value)
-          | inr other ↦
-            elim other.matches!match-op.branch [
-              | inl guard ↦ absurd (grind (guard.value-is, other.matches!if.is))
-              | inr guard ↦ absurd (grind (rw way.in-MemoryGrow.is at guard.matches!in_default.is))
-            ]
-        ] in
-        rw (way.value-is) (λ here tail decoded s. grow-step has (rw way.in-MemoryGrow.is at
-            decoded))
+        let has = memory-present checked.memory (grind_qf only (way)) in
+        rw way.value-is (λ here tail decoded s.
+            rw (way.address-types.ensures.value s) (grow-step has (rw way.in-MemoryGrow.is at decoded)))
   | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))) ↦
-        let has : has-memory checked.memory ≡ true = elim known.not-then-is_none.branch [
-          | inl other ↦ memory-present _ (rw other.if-is_none.is at known.is_none.ensures.value)
-          | inr other ↦
-            elim other.matches!match-op.branch [
-              | inl guard ↦ absurd (grind (guard.value-is, other.matches!if.is))
-              | inr guard ↦ absurd (grind (rw way.in-MemorySize.is at guard.matches!in_default.is))
-            ]
-        ] in
-        rw (way.value-is) (λ here tail decoded s. size-step has (rw way.in-MemorySize.is at
-            decoded))
+        let has = memory-present checked.memory (grind_qf only (way)) in
+        rw way.value-is (λ here tail decoded s.
+            rw (way.address-in-MemorySize.ensures.value s) (size-step has (rw way.in-MemorySize.is at decoded)))
   | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))))) ↦
         rw way.value-is (λ here tail decoded s. const32-step (rw way.in-I32Const.is at decoded))
   | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))))) ↦
@@ -374,5 +410,459 @@ validate-impl-Checker-arity-returns known =
       (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr
           (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr
               (inr (inr (inr
-                  way)))))))))))))))))))))))))))))))))))))))))))))))))))))))))) ↦ rw way.value-is tt
+                  last)))))))))))))))))))))))))))))))))))))))))))))))))))))))))) ↦ elim last [
+      | inl way ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-Nop.is at decoded) refl) nop)
+      | inr (inl way) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-I32GtS.is at decoded) refl) (binary-op numeric-gts32))
+      | inr (inr (inl way)) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-I32LeS.is at decoded) refl) (binary-op numeric-les32))
+      | inr (inr (inr (inl way))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-I32GeS.is at decoded) refl) (binary-op numeric-ges32))
+      | inr (inr (inr (inr (inl way)))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-I64LtS.is at decoded) refl) (binary-op numeric-lts64))
+      | inr (inr (inr (inr (inr (inl way))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-I64GtS.is at decoded) refl) (binary-op numeric-gts64))
+      | inr (inr (inr (inr (inr (inr (inl way)))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-I64LeS.is at decoded) refl) (binary-op numeric-les64))
+      | inr (inr (inr (inr (inr (inr (inr (inl way))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-I64GeS.is at decoded) refl) (binary-op numeric-ges64))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-I32Popcnt.is at decoded) refl) (unary-op numeric-pop32))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-I64Popcnt.is at decoded) refl) (unary-op numeric-pop64))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-I32Extend16S.is at decoded) refl) (unary-op numeric-extend16))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-I64Extend8S.is at decoded) refl) (unary-op numeric-extend8-wide))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-I64Extend16S.is at decoded) refl) (unary-op numeric-extend16-wide))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-I64Extend32S.is at decoded) refl) (unary-op numeric-extend32-wide))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-I32ShrS.is at decoded) refl) (binary-op numeric-sar32))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-I32Rotl.is at decoded) refl) (binary-op numeric-rotl32))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-I32Rotr.is at decoded) refl) (binary-op numeric-rotr32))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-I64ShrS.is at decoded) refl) (binary-op numeric-sar64))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-I64Rotl.is at decoded) refl) (binary-op numeric-rotl64))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-I64Rotr.is at decoded) refl) (binary-op numeric-rotr64))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-I32DivS.is at decoded) refl) (binary-op numeric-divs32))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-I32RemS.is at decoded) refl) (binary-op numeric-rems32))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))))))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-I64DivS.is at decoded) refl) (binary-op numeric-divs64))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))))))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-I64RemS.is at decoded) refl) (binary-op numeric-rems64))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (rest)))))))))))))))))))))))) ↦ elim rest [
+        | inl way ↦ rw way.value-is (λ here tail decoded s.
+            let (_, _, _, h, u, v, w) = init-at (rw way.in-MemoryInit.is at decoded) in
+            let has = memory-present checked.memory (grind_qf only (way)) in
+            rw (h, way.init_operands.ensures.value s, way.wide_memory.ensures.value)
+              (memory-init {s = s} has u v w way.in-Some-declared.is (grind_qf only (way))))
+        | inr (inl way) ↦ rw way.value-is (λ here tail decoded s.
+            let (_, _, h, u, v) = drop-data-at (rw way.in-DataDrop.is at decoded) in
+            rw h (data-drop {s = s} u v way.in-Some-declared-2.is (grind_qf only (way))))
+        | inr (inr (inl way)) ↦ rw (way.value-is, way.one-in-RefNull.ensures.value) (λ here tail decoded s.
+            let (_, h, valid) = null-at (rw way.in-RefNull.is at decoded) in
+            rw h (ref-null {s = s} valid))
+        | inr (inr (inr (inl way))) ↦
+            let found = (rw way.in-Some-get-6.is at way.get-table.ensures.value).1 in
+            let typed = get-map table-of checked.tables way.in-TableGet.field-0
+                way.in-Some-get-6.field-0.now (rw way.deref-in-TableGet.ensures.value at found) in
+            rw (way.value-is, way.one-in-TableGet.ensures.value) (λ here tail decoded s.
+              let (_, h, u) = table-get-at (rw way.in-TableGet.is at decoded) in
+              rw (h, way.address_operand.ensures.value s, way.table_element.ensures.value)
+                (table-get {s = s} u typed))
+        | inr (inr (inr (inr (inl way)))) ↦
+            let found = (rw way.in-Some-get-7.is at way.get-table-in-TableSet.ensures.value).1 in
+            let typed = get-map table-of checked.tables way.in-TableSet.field-0
+                way.in-Some-get-7.field-0.now (rw way.deref-in-TableSet.ensures.value at found) in
+            rw way.value-is (λ here tail decoded s.
+              let (_, h, u) = table-set-at (rw way.in-TableSet.is at decoded) in
+              rw (h, way.store_operands.ensures.value s, way.table_element-in-TableSet.ensures.value)
+                (table-set {s = s} u typed))
+        | inr (inr (inr (inr (inr (inl way))))) ↦
+            let found = (rw way.in-Some-get-8.is at way.get-table-in-TableSize.ensures.value).1 in
+            let typed = get-map table-of checked.tables way.in-TableSize.field-0
+                way.in-Some-get-8.field-0.now (rw way.deref-in-TableSize.ensures.value at found) in
+            rw way.value-is (λ here tail decoded s.
+              let (_, _, h, u, v) = table-size-at (rw way.in-TableSize.is at decoded) in
+              rw (h, way.address_operand-in-TableSize.ensures.value s) (table-size {s = s} u v typed))
+        | inr (inr (inr (inr (inr (inr (inl way)))))) ↦
+            let found = (rw way.in-Some-get-9.is at way.get-table-in-TableFill.ensures.value).1 in
+            let typed = get-map table-of checked.tables way.in-TableFill.field-0
+                way.in-Some-get-9.field-0.now (rw way.deref-in-TableFill.ensures.value at found) in
+            rw way.value-is (λ here tail decoded s.
+              let (_, _, h, u, v) = table-fill-at (rw way.in-TableFill.is at decoded) in
+              rw (h, way.table_fill_operands.ensures.value s) (table-fill {s = s} u v typed))
+        | inr (inr (inr (inr (inr (inr (inr (inl way))))))) ↦
+            let dst = (rw way.in-Some-get-10.is at way.get-destination.ensures.value).1 in
+            let src = (rw way.in-Some-get-11.is at way.get-source.ensures.value).1 in
+            let dt = get-map table-of checked.tables way.in-TableCopy.field-0
+                way.in-Some-get-10.field-0.now (rw way.deref-in-TableCopy.ensures.value at dst) in
+            let st = get-map table-of checked.tables way.in-TableCopy.field-1
+                way.in-Some-get-11.field-0.now (rw way.deref-in-TableCopy-2.ensures.value at src) in
+            rw way.value-is (λ here tail decoded s.
+              let (_, _, _, h, u, v, w) = table-copy-at (rw way.in-TableCopy.is at decoded) in
+              rw (h, way.table_copy_operands.ensures.value s)
+                (table-copy {s = s} u v w dt st (grind_qf only (way))))
+        | inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))) ↦
+            let found = (rw way.in-Some-get-12.is at way.get-table-in-TableGrow.ensures.value).1 in
+            let typed = get-map table-of checked.tables way.in-TableGrow.field-0
+                way.in-Some-get-12.field-0.now (rw way.deref-in-TableGrow.ensures.value at found) in
+            rw way.value-is (λ here tail decoded s.
+              let (_, _, h, u, v) = table-grow-at (rw way.in-TableGrow.is at decoded) in
+              rw (h, way.table_grow_operands.ensures.value s, way.address_operand-in-TableGrow.ensures.value s)
+                (table-grow {s = s} u v typed))
+        | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))) ↦
+            let dst = (rw way.in-Some-get-13.is at way.get-table-in-TableInit.ensures.value).1 in
+            let src = (rw way.in-Some-get-14.is at way.get-segment.ensures.value).1 in
+            let typed = get-map table-of checked.tables way.in-TableInit.field-1
+                way.in-Some-get-13.field-0.now (rw way.deref-in-TableInit.ensures.value at dst) in
+            let segment = get-map {A = Element} (λ e. e.external) checked.elements way.in-TableInit.field-0
+                way.in-Some-get-14.field-0.now (rw way.deref-in-TableInit-2.ensures.value at src) in
+            let same : way.in-Some-get-14.field-0.now.external ≡ way.in-Some-get-13.field-0.now.external =
+                grind_qf only (way) in
+            rw way.value-is (λ here tail decoded s.
+              let (_, _, _, h, u, v, w) = table-init-at (rw way.in-TableInit.is at decoded) in
+              rw (h, way.init_operands-in-TableInit.ensures.value s)
+                (table-init {s = s} u v w typed (rw same at segment)))
+        | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))) ↦
+            let src = (rw way.in-Some-get-15.is at way.get-segment-in-ElemDrop.ensures.value).1 in
+            let segment = get-map {A = Element} (λ e. e.external) checked.elements way.in-ElemDrop.field-0
+                way.in-Some-get-15.field-0.now (rw way.deref-in-ElemDrop.ensures.value at src) in
+            rw way.value-is (λ here tail decoded s.
+              let (_, _, h, u, v) = elem-drop-at (rw way.in-ElemDrop.is at decoded) in
+              rw h (elem-drop {s = s} u v segment))
+        | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+            let same : known.args.op ≡ Select (some FuncRef) = grind_qf only (way) in
+            let (_, _, h, u, encoded) = select-at (rw same at decoded) in
+            rw h (typed-select {s = s} u encoded))
+        | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+            let same : known.args.op ≡ Select (some ExternRef) = grind_qf only (way) in
+            let (_, _, h, u, encoded) = select-at (rw same at decoded) in
+            rw h (typed-select {s = s} u encoded))
+        | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr more)))))))))))) ↦ elim more [
+          | inl way ↦
+              let found = (rw way.in-Some-get-16.is at way.get-limits.ensures.value).1 in
+              let lim = get-map limits-of checked.extra way.in-ExtraLoad.memory way.in-Some-get-16.field-0.now (rw way.deref-in-ExtraLoad.ensures.value at found) in
+              let typed = get-map {A = ModelLimits} (λ l. l.wide) (map limits-of checked.extra) way.in-ExtraLoad.memory
+                  (limits-of way.in-Some-get-16.field-0.now) lim in
+              let (_, bound) = way.invalid_address-in-ExtraLoad.ensures.value (grind_qf only (way)) in
+              rw (way.value-is, way.one-in-ExtraLoad.ensures.value) (λ here tail decoded s.
+                rw (way.address_operand-in-ExtraLoad.ensures.value s)
+                  (extra-load-step typed bound (rw way.in-ExtraLoad.is at decoded)))
+          | inr (inl way) ↦
+              let found = (rw way.in-Some-get-17.is at way.get-limits-in-ExtraStore.ensures.value).1 in
+              let lim = get-map limits-of checked.extra way.in-ExtraStore.memory way.in-Some-get-17.field-0.now (rw way.deref-in-ExtraStore.ensures.value at found) in
+              let typed = get-map {A = ModelLimits} (λ l. l.wide) (map limits-of checked.extra) way.in-ExtraStore.memory
+                  (limits-of way.in-Some-get-17.field-0.now) lim in
+              let (_, bound) = way.invalid_address-in-ExtraStore.ensures.value (grind_qf only (way)) in
+              rw way.value-is (λ here tail decoded s.
+                rw (way.store_operands-in-ExtraStore.ensures.value s)
+                  (extra-store-step typed bound (rw way.in-ExtraStore.is at decoded)))
+          | inr (inr (inl way)) ↦
+              let found = (rw way.in-Some-get-18.is at way.get-limits-in-ExtraSize.ensures.value).1 in
+              let lim = get-map limits-of checked.extra way.in-ExtraSize.field-0 way.in-Some-get-18.field-0.now (rw way.deref-in-ExtraSize.ensures.value at found) in
+              let typed = get-map {A = ModelLimits} (λ l. l.wide) (map limits-of checked.extra) way.in-ExtraSize.field-0
+                  (limits-of way.in-Some-get-18.field-0.now) lim in
+              rw way.value-is (λ here tail decoded s.
+                let (_, h, u) = size-extra-at (rw way.in-ExtraSize.is at decoded) in
+                rw (h, way.address_operand-in-ExtraSize.ensures.value s) (size-extra {s = s} u typed))
+          | inr (inr (inr (inl way))) ↦
+              let found = (rw way.in-Some-get-19.is at way.get-limits-in-ExtraGrow.ensures.value).1 in
+              let lim = get-map limits-of checked.extra way.in-ExtraGrow.field-0 way.in-Some-get-19.field-0.now (rw way.deref-in-ExtraGrow.ensures.value at found) in
+              let typed = get-map {A = ModelLimits} (λ l. l.wide) (map limits-of checked.extra) way.in-ExtraGrow.field-0
+                  (limits-of way.in-Some-get-19.field-0.now) lim in
+              rw way.value-is (λ here tail decoded s.
+                let (_, h, u) = grow-extra-at (rw way.in-ExtraGrow.is at decoded) in
+                rw (h, way.address_operand-pages.ensures.value s) (grow-extra {s = s} u typed))
+          | inr (inr (inr (inr (inl way)))) ↦
+              let dst = rw way.in-Some-memory_width.is at way.memory_width-dw.ensures.value in
+              let src = rw way.in-Some-memory_width-2.is at way.memory_width-sw.ensures.value in
+              rw way.value-is (λ here tail decoded s.
+                let (_, _, _, h, u, v, w, _) = indexed-copy-at (rw way.in-IndexedCopy.is at decoded) in
+                rw (h, way.table_copy_operands-in-IndexedCopy.ensures.value s)
+                  (copy-indexed {s = s} u v w dst src))
+          | inr (inr (inr (inr (inr (inl way))))) ↦
+              let found = (rw way.in-Some-get-20.is at way.get-limits-in-ExtraFill.ensures.value).1 in
+              let typed = extra-width checked.extra way.in-ExtraFill.field-0 way.in-Some-get-20.field-0.now
+                  (rw way.deref-in-ExtraFill.ensures.value at found) in
+              rw way.value-is (λ here tail decoded s.
+                let (_, _, h, u, v) = extra-fill-at (rw way.in-ExtraFill.is at decoded) in
+                rw (h, way.fill_operands-in-ExtraFill.ensures.value s) (fill-extra {s = s} u v typed))
+          | inr (inr (inr (inr (inr (inr (inl way)))))) ↦
+              let found = (rw way.in-Some-get-21.is at way.get-limits-in-ExtraInit.ensures.value).1 in
+              let typed = extra-width checked.extra way.in-ExtraInit.field-1 way.in-Some-get-21.field-0.now
+                  (rw way.deref-in-ExtraInit.ensures.value at found) in
+              rw way.value-is (λ here tail decoded s.
+                let (_, _, _, h, u, v, w) = extra-init-at (rw way.in-ExtraInit.is at decoded) in
+                rw (h, way.init_operands-in-ExtraInit.ensures.value s)
+                  (init-extra {s = s} u v w typed way.in-Some-declared-3.is (grind_qf only (way))))
+          | inr (inr (inr (inr (inr (inr (inr (inl way))))))) ↦
+              rw way.value-is (λ here tail decoded s.
+                let (_, h, u) = ref-func-at (rw way.in-RefFunc.is at decoded) in
+                rw h (ref-func {s = s} u
+                  (grind_qf only (way, length-map checked.functions
+                    (λ t. get_or (map signature checked.types) t no-signature)))
+                  (way.declared_function.ensures.value way.if-not-declared_function.is)))
+          | inr (inr (inr (inr (inr (inr (inr (inr way))))))) ↦ rw way.value-is way.float_arity.ensures.value
+        ]
+      ]
     ]
+    ]
+
+pub validate-impl-Checker-m-float_arity-returns {𝓁} : validate-impl-Checker-m-float_arity-returns-goal {𝓁}
+validate-impl-Checker-m-float_arity-returns known =
+    elim known.after-match-op.branch [
+      | inl way ↦ rw way.value-is (λ here tail decoded s.
+          float32-step (rw way.in-F32Const.is at decoded))
+      | inr (inl way) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32Eq.is at decoded) refl) (binary-op numeric-feq))
+      | inr (inr (inl way)) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32Ne.is at decoded) refl) (binary-op numeric-fne))
+      | inr (inr (inr (inl way))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32Lt.is at decoded) refl) (binary-op numeric-flt))
+      | inr (inr (inr (inr (inl way)))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32Gt.is at decoded) refl) (binary-op numeric-fgt))
+      | inr (inr (inr (inr (inr (inl way))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32Le.is at decoded) refl) (binary-op numeric-fle))
+      | inr (inr (inr (inr (inr (inr (inl way)))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32Ge.is at decoded) refl) (binary-op numeric-fge))
+      | inr (inr (inr (inr (inr (inr (inr (inl way))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32Abs.is at decoded) refl) (unary-op numeric-fabs))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32Neg.is at decoded) refl) (unary-op numeric-fneg))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32ReinterpretI32.is at decoded) refl) (unary-op numeric-as-float))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32Copysign.is at decoded) refl) (binary-op numeric-copy-sign))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32Ceil.is at decoded) refl) (unary-op numeric-fceil))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (rest)))))))))))) ↦ elim rest [
+      | inl way ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32Floor.is at decoded) refl) (unary-op numeric-ffloor))
+      | inr (inl way) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32Trunc.is at decoded) refl) (unary-op numeric-ftrunc))
+      | inr (inr (inl way)) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32Nearest.is at decoded) refl) (unary-op numeric-fnearest))
+      | inr (inr (inr (inl way))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32Sqrt.is at decoded) refl) (unary-op numeric-fsqrt))
+      | inr (inr (inr (inr (inl way)))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32Add.is at decoded) refl) (binary-op numeric-fadd))
+      | inr (inr (inr (inr (inr (inl way))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32Sub.is at decoded) refl) (binary-op numeric-fsub))
+      | inr (inr (inr (inr (inr (inr (inl way)))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32Mul.is at decoded) refl) (binary-op numeric-fmul))
+      | inr (inr (inr (inr (inr (inr (inr (inl way))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32Div.is at decoded) refl) (binary-op numeric-fdiv))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32Min.is at decoded) refl) (binary-op numeric-fmin))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32Max.is at decoded) refl) (binary-op numeric-fmax))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          float64-step (rw way.in-F64Const.is at decoded))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64Eq.is at decoded) refl) (binary-op numeric-deq))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (rest)))))))))))) ↦ elim rest [
+      | inl way ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64Ne.is at decoded) refl) (binary-op numeric-dne))
+      | inr (inl way) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64Lt.is at decoded) refl) (binary-op numeric-dlt))
+      | inr (inr (inl way)) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64Gt.is at decoded) refl) (binary-op numeric-dgt))
+      | inr (inr (inr (inl way))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64Le.is at decoded) refl) (binary-op numeric-dle))
+      | inr (inr (inr (inr (inl way)))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64Ge.is at decoded) refl) (binary-op numeric-dge))
+      | inr (inr (inr (inr (inr (inl way))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64Abs.is at decoded) refl) (unary-op numeric-dabs))
+      | inr (inr (inr (inr (inr (inr (inl way)))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64Neg.is at decoded) refl) (unary-op numeric-dneg))
+      | inr (inr (inr (inr (inr (inr (inr (inl way))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64Ceil.is at decoded) refl) (unary-op numeric-dceil))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64Floor.is at decoded) refl) (unary-op numeric-dfloor))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64Trunc.is at decoded) refl) (unary-op numeric-dtrunc))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64Nearest.is at decoded) refl) (unary-op numeric-dnearest))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64Sqrt.is at decoded) refl) (unary-op numeric-dsqrt))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (rest)))))))))))) ↦ elim rest [
+      | inl way ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64ReinterpretI64.is at decoded) refl) (unary-op numeric-as-double))
+      | inr (inl way) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-I64ReinterpretF64.is at decoded) refl) (unary-op numeric-double-bits))
+      | inr (inr (inl way)) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64Copysign.is at decoded) refl) (binary-op numeric-double-sign))
+      | inr (inr (inr (inl way))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64Add.is at decoded) refl) (binary-op numeric-dadd))
+      | inr (inr (inr (inr (inl way)))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64Sub.is at decoded) refl) (binary-op numeric-dsub))
+      | inr (inr (inr (inr (inr (inl way))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64Mul.is at decoded) refl) (binary-op numeric-dmul))
+      | inr (inr (inr (inr (inr (inr (inl way)))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64Div.is at decoded) refl) (binary-op numeric-ddiv))
+      | inr (inr (inr (inr (inr (inr (inr (inl way))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64Min.is at decoded) refl) (binary-op numeric-dmin))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64Max.is at decoded) refl) (binary-op numeric-dmax))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32ConvertI32U.is at decoded) refl) (unary-op numeric-to-f32-u32))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32ConvertI64S.is at decoded) refl) (unary-op numeric-to-f32-s64))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32ConvertI64U.is at decoded) refl) (unary-op numeric-to-f32-u64))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (rest)))))))))))) ↦ elim rest [
+      | inl way ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F32DemoteF64.is at decoded) refl) (unary-op numeric-demote))
+      | inr (inl way) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64ConvertI32S.is at decoded) refl) (unary-op numeric-to-f64-s32))
+      | inr (inr (inl way)) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64ConvertI32U.is at decoded) refl) (unary-op numeric-to-f64-u32))
+      | inr (inr (inr (inl way))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64ConvertI64S.is at decoded) refl) (unary-op numeric-to-f64-s64))
+      | inr (inr (inr (inr (inl way)))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64ConvertI64U.is at decoded) refl) (unary-op numeric-to-f64-u64))
+      | inr (inr (inr (inr (inr (inl way))))) ↦ rw way.value-is (λ here tail decoded s.
+          rw (plain-at (rw way.in-F64PromoteF32.is at decoded) refl) (unary-op numeric-promote))
+      | inr (inr (inr (inr (inr (inr (inl way)))))) ↦ rw way.value-is (λ here tail decoded s.
+          let same : (known.args.op ≡ Saturate 0) ⊎ (known.args.op ≡ Truncate 0) = grind_qf only (way) in
+          elim same [
+            | inl sat ↦ let (_, h, u, small) = sat-at (rw sat at decoded) in
+                rw h (truncate-sat {s = s} u small)
+            | inr tr ↦ rw (plain-at (rw tr at decoded) refl) (truncate trunc168)
+          ])
+      | inr (inr (inr (inr (inr (inr (inr (inl way))))))) ↦ rw way.value-is (λ here tail decoded s.
+          let same : (known.args.op ≡ Saturate 1) ⊎ (known.args.op ≡ Truncate 1) = grind_qf only (way) in
+          elim same [
+            | inl sat ↦ let (_, h, u, small) = sat-at (rw sat at decoded) in
+                rw h (truncate-sat {s = s} u small)
+            | inr tr ↦ rw (plain-at (rw tr at decoded) refl) (truncate trunc169)
+          ])
+      | inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))) ↦ rw way.value-is (λ here tail decoded s.
+          let same : (known.args.op ≡ Saturate 2) ⊎ (known.args.op ≡ Truncate 2) = grind_qf only (way) in
+          elim same [
+            | inl sat ↦ let (_, h, u, small) = sat-at (rw sat at decoded) in
+                rw h (truncate-sat {s = s} u small)
+            | inr tr ↦ rw (plain-at (rw tr at decoded) refl) (truncate trunc170)
+          ])
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          let same : (known.args.op ≡ Saturate 3) ⊎ (known.args.op ≡ Truncate 3) = grind_qf only (way) in
+          elim same [
+            | inl sat ↦ let (_, h, u, small) = sat-at (rw sat at decoded) in
+                rw h (truncate-sat {s = s} u small)
+            | inr tr ↦ rw (plain-at (rw tr at decoded) refl) (truncate trunc171)
+          ])
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          let same : (known.args.op ≡ Saturate 4) ⊎ (known.args.op ≡ Truncate 4) = grind_qf only (way) in
+          elim same [
+            | inl sat ↦ let (_, h, u, small) = sat-at (rw sat at decoded) in
+                rw h (truncate-sat {s = s} u small)
+            | inr tr ↦ rw (plain-at (rw tr at decoded) refl) (truncate trunc174)
+          ])
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          let same : (known.args.op ≡ Saturate 5) ⊎ (known.args.op ≡ Truncate 5) = grind_qf only (way) in
+          elim same [
+            | inl sat ↦ let (_, h, u, small) = sat-at (rw sat at decoded) in
+                rw h (truncate-sat {s = s} u small)
+            | inr tr ↦ rw (plain-at (rw tr at decoded) refl) (truncate trunc175)
+          ])
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          let same : (known.args.op ≡ Saturate 6) ⊎ (known.args.op ≡ Truncate 6) = grind_qf only (way) in
+          elim same [
+            | inl sat ↦ let (_, h, u, small) = sat-at (rw sat at decoded) in
+                rw h (truncate-sat {s = s} u small)
+            | inr tr ↦ rw (plain-at (rw tr at decoded) refl) (truncate trunc176)
+          ])
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          let same : (known.args.op ≡ Saturate 7) ⊎ (known.args.op ≡ Truncate 7) = grind_qf only (way) in
+          elim same [
+            | inl sat ↦ let (_, h, u, small) = sat-at (rw sat at decoded) in
+                rw h (truncate-sat {s = s} u small)
+            | inr tr ↦ rw (plain-at (rw tr at decoded) refl) (truncate trunc177)
+          ])
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          let same : known.args.op ≡ Select (some I32) = grind_qf only (way) in
+          let (_, _, h, u, encoded) = select-at (rw same at decoded) in
+          rw h (typed-select {s = s} u encoded))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          let same : known.args.op ≡ Select (some I64) = grind_qf only (way) in
+          let (_, _, h, u, encoded) = select-at (rw same at decoded) in
+          rw h (typed-select {s = s} u encoded))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          let same : known.args.op ≡ Select (some F32) = grind_qf only (way) in
+          let (_, _, h, u, encoded) = select-at (rw same at decoded) in
+          rw h (typed-select {s = s} u encoded))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))))))))) ↦ rw way.value-is (λ here tail decoded s.
+          let same : known.args.op ≡ Select (some F64) = grind_qf only (way) in
+          let (_, _, h, u, encoded) = select-at (rw same at decoded) in
+          rw h (typed-select {s = s} u encoded))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (last)))))))))))))))))) ↦ elim last [
+        | inl way ↦ rw way.value-is (λ here tail decoded s.
+            let same : known.args.op ≡ Select (some V128) = grind_qf only (way) in
+            let (_, _, h, u, encoded) = select-at (rw same at decoded) in
+            rw h (typed-select {s = s} u encoded))
+        | inr (inl way) ↦ rw way.value-is (λ here tail decoded s.
+            let (_, _, h, u, v) = v128-at (rw way.in-V128Const.is at decoded) in
+            rw h (vector-const {s = s} u v))
+        | inr (inr (inl way)) ↦ rw way.value-is (elim way.if-vector_single.branch [
+            | inl w ↦ rw w.value-is (λ here tail decoded s.
+                let (_, h, u, op) = vector-at (rw way.in-Vector.is at decoded) in
+                rw (h, w.vector_input.ensures.value s, w.vector_output.ensures.value s) (vector-unary {s = s} u op (sym way.vector_single.ensures.value ∙ w.if-vector_single.is)))
+            | inr w ↦ rw w.value-is (λ here tail decoded s.
+                let (_, h, u, op) = vector-at (rw way.in-Vector.is at decoded) in
+                rw (h, w.vector_operands.ensures.value s) (vector-op {s = s} u op (sym way.vector_single.ensures.value ∙ w.if-vector_single.is)))
+          ])
+        | inr (inr (inr (inl way))) ↦ rw way.value-is (elim way.if-replacing.branch [
+            | inl w ↦ rw w.value-is (λ here tail decoded s.
+                let (_, h, u, lo, hi, _) = lane-at (rw way.in-Lane.is at decoded) in
+                rw (h, w.lane_operands.ensures.value s)
+                  (lane-put {s = s} u lo hi grind_qf (sym way.replacing.ensures.value ∙ w.if-replacing.is)))
+            | inr w ↦ rw w.value-is (λ here tail decoded s.
+                let (_, h, u, lo, hi, _) = lane-at (rw way.in-Lane.is at decoded) in
+                rw (h, w.lane_output.ensures.value s)
+                  (lane-get {s = s} u lo hi grind_qf (sym way.replacing.ensures.value ∙ w.if-replacing.is)))
+          ])
+        | inr (inr (inr (inr (inl way)))) ↦ rw way.value-is (λ here tail decoded s.
+            let (_, _, h, u, v) = shuffle-at (rw way.in-Shuffle.is at decoded) in
+            rw h (vector-shuffle {s = s} u v grind_qf))
+        | inr (inr (inr (inr (inr (inl way))))) ↦ rw way.value-is (λ here tail decoded s.
+            let (_, h, u) = bitselect-at (rw way.in-Bitselect.is at decoded) in
+            rw h (vector-select {s = s} u))
+        | inr (inr (inr (inr (inr (inr (inl way)))))) ↦ rw way.value-is (λ here tail decoded s.
+            let (_, _, h, u, code, a) = vload-at (rw way.in-VectorLoad.is at decoded) in
+            let width = rw way.in-Some-memory_width.is at way.memory_width-wide.ensures.value in
+            rw (h, way.address_operand.ensures.value s)
+              (vload {s = s} width u code a (grind_qf only (way))))
+        | inr (inr (inr (inr (inr (inr (inr (inl way))))))) ↦ rw way.value-is (λ here tail decoded s.
+            let (_, _, h, u, lo, hi, a) = vload-lane-at (rw way.in-VectorLoadLane.is at decoded) in
+            let width = rw way.in-Some-memory_width-2.is at way.memory_width-wide-in-VectorLoadLane.ensures.value in
+            rw (h, way.store_operands.ensures.value s)
+              (vload-lane {s = s} width u lo hi a (grind_qf only (way)) (grind_qf only (way))))
+        | inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))) ↦ rw way.value-is (λ here tail decoded s.
+            let (_, _, h, u, code, a) = vstore-at (rw way.in-VectorStore.is at decoded) in
+            let width = rw way.in-Some-memory_width-3.is at way.memory_width-wide-in-VectorStore.ensures.value in
+            rw (h, way.store_operands-in-VectorStore.ensures.value s)
+              (vstore {s = s} width u code a (grind_qf only (way)) (grind_qf only (way))))
+        | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))) ↦ rw way.value-is (elim way.match-relaxed_arity.branch [
+            | inl w ↦ rw w.value-is (λ here tail decoded s.
+                let (_, h, u, lo, hi) = relaxed-at (rw way.in-Relaxed.is at decoded) in
+                rw h (relaxed-one {s = s} u lo hi (sym way.relaxed_arity.ensures.value ∙ w.in_1.is)))
+            | inr (inl w) ↦ rw w.value-is (λ here tail decoded s.
+                let (_, h, u, lo, hi) = relaxed-at (rw way.in-Relaxed.is at decoded) in
+                rw h (relaxed-two {s = s} u lo hi (sym way.relaxed_arity.ensures.value ∙ w.in_2.is)))
+            | inr (inr w) ↦ rw w.value-is (λ here tail decoded s.
+                let (_, h, u, lo, hi) = relaxed-at (rw way.in-Relaxed.is at decoded) in
+                rw h (relaxed-three {s = s} u lo hi (grind_qf only (way.relaxed_arity.ensures.value, w))))
+          ])
+        | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr way))))))))) ↦ rw way.value-is tt
+      ]
+    ] ] ] ] ]

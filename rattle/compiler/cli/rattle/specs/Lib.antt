@@ -3,3 +3,9 @@
 
 pub mod Allows
 pub mod TheConstants
+from Prim.Native.Nat use ℕ, ◌+◌
+from std.List use List, [], ◌∷◌
+
+abbrev pub shape_size : List ℕ → ℕ
+shape_size [] = 0
+shape_size (child ∷ rest) = 1 + child + shape_size rest

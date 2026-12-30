@@ -3,35 +3,132 @@
 
 use core::num::MaybeNan;
 use core::num::casts::FloatCast;
-use crate::{MAX_OPERANDS, Module, Op, ValueType, memory};
+use crate::{Limits, MAX_OPERANDS, Module, Op, Segment, ValueType, memory};
 use self::Fault::InvalidState;
-use self::Value::{F32, I32, I64};
+use self::Value::{ExternRef, F32, F64, FuncRef, I32, I64, NullFunc, V128};
 
 const MAX_FRAMES: usize = 128;
-const DEFAULT_BUDGET: usize = 1_000_000;
+pub const DEFAULT_BUDGET: usize = 1_000_000;
 
 ghost { from RattleWasm.Control use BranchReady, Taken };
-ghost { from RattleWasm.Machine use Instantiated, Invocation, Written, blank };
+ghost { from RattleWasm.CoreStorage use TableGrowthResult };
+ghost { from RattleWasm.Lanes use integer-lane as integer_lane, compare-or-float as compare_or_float, uses32 };
+ghost { from RattleWasm.Lanes use bytes-or-float as bytes_or_float, same-lanes as same_lanes };
+ghost { from RattleWasm.Lanes use converts-float as converts_float, extends, narrows };
+ghost { from RattleWasm.Lanes use multiplies, pairs, multiply-lanes as multiply_lanes, pair-word as pair_word, pair-lanes as pair_lanes };
+ghost { from RattleWasm.Lanes use swizzle-byte as swizzle_byte, swizzle-word as swizzle_word, swizzle };
+ghost { from RattleWasm.Lanes use shuffle-byte as shuffle_byte, shuffle-word as shuffle_word, shuffle, bitselect };
+ghost { from RattleWasm.Lanes use q15-one as q15_one, q15-word as q15_word, q15-lanes as q15_lanes };
+ghost { from RattleWasm.Lanes use integer-test as integer_test, lane32, lane64, mask, vector-result as vector_result };
+ghost { from RattleWasm.Lanes use widen-lane as widen_lane, extend-word as extend_word, extend-lanes as extend_lanes };
+ghost { from RattleWasm.Lanes use narrow-one as narrow_one, narrow-chunk as narrow_chunk, narrow-lanes as narrow_lanes };
+ghost { from RattleWasm.Lanes use convert-float as convert_float, convert-single as convert_single };
+ghost { from RattleWasm.Lanes use narrow-double as narrow_double, widen-single as widen_single };
+ghost { from RattleWasm.Machine use Allocated, Entered, Entry, ExportedGlobal, Instantiated, Invocation, Written, blank, repeated };
+ghost { from RattleWasm.Machine use is-dropped as is_dropped, mark, payload };
+ghost { from RattleWasm.Machine use memory-at as memory_at, Synchronized };
 ghost { from RattleWasm.Memory use Access };
-ghost { from native.List use drop, length, take };
+ghost { from native.List use drop, get_elem?, get_or, length, take };
+ghost { from RattleWasm.Binary use TableLabels };
 ghost { from RattleWasm.Module use Valid, Module as Model };
-ghost { from std.List use map };
-ghost { from RattleWasm.Numeric use signed-f32 as signed_f32 };
+ghost { from std.List use map, reverse };
+ghost { from RattleIeee.Float use canonicalize };
+ghost { from RattleWasm.Numeric use double-word as double_word, operand64, extremum64 };
+ghost { from RattleWasm.Numeric use float-word as float_word, operand32, extremum };
+ghost { from RattleWasm.Numeric use signed-f32 as signed_f32, signed-div as signed_div };
 
-fn binary32(op: Op, left: u32, right: u32) -> Option<u32>
+fn signed32(left: u32, right: u32, remainder: bool) -> Option<u32>
+    ensures { result ≡ signed_div 32 remainder left right }
+{
+    let high = 1u32 << 31;
+    if right == 0 || (!remainder && left == high && right == u32::MAX) {
+        return None;
+    }
+    let a = if left < high {
+        left
+    } else {
+        0u32.wrapping_sub(left)
+    };
+    let b = if right < high {
+        right
+    } else {
+        0u32.wrapping_sub(right)
+    };
+    let z = if remainder { a % b } else { a / b };
+    let negative = if remainder {
+        left >= high
+    } else {
+        (left < high) != (right < high)
+    };
+    Some(if negative { 0u32.wrapping_sub(z) } else { z })
+}
+
+fn division_fault(right: u64, function: usize, offset: usize) -> Fault
+    ensures { result ≡ specs.division-fault right function offset }
+{
+    if right == 0 {
+        Fault::DivideByZero { function, offset }
+    } else {
+        Fault::IntegerOverflow { function, offset }
+    }
+}
+
+fn float_bits(value: f32) -> u32
+    ensures { result ≡ float_word (canonicalize value) }
+{
+    if value.is_nan() {
+        0x7fc0_0000
+    } else {
+        value.to_bits()
+    }
+}
+
+fn rounded_bits(value: MaybeNan<f32>) -> u32
+    ensures { result ≡ float_word value }
+{
+    if value.is_nan() {
+        0x7fc0_0000
+    } else {
+        value.to_bits()
+    }
+}
+
+fn operand(bits: u32) -> MaybeNan<f32>
+    ensures { result ≡ operand32 bits }
+{
+    MaybeNan::<f32>::new(f32::from_bits(bits))
+}
+
+fn float_bound(minimum: bool, a: u32, b: u32) -> u32
+    ensures { result ≡ extremum minimum a b }
+{
+    let x = f32::from_bits(a);
+    let y = f32::from_bits(b);
+    if x.is_nan() | y.is_nan() {
+        return 0x7fc0_0000;
+    }
+    let first = if x == y { b < a } else { x < y };
+    if minimum {
+        if first { a } else { b }
+    } else if first {
+        b
+    } else {
+        a
+    }
+}
+
+fn binary32(op: Op<'_>, left: u32, right: u32) -> Option<u32>
     ensures { specs.Binary32 op left right result }
 {
     match op {
         Op::I32Eq => Some(if left == right { 1 } else { 0 }),
         Op::I32Ne => Some(if left != right { 1 } else { 0 }),
         Op::I32LtU => Some(if left < right { 1 } else { 0 }),
-        Op::I32LtS => Some(
-            if left.wrapping_add(0x8000_0000) < right.wrapping_add(0x8000_0000) {
-                1
-            } else {
-                0
-            },
-        ),
+        Op::I32LtS => Some(if left.wrapping_add(0x8000_0000) < right.wrapping_add(0x8000_0000) {
+            1
+        } else {
+            0
+        }),
         Op::I32GtU => Some(if left > right { 1 } else { 0 }),
         Op::I32LeU => Some(if left <= right { 1 } else { 0 }),
         Op::I32GeU => Some(if left >= right { 1 } else { 0 }),
@@ -44,11 +141,142 @@ fn binary32(op: Op, left: u32, right: u32) -> Option<u32>
         Op::I32Or => Some(left | right),
         Op::I32Xor => Some(left ^ right),
         Op::I32Shl => Some(left.wrapping_shl(right)),
+        Op::I32GtS => Some(if left.wrapping_add(0x8000_0000) > right.wrapping_add(0x8000_0000) {
+            1
+        } else {
+            0
+        }),
+        Op::I32LeS => Some(if left.wrapping_add(0x8000_0000) <= right.wrapping_add(0x8000_0000) {
+            1
+        } else {
+            0
+        }),
+        Op::I32GeS => Some(if left.wrapping_add(0x8000_0000) >= right.wrapping_add(0x8000_0000) {
+            1
+        } else {
+            0
+        }),
+        Op::I32ShrS => Some(if left < (1 << 31) {
+            left.wrapping_shr(right)
+        } else {
+            u32::MAX - (u32::MAX - left).wrapping_shr(right)
+        }),
+        Op::I32Rotl => Some(left.rotate_left(right)),
+        Op::I32Rotr => Some(left.rotate_right(right)),
+        Op::I32DivS => signed32(left, right, false),
+        Op::I32RemS => signed32(left, right, true),
+        Op::F32Eq => Some(if f32::from_bits(left) == f32::from_bits(right) {
+            1
+        } else {
+            0
+        }),
+        Op::F32Ne => Some(if f32::from_bits(left) != f32::from_bits(right) {
+            1
+        } else {
+            0
+        }),
+        Op::F32Lt => Some(if f32::from_bits(left) < f32::from_bits(right) {
+            1
+        } else {
+            0
+        }),
+        Op::F32Gt => Some(if f32::from_bits(left) > f32::from_bits(right) {
+            1
+        } else {
+            0
+        }),
+        Op::F32Le => Some(if f32::from_bits(left) <= f32::from_bits(right) {
+            1
+        } else {
+            0
+        }),
+        Op::F32Ge => Some(if f32::from_bits(left) >= f32::from_bits(right) {
+            1
+        } else {
+            0
+        }),
+        Op::F32Copysign => Some(left % 0x8000_0000 + right / 0x8000_0000 * 0x8000_0000),
+        Op::F32Add => Some(rounded_bits(operand(left) + operand(right))),
+        Op::F32Sub => Some(rounded_bits(operand(left) - operand(right))),
+        Op::F32Mul => Some(rounded_bits(operand(left) * operand(right))),
+        Op::F32Div => Some(rounded_bits(operand(left) / operand(right))),
+        Op::F32Min => Some(float_bound(true, left, right)),
+        Op::F32Max => Some(float_bound(false, left, right)),
         _ => Some(left.wrapping_shr(right)),
     }
 }
 
-fn binary64(op: Op, left: u64, right: u64) -> Option<u64>
+fn signed64(left: u64, right: u64, remainder: bool) -> Option<u64>
+    ensures { result ≡ signed_div 64 remainder left right }
+{
+    let high = 1u64 << 63;
+    if right == 0 || (!remainder && left == high && right == u64::MAX) {
+        return None;
+    }
+    let a = if left < high {
+        left
+    } else {
+        0u64.wrapping_sub(left)
+    };
+    let b = if right < high {
+        right
+    } else {
+        0u64.wrapping_sub(right)
+    };
+    let z = if remainder { a % b } else { a / b };
+    let negative = if remainder {
+        left >= high
+    } else {
+        (left < high) != (right < high)
+    };
+    Some(if negative { 0u64.wrapping_sub(z) } else { z })
+}
+
+fn double_bits(value: f64) -> u64
+    ensures { result ≡ double_word (canonicalize value) }
+{
+    if value.is_nan() {
+        0x7ff8_0000_0000_0000
+    } else {
+        value.to_bits()
+    }
+}
+
+fn rounded_double(value: MaybeNan<f64>) -> u64
+    ensures { result ≡ double_word value }
+{
+    if value.is_nan() {
+        0x7ff8_0000_0000_0000
+    } else {
+        value.to_bits()
+    }
+}
+
+fn factor(bits: u64) -> MaybeNan<f64>
+    ensures { result ≡ operand64 bits }
+{
+    MaybeNan::<f64>::new(f64::from_bits(bits))
+}
+
+fn double_bound(minimum: bool, a: u64, b: u64) -> u64
+    ensures { result ≡ extremum64 minimum a b }
+{
+    let x = f64::from_bits(a);
+    let y = f64::from_bits(b);
+    if x.is_nan() | y.is_nan() {
+        return 0x7ff8_0000_0000_0000;
+    }
+    let first = if x == y { b < a } else { x < y };
+    if minimum {
+        if first { a } else { b }
+    } else if first {
+        b
+    } else {
+        a
+    }
+}
+
+fn binary64(op: Op<'_>, left: u64, right: u64) -> Option<u64>
     ensures { specs.Binary64 op left right result }
 {
     match op {
@@ -67,11 +295,1258 @@ fn binary64(op: Op, left: u64, right: u64) -> Option<u64>
         Op::I64Or => Some(left | right),
         Op::I64Xor => Some(left ^ right),
         Op::I64Shl => Some(left.wrapping_shl((right % 64) as u32)),
+        Op::I64LtS => Some(if left.wrapping_add(0x8000_0000_0000_0000)
+            < right.wrapping_add(0x8000_0000_0000_0000)
+        {
+            1
+        } else {
+            0
+        }),
+        Op::I64GtS => Some(if left.wrapping_add(0x8000_0000_0000_0000)
+            > right.wrapping_add(0x8000_0000_0000_0000)
+        {
+            1
+        } else {
+            0
+        }),
+        Op::I64LeS => Some(if left.wrapping_add(0x8000_0000_0000_0000)
+            <= right.wrapping_add(0x8000_0000_0000_0000)
+        {
+            1
+        } else {
+            0
+        }),
+        Op::I64GeS => Some(if left.wrapping_add(0x8000_0000_0000_0000)
+            >= right.wrapping_add(0x8000_0000_0000_0000)
+        {
+            1
+        } else {
+            0
+        }),
+        Op::I64ShrS => Some(if left < (1 << 63) {
+            left.wrapping_shr((right % 64) as u32)
+        } else {
+            u64::MAX - (u64::MAX - left).wrapping_shr((right % 64) as u32)
+        }),
+        Op::I64Rotl => Some(left.rotate_left((right % 64) as u32)),
+        Op::I64Rotr => Some(left.rotate_right((right % 64) as u32)),
+        Op::I64DivS => signed64(left, right, false),
+        Op::I64RemS => signed64(left, right, true),
+        Op::F64Eq => Some(if f64::from_bits(left) == f64::from_bits(right) {
+            1
+        } else {
+            0
+        }),
+        Op::F64Ne => Some(if f64::from_bits(left) != f64::from_bits(right) {
+            1
+        } else {
+            0
+        }),
+        Op::F64Lt => Some(if f64::from_bits(left) < f64::from_bits(right) {
+            1
+        } else {
+            0
+        }),
+        Op::F64Gt => Some(if f64::from_bits(left) > f64::from_bits(right) {
+            1
+        } else {
+            0
+        }),
+        Op::F64Le => Some(if f64::from_bits(left) <= f64::from_bits(right) {
+            1
+        } else {
+            0
+        }),
+        Op::F64Ge => Some(if f64::from_bits(left) >= f64::from_bits(right) {
+            1
+        } else {
+            0
+        }),
+        Op::F64Copysign => Some(
+            left % 0x8000_0000_0000_0000 + right / 0x8000_0000_0000_0000 * 0x8000_0000_0000_0000,
+        ),
+        Op::F64Add => Some(rounded_double(factor(left) + factor(right))),
+        Op::F64Sub => Some(rounded_double(factor(left) - factor(right))),
+        Op::F64Mul => Some(rounded_double(factor(left) * factor(right))),
+        Op::F64Div => Some(rounded_double(factor(left) / factor(right))),
+        Op::F64Min => Some(double_bound(true, left, right)),
+        Op::F64Max => Some(double_bound(false, left, right)),
         _ => Some(left.wrapping_shr((right % 64) as u32)),
     }
 }
 
-fn unary(op: Op, n: u64) -> u64
+fn integer_test(op: usize, left: u64, right: u64, x: u64, y: u64) -> bool
+    ensures { result ≡ integer_test op left right x y }
+{
+    if op == 0 {
+        left == right
+    } else if op == 1 {
+        left != right
+    } else if op == 2 {
+        x < y
+    } else if op == 3 {
+        left < right
+    } else if op == 4 {
+        y < x
+    } else if op == 5 {
+        right < left
+    } else if op == 6 {
+        x <= y
+    } else if op == 7 {
+        left <= right
+    } else if op == 8 {
+        y <= x
+    } else {
+        right <= left
+    }
+}
+
+fn mask8(op: usize, left: u8, right: u8) -> u8
+    ensures { result ≡ mask 8 op left right }
+{
+    let x = left.wrapping_add(0x80);
+    let y = right.wrapping_add(0x80);
+    if integer_test(op, left as u64, right as u64, x as u64, y as u64) {
+        u8::MAX
+    } else {
+        0
+    }
+}
+
+fn mask16(op: usize, left: u16, right: u16) -> u16
+    ensures { result ≡ mask 16 op left right }
+{
+    let x = left.wrapping_add(0x8000);
+    let y = right.wrapping_add(0x8000);
+    if integer_test(op, left as u64, right as u64, x as u64, y as u64) {
+        u16::MAX
+    } else {
+        0
+    }
+}
+
+fn mask32(op: usize, left: u32, right: u32) -> u32
+    ensures { result ≡ mask 32 op left right }
+{
+    let x = left.wrapping_add(0x8000_0000);
+    let y = right.wrapping_add(0x8000_0000);
+    if integer_test(op, left as u64, right as u64, x as u64, y as u64) {
+        u32::MAX
+    } else {
+        0
+    }
+}
+
+fn mask64(op: usize, left: u64, right: u64) -> u64
+    ensures { result ≡ mask 64 op left right }
+{
+    let x = left.wrapping_add(0x8000_0000_0000_0000);
+    let y = right.wrapping_add(0x8000_0000_0000_0000);
+    if integer_test(op, left, right, x, y) {
+        u64::MAX
+    } else {
+        0
+    }
+}
+
+fn integer_lane(width: usize, code: usize, left: u64, right: u64) -> u64
+    requires { 0 < width × width ≤ 64 }
+    requires { 0 < 2 ^ width × 2 ^ width ≤ 2 ^ 64 × 2 ^ (width - 1) < 2 ^ width }
+    requires { left < 2 ^ width × right < 2 ^ width }
+    ensures { result ≡ integer_lane width code left right }
+    ensures { result < 2 ^ width }
+{
+    let base = 1u128 << width;
+    let half = 1u128 << (width - 1);
+    let limit = base - 1;
+    let a = left as u128;
+    let b = right as u128;
+    if code == 77 {
+        return ((a ^ limit) % base) as u64;
+    }
+    if code == 78 {
+        return ((a & b) % base) as u64;
+    }
+    if code == 79 {
+        return ((a & (b ^ limit)) % base) as u64;
+    }
+    if code == 80 {
+        return ((a | b) % base) as u64;
+    }
+    if code == 81 {
+        return ((a ^ b) % base) as u64;
+    }
+    let x = (a + half) % base;
+    let y = (b + half) % base;
+    let op = code.saturating_sub(96) % 32;
+    let value = if op == 0 {
+        if a < half { a } else { base - a }
+    } else if op == 1 {
+        base - a
+    } else if op == 2 {
+        (a >> 7) % 2
+            + (a >> 6) % 2
+            + (a >> 5) % 2
+            + (a >> 4) % 2
+            + (a >> 3) % 2
+            + (a >> 2) % 2
+            + (a >> 1) % 2
+            + a % 2
+    } else if op == 14 {
+        a + b
+    } else if op == 15 {
+        let sum = (x + y).saturating_sub(half);
+        (if sum < limit { sum } else { limit }) + half
+    } else if op == 16 {
+        if a + b < limit { a + b } else { limit }
+    } else if op == 17 {
+        base + a - b
+    } else if op == 18 {
+        let diff = (x + half).saturating_sub(y);
+        (if diff < limit { diff } else { limit }) + half
+    } else if op == 19 {
+        a.saturating_sub(b)
+    } else if op == 21 {
+        a * b
+    } else if op == 22 {
+        if x < y { a } else { b }
+    } else if op == 23 {
+        if a < b { a } else { b }
+    } else if op == 24 {
+        if x < y { b } else { a }
+    } else if op == 25 {
+        if a < b { b } else { a }
+    } else {
+        (a + b + 1) / 2
+    };
+    (value % base) as u64
+}
+
+fn lane32(code: usize, left: u32, right: u32) -> u32
+    ensures { result ≡ lane32 code left right }
+{
+    if (code >= 77 && code <= 81) || (code >= 160 && code <= 185) {
+        return integer_lane(32, code, left as u64, right as u64) as u32;
+    }
+    if code >= 128 && code <= 155 && code != 148 {
+        let base = 1u32 << 16;
+        let a0 = integer_lane(
+            16,
+            code,
+            ((left >> 0) % base) as u64,
+            ((right >> 0) % base) as u64,
+        );
+        let a1 = integer_lane(
+            16,
+            code,
+            ((left >> 16) % base) as u64,
+            ((right >> 16) % base) as u64,
+        );
+        return a0 as u32 + a1 as u32 * base;
+    }
+    bytes_or_float(code, left, right)
+}
+
+fn bytes_or_float(code: usize, left: u32, right: u32) -> u32
+    ensures { result ≡ bytes_or_float code left right }
+{
+    if code >= 96 && code <= 123 && !(code >= 103 && code <= 106) {
+        let base = 1u32 << 8;
+        let a0 = integer_lane(
+            8,
+            code,
+            ((left >> 0) % base) as u64,
+            ((right >> 0) % base) as u64,
+        );
+        let a1 = integer_lane(
+            8,
+            code,
+            ((left >> 8) % base) as u64,
+            ((right >> 8) % base) as u64,
+        );
+        let a2 = integer_lane(
+            8,
+            code,
+            ((left >> 16) % base) as u64,
+            ((right >> 16) % base) as u64,
+        );
+        let a3 = integer_lane(
+            8,
+            code,
+            ((left >> 24) % base) as u64,
+            ((right >> 24) % base) as u64,
+        );
+        return a0 as u32 + a1 as u32 * base + a2 as u32 * (1u32 << 16) + a3 as u32 * (1u32 << 24);
+    }
+    compare_or_float(code, left, right)
+}
+
+fn compare_or_float(code: usize, left: u32, right: u32) -> u32
+    ensures { result ≡ compare_or_float code left right }
+{
+    if code >= 35 && code < 45 {
+        let op = code - 35;
+        let base = 1u32 << 8;
+        let a0 = mask8(op, ((left >> 0) % base) as u8, ((right >> 0) % base) as u8);
+        let a1 = mask8(op, ((left >> 8) % base) as u8, ((right >> 8) % base) as u8);
+        let a2 = mask8(
+            op,
+            ((left >> 16) % base) as u8,
+            ((right >> 16) % base) as u8,
+        );
+        let a3 = mask8(
+            op,
+            ((left >> 24) % base) as u8,
+            ((right >> 24) % base) as u8,
+        );
+        return a0 as u32 + a1 as u32 * base + a2 as u32 * (1u32 << 16) + a3 as u32 * (1u32 << 24);
+    }
+    if code >= 45 && code < 55 {
+        let op = code - 45;
+        let base = 1u32 << 16;
+        let a0 = mask16(
+            op,
+            ((left >> 0) % base) as u16,
+            ((right >> 0) % base) as u16,
+        );
+        let a1 = mask16(
+            op,
+            ((left >> 16) % base) as u16,
+            ((right >> 16) % base) as u16,
+        );
+        return a0 as u32 + a1 as u32 * base;
+    }
+    if code >= 55 && code < 65 {
+        return mask32(code - 55, left, right);
+    }
+    let x = f32::from_bits(left);
+    let y = f32::from_bits(right);
+    if code >= 65 && code < 77 {
+        let matches = if code == 65 {
+            x == y
+        } else if code == 66 {
+            x != y
+        } else if code == 67 {
+            x < y
+        } else if code == 68 {
+            y < x
+        } else if code == 69 {
+            x <= y
+        } else {
+            y <= x
+        };
+        return if matches { u32::MAX } else { 0 };
+    }
+    if code == 103 {
+        return float_bits(x.ceil());
+    }
+    if code == 104 {
+        return float_bits(x.floor());
+    }
+    if code == 105 {
+        return float_bits(x.trunc());
+    }
+    if code == 106 {
+        return float_bits(x.round_ties_even());
+    }
+    if code == 224 {
+        return left % 0x8000_0000;
+    }
+    if code == 225 {
+        return left.wrapping_add(0x8000_0000);
+    }
+    if code == 227 {
+        return float_bits(x.sqrt());
+    }
+    if code == 228 {
+        return rounded_bits(operand(left) + operand(right));
+    }
+    if code == 229 {
+        return rounded_bits(operand(left) - operand(right));
+    }
+    if code == 230 {
+        return rounded_bits(operand(left) * operand(right));
+    }
+    if code == 231 {
+        return rounded_bits(operand(left) / operand(right));
+    }
+    if code == 232 {
+        return float_bound(true, left, right);
+    }
+    if code == 233 {
+        return float_bound(false, left, right);
+    }
+    let take_right = if code == 234 { y < x } else { x < y };
+    if take_right { right } else { left }
+}
+
+fn lane64(code: usize, left: u64, right: u64) -> u64
+    ensures { result ≡ lane64 code left right }
+{
+    if code >= 192 && code <= 213 {
+        return integer_lane(64, code, left, right);
+    }
+    if code >= 214 && code < 220 {
+        let op = if code < 216 {
+            code - 214
+        } else {
+            (code - 215) * 2
+        };
+        return mask64(op, left, right);
+    }
+    let x = f64::from_bits(left);
+    let y = f64::from_bits(right);
+    if code >= 65 && code < 77 {
+        let matches = if code <= 71 {
+            x == y
+        } else if code == 72 {
+            x != y
+        } else if code == 73 {
+            x < y
+        } else if code == 74 {
+            y < x
+        } else if code == 75 {
+            x <= y
+        } else {
+            y <= x
+        };
+        return if matches { u64::MAX } else { 0 };
+    }
+    if code == 116 {
+        return double_bits(x.ceil());
+    }
+    if code == 117 {
+        return double_bits(x.floor());
+    }
+    if code == 122 {
+        return double_bits(x.trunc());
+    }
+    if code == 148 {
+        return double_bits(x.round_ties_even());
+    }
+    if code == 236 {
+        return left % 0x8000_0000_0000_0000;
+    }
+    if code == 237 {
+        return left.wrapping_add(0x8000_0000_0000_0000);
+    }
+    if code == 239 {
+        return rounded_double(factor(left).sqrt());
+    }
+    if code == 240 {
+        return rounded_double(factor(left) + factor(right));
+    }
+    if code == 241 {
+        return rounded_double(factor(left) - factor(right));
+    }
+    if code == 242 {
+        return rounded_double(factor(left) * factor(right));
+    }
+    if code == 243 {
+        return rounded_double(factor(left) / factor(right));
+    }
+    if code == 244 {
+        return double_bound(true, left, right);
+    }
+    if code == 245 {
+        return double_bound(false, left, right);
+    }
+    let take_right = if code == 246 { y < x } else { x < y };
+    if take_right { right } else { left }
+}
+
+fn uses32(code: usize) -> bool
+    ensures { result ≡ uses32 code }
+{
+    let double = code == 116 || code == 117 || code == 122 || code == 148;
+    code < 71 || (code >= 77 && code <= 185 && !double) || (code >= 224 && code < 236)
+}
+
+fn multiply_lanes(code: usize, left: u128, right: u128) -> u128
+    ensures { result ≡ multiply_lanes code left right }
+{
+    let extend = code.saturating_sub(21);
+    let product = if code < 188 {
+        149
+    } else if code < 220 {
+        181
+    } else {
+        213
+    };
+    let a = extend_lanes(extend, left);
+    let b = extend_lanes(extend, right);
+    same_lanes(product, a, b)
+}
+
+fn pair_word(code: usize, x: u32, y: u32) -> u32
+    ensures { result ≡ pair_word code x y }
+{
+    if code < 126 {
+        let sign = code == 124;
+        let a = widen_byte(sign, ((x >> 0) % 256) as u8);
+        let b = widen_byte(sign, ((x >> 8) % 256) as u8);
+        let c = widen_byte(sign, ((x >> 16) % 256) as u8);
+        let d = widen_byte(sign, ((x >> 24) % 256) as u8);
+        return a.wrapping_add(b) as u32 + c.wrapping_add(d) as u32 * 65536;
+    }
+    let sign = code != 127;
+    let a = widen_half(sign, ((x >> 0) % 65536) as u16);
+    let b = widen_half(sign, ((x >> 16) % 65536) as u16);
+    if code == 186 {
+        let c = widen_half(true, ((y >> 0) % 65536) as u16);
+        let d = widen_half(true, ((y >> 16) % 65536) as u16);
+        return a.wrapping_mul(c).wrapping_add(b.wrapping_mul(d));
+    }
+    a.wrapping_add(b)
+}
+
+fn pair_lanes(code: usize, left: u128, right: u128) -> u128
+    ensures { result ≡ pair_lanes code left right }
+{
+    let base = 1u128 << 32;
+    let a = pair_word(
+        code,
+        ((left >> 0) % base) as u32,
+        ((right >> 0) % base) as u32,
+    );
+    let b = pair_word(
+        code,
+        ((left >> 32) % base) as u32,
+        ((right >> 32) % base) as u32,
+    );
+    let c = pair_word(
+        code,
+        ((left >> 64) % base) as u32,
+        ((right >> 64) % base) as u32,
+    );
+    let d = pair_word(
+        code,
+        ((left >> 96) % base) as u32,
+        ((right >> 96) % base) as u32,
+    );
+    a as u128 + b as u128 * base + c as u128 * (1u128 << 64) + d as u128 * (1u128 << 96)
+}
+
+fn swizzle_byte(left: u128, i: u32) -> u8
+    ensures { result ≡ swizzle_byte left i }
+{
+    if i < 16 {
+        ((left >> (i * 8)) % 256) as u8
+    } else {
+        0
+    }
+}
+
+fn swizzle_word(left: u128, right: u32) -> u32
+    ensures { result ≡ swizzle_word left right }
+{
+    let a = swizzle_byte(left, right % 256) as u32;
+    let b = swizzle_byte(left, (right >> 8) % 256) as u32;
+    let c = swizzle_byte(left, (right >> 16) % 256) as u32;
+    let d = swizzle_byte(left, (right >> 24) % 256) as u32;
+    a + b * 256 + c * 65536 + d * 16777216
+}
+
+fn swizzle(left: u128, right: u128) -> u128
+    ensures { result ≡ swizzle left right }
+{
+    let base = 1u128 << 32;
+    let a = swizzle_word(left, ((right >> 0) % base) as u32) as u128;
+    let b = swizzle_word(left, ((right >> 32) % base) as u32) as u128;
+    let c = swizzle_word(left, ((right >> 64) % base) as u32) as u128;
+    let d = swizzle_word(left, ((right >> 96) % base) as u32) as u128;
+    a + b * base + c * (1u128 << 64) + d * (1u128 << 96)
+}
+
+fn shuffle_byte(x: u128, y: u128, i: u32) -> u8
+    ensures { result ≡ shuffle_byte x y i }
+{
+    let source = if i < 16 { x } else { y };
+    ((source >> ((i % 16) * 8)) % 256) as u8
+}
+
+fn shuffle_word(x: u128, y: u128, p: u32) -> u32
+    ensures { result ≡ shuffle_word x y p }
+{
+    let a = shuffle_byte(x, y, p % 256) as u32;
+    let b = shuffle_byte(x, y, (p >> 8) % 256) as u32;
+    let c = shuffle_byte(x, y, (p >> 16) % 256) as u32;
+    let d = shuffle_byte(x, y, (p >> 24) % 256) as u32;
+    a + b * 256 + c * 65536 + d * 16777216
+}
+
+fn shuffle(x: u128, y: u128, p: u128) -> u128
+    ensures { result ≡ shuffle x y p }
+{
+    let base = 1u128 << 32;
+    let a = shuffle_word(x, y, ((p >> 0) % base) as u32) as u128;
+    let b = shuffle_word(x, y, ((p >> 32) % base) as u32) as u128;
+    let c = shuffle_word(x, y, ((p >> 64) % base) as u32) as u128;
+    let d = shuffle_word(x, y, ((p >> 96) % base) as u32) as u128;
+    a + b * base + c * (1u128 << 64) + d * (1u128 << 96)
+}
+
+fn bitselect(x: u128, y: u128, m: u128) -> u128
+    ensures { result ≡ bitselect x y m }
+{
+    (x & m) | (y & (m ^ u128::MAX))
+}
+
+fn q15_one(a: u16, b: u16) -> u16
+    ensures { result ≡ q15_one a b }
+{
+    if a == 32768 && b == 32768 {
+        return 32767;
+    }
+    let product = widen_half(true, a) as u64 * widen_half(true, b) as u64;
+    (((product + 16384) / 32768) % 65536) as u16
+}
+
+fn q15_word(a: u32, b: u32) -> u32
+    ensures { result ≡ q15_word a b }
+{
+    let lo = q15_one((a % 65536) as u16, (b % 65536) as u16);
+    let hi = q15_one(((a >> 16) % 65536) as u16, ((b >> 16) % 65536) as u16);
+    lo as u32 + hi as u32 * 65536
+}
+
+fn q15_lanes(left: u128, right: u128) -> u128
+    ensures { result ≡ q15_lanes left right }
+{
+    let base = 1u128 << 32;
+    let a = q15_word((left % base) as u32, (right % base) as u32) as u128;
+    let b = q15_word(((left >> 32) % base) as u32, ((right >> 32) % base) as u32) as u128;
+    let c = q15_word(((left >> 64) % base) as u32, ((right >> 64) % base) as u32) as u128;
+    let d = q15_word(((left >> 96) % base) as u32, ((right >> 96) % base) as u32) as u128;
+    a + b * base + c * (1u128 << 64) + d * (1u128 << 96)
+}
+
+fn multiplies(code: usize) -> bool
+    ensures { result ≡ multiplies code }
+{
+    matches!(code, 156..=159 | 188..=191 | 220..=223)
+}
+
+fn pairs(code: usize) -> bool
+    ensures { result ≡ pairs code }
+{
+    matches!(code, 124..=127 | 186)
+}
+
+ghost { from RattleWasm.Lanes use splat-lanes as splat_lanes };
+
+fn splat_lanes(code: usize, input: u128) -> u128
+    ensures { result ≡ splat_lanes code input }
+{
+    if code == 15 {
+        return input % (1u128 << 8) * 0x01010101010101010101010101010101;
+    }
+    if code == 16 {
+        return input % (1u128 << 16) * 0x00010001000100010001000100010001;
+    }
+    if code == 17 || code == 19 {
+        return input % (1u128 << 32) * 0x00000001000000010000000100000001;
+    }
+    if code == 18 || code == 20 {
+        return input % (1u128 << 64) * 0x00000000000000010000000000000001;
+    }
+    0
+}
+
+ghost { from RattleWasm.Lanes use shift-one as shift_one, shift-word as shift_word, shifted-lanes as shifted_lanes };
+
+fn shift_one(width: usize, code: usize, a: u128, y: u128) -> u128
+    requires { 0 < width × width ≤ 64 }
+    requires { 0 < 2 ^ width × 2 ^ width ≤ 2 ^ 64 × 2 ^ (width - 1) < 2 ^ width }
+    requires { a < 2 ^ width }
+    ensures { result ≡ shift_one width code a y }
+    ensures { result < 2 ^ width }
+{
+    let op = code % 32;
+    let count = y % (width as u128);
+    let base = 1u128 << width;
+    if op == 11 {
+        return (a << count) % base;
+    }
+    if op == 12 && a >= (1u128 << (width - 1)) {
+        let limit = base - 1;
+        return limit.saturating_sub((limit - a) >> count) % base;
+    }
+    (a >> count) % base
+}
+
+fn shift_word(code: usize, x: u32, y: u128) -> u32
+    ensures { result ≡ shift_word code x y }
+{
+    let word = x as u128;
+    if code < 128 {
+        let a = shift_one(8, code, (word >> 0) % 256, y);
+        let b = shift_one(8, code, (word >> 8) % 256, y);
+        let c = shift_one(8, code, (word >> 16) % 256, y);
+        let d = shift_one(8, code, (word >> 24) % 256, y);
+        return (a + b * 256 + c * 65536 + d * 16777216) as u32;
+    }
+    if code < 160 {
+        let a = shift_one(16, code, (word >> 0) % 65536, y);
+        let b = shift_one(16, code, (word >> 16) % 65536, y);
+        return (a + b * 65536) as u32;
+    }
+    shift_one(32, code, word, y) as u32
+}
+
+fn shifted_lanes(code: usize, left: u128, right: u128) -> u128
+    ensures { result ≡ shifted_lanes code left right }
+{
+    if code < 192 {
+        let base = 1u128 << 32;
+        let a = shift_word(code, ((left >> 0) % base) as u32, right) as u128;
+        let b = shift_word(code, ((left >> 32) % base) as u32, right) as u128;
+        let c = shift_word(code, ((left >> 64) % base) as u32, right) as u128;
+        let d = shift_word(code, ((left >> 96) % base) as u32, right) as u128;
+        return a + b * base + c * (1u128 << 64) + d * (1u128 << 96);
+    }
+    let base = 1u128 << 64;
+    let a = shift_one(64, code, (left >> 0) % base, right);
+    let b = shift_one(64, code, (left >> 64) % base, right);
+    a + b * base
+}
+
+ghost { from RattleWasm.Lanes use reduction-bit as reduction_bit, reduction-two as reduction_two };
+ghost { from RattleWasm.Lanes use reduction-four as reduction_four, reduction-eight as reduction_eight };
+ghost { from RattleWasm.Lanes use reduction-mask as reduction_mask, reduction-result as reduction_result, reduced-lanes as reduced_lanes };
+
+fn reduction_bit(base: u128, threshold: u128, input: u128) -> u32
+    requires { 0 < base }
+    ensures value { result ≡ reduction_bit base threshold input }
+    ensures bound { result < 2 }
+{
+    if input % base < threshold { 0 } else { 1 }
+}
+
+fn reduction_two(width: usize, base: u128, threshold: u128, input: u128) -> u32
+    requires { (width ≤ 64) × (0 < base) }
+    ensures value { result ≡ reduction_two width base threshold input }
+    ensures bound { result < 4 }
+{
+    let low = reduction_bit(base, threshold, input);
+    let high = reduction_bit(base, threshold, input >> width);
+    low + 2 * high
+}
+
+fn reduction_four(width: usize, base: u128, threshold: u128, input: u128) -> u32
+    requires { (width ≤ 32) × (0 < base) }
+    ensures value { result ≡ reduction_four width base threshold input }
+    ensures bound { result < 16 }
+{
+    let low = reduction_two(width, base, threshold, input);
+    let high = reduction_two(width, base, threshold, input >> (2 * width));
+    low + 4 * high
+}
+
+fn reduction_eight(width: usize, base: u128, threshold: u128, input: u128) -> u32
+    requires { (width ≤ 16) × (0 < base) }
+    ensures value { result ≡ reduction_eight width base threshold input }
+    ensures bound { result < 256 }
+{
+    let low = reduction_four(width, base, threshold, input);
+    let high = reduction_four(width, base, threshold, input >> (4 * width));
+    low + 16 * high
+}
+
+fn reduction_mask(code: usize, input: u128) -> u32
+    ensures { result ≡ reduction_mask code input }
+{
+    if code <= 100 {
+        let threshold = if code == 99 { 1 } else { 128 };
+        let low = reduction_eight(8, 256, threshold, input);
+        let high = reduction_eight(8, 256, threshold, input >> 64);
+        return low + 256 * high;
+    }
+    if code <= 132 {
+        let threshold = if code == 131 { 1 } else { 1u128 << 15 };
+        return reduction_eight(16, 1u128 << 16, threshold, input);
+    }
+    if code <= 164 {
+        let threshold = if code == 163 { 1 } else { 1u128 << 31 };
+        return reduction_four(32, 1u128 << 32, threshold, input);
+    }
+    let threshold = if code == 195 { 1 } else { 1u128 << 63 };
+    reduction_two(64, 1u128 << 64, threshold, input)
+}
+
+fn reduction_result(code: usize, bits: u32) -> u32
+    ensures { result ≡ reduction_result code bits }
+{
+    if code == 99 {
+        return if bits == 65535 { 1 } else { 0 };
+    }
+    if code == 131 {
+        return if bits == 255 { 1 } else { 0 };
+    }
+    if code == 163 {
+        return if bits == 15 { 1 } else { 0 };
+    }
+    if code == 195 {
+        return if bits == 3 { 1 } else { 0 };
+    }
+    bits
+}
+
+fn reduced_lanes(code: usize, input: u128) -> u32
+    ensures { result ≡ reduced_lanes code input }
+{
+    if code == 83 {
+        return if input == 0 { 0 } else { 1 };
+    }
+    reduction_result(code, reduction_mask(code, input))
+}
+
+ghost { from RattleWasm.Lanes use unary-vector as unary_vector };
+
+fn unary_vector(code: usize, input: u128) -> Value
+    ensures { specs.value-bits result ≡ unary_vector code input }
+{
+    if crate::binary::reduces(code) {
+        I32(reduced_lanes(code, input))
+    } else if crate::binary::splats(code) {
+        V128(splat_lanes(code, input))
+    } else {
+        V128(vector_result(code, input, 0))
+    }
+}
+
+fn vector_result(code: usize, left: u128, right: u128) -> u128
+    ensures { result ≡ vector_result code left right }
+{
+    if crate::binary::shifts(code) {
+        return shifted_lanes(code, left, right);
+    }
+    if code == 14 {
+        return swizzle(left, right);
+    }
+    if code == 130 {
+        return q15_lanes(left, right);
+    }
+    if pairs(code) {
+        return pair_lanes(code, left, right);
+    }
+    if multiplies(code) {
+        return multiply_lanes(code, left, right);
+    }
+    if converts_float(code) {
+        return convert_float(code, left);
+    }
+    if extends(code) {
+        return extend_lanes(code, left);
+    }
+    if narrows(code) {
+        return narrow_lanes(code, left, right);
+    }
+    same_lanes(code, left, right)
+}
+
+ghost { from RattleWasm.Lanes use relaxed-result as relaxed_result };
+
+fn relaxed_result(code: usize, x: u128, y: u128, z: u128) -> u128
+    ensures { result ≡ relaxed_result code x y z }
+{
+    match code {
+        256 => vector_result(14, x, y),
+        257 => vector_result(248, x, 0),
+        258 => vector_result(249, x, 0),
+        259 => vector_result(252, x, 0),
+        260 => vector_result(253, x, 0),
+        261 => vector_result(228, vector_result(230, x, y), z),
+        262 => vector_result(228, vector_result(230, vector_result(225, x, 0), y), z),
+        263 => vector_result(240, vector_result(242, x, y), z),
+        264 => vector_result(240, vector_result(242, vector_result(237, x, 0), y), z),
+        265..=268 => bitselect(x, y, z),
+        269 => vector_result(232, x, y),
+        270 => vector_result(233, x, y),
+        271 => vector_result(244, x, y),
+        272 => vector_result(245, x, y),
+        273 => vector_result(130, x, y),
+        274 | 275 => {
+            let low = vector_result(126, vector_result(156, x, y), 0);
+            let high = vector_result(126, vector_result(157, x, y), 0);
+            let dot = shuffle(low, high, 0x1d1c1918151411100d0c090805040100);
+            if code == 274 {
+                dot
+            } else {
+                vector_result(174, vector_result(126, dot, 0), z)
+            }
+        }
+        _ => 0,
+    }
+}
+
+ghost { from RattleWasm.Numeric use lane-limit as lane_limit, lane-type as lane_type, i32, i64, f32, f64, v128 };
+ghost { from RattleWasm.Lanes use get-lane as get_lane, put-lane as put_lane };
+
+fn get_lane(code: usize, i: u8, x: u128) -> Value
+    ensures { specs.value-bits result ≡ get_lane code i x }
+    ensures {
+        elim result [
+          | types.I32 _ ↦ lane_type code ≡ i32
+          | types.I64 _ ↦ lane_type code ≡ i64
+          | types.F32 _ ↦ lane_type code ≡ f32
+          | types.F64 _ ↦ lane_type code ≡ f64
+          | types.V128 _ ↦ lane_type code ≡ v128
+          | types.NullFunc ↦ ◌≡◌ {A = ℕ} 0 1
+          | types.FuncRef _ ↦ ◌≡◌ {A = ℕ} 0 1
+          | types.ExternRef _ ↦ ◌≡◌ {A = ℕ} 0 1
+        ]
+    }
+{
+    let index = i as usize;
+    if code <= 23 {
+        let raw = if i < 16 { (x >> (index * 8)) % 256 } else { 0 };
+        let fill = if code == 21 && raw >= 128 {
+            0xffffff00
+        } else {
+            0
+        };
+        return I32(raw as u32 + fill);
+    }
+    if code <= 26 {
+        let raw = if i < 8 {
+            (x >> (index * 16)) % 65536
+        } else {
+            0
+        };
+        let fill = if code == 24 && raw >= 32768 {
+            0xffff0000
+        } else {
+            0
+        };
+        return I32(raw as u32 + fill);
+    }
+    if code <= 28 || code == 31 || code == 32 {
+        let raw = if i < 4 {
+            (x >> (index * 32)) % (1u128 << 32)
+        } else {
+            0
+        };
+        return if code <= 28 {
+            I32(raw as u32)
+        } else {
+            F32(raw as u32)
+        };
+    }
+    let raw = if i < 2 {
+        (x >> (index * 64)) % (1u128 << 64)
+    } else {
+        0
+    };
+    if code <= 30 {
+        I64(raw as u64)
+    } else {
+        F64(raw as u64)
+    }
+}
+
+fn lane_width(code: usize) -> usize
+    ensures { result ≡ 128 / lane_limit code }
+    ensures { 8 ≤ result × result ≤ 64 }
+{
+    if code <= 23 {
+        8
+    } else if code <= 26 {
+        16
+    } else if code <= 28 || code == 31 || code == 32 {
+        32
+    } else {
+        64
+    }
+}
+
+fn put_lane(code: usize, i: u8, x: u128, value: u128) -> u128
+    ensures { result ≡ put_lane code i x value }
+{
+    let width = lane_width(code);
+    let offset = i as usize * width;
+    if offset >= 128 {
+        return x;
+    }
+    let end = offset + width;
+    let low = x % (1u128 << offset);
+    let lane = (value % (1u128 << width)) << offset;
+    let high = if end < 128 { (x >> end) << end } else { 0 };
+    low.wrapping_add(lane).wrapping_add(high)
+}
+
+fn widen_byte(sign: bool, x: u8) -> u16
+    ensures { result ≡ widen_lane 8 sign x }
+{
+    let fill = if sign && x >= 128 { 0xff00u16 } else { 0 };
+    x as u16 + fill
+}
+
+fn widen_half(sign: bool, x: u16) -> u32
+    ensures { result ≡ widen_lane 16 sign x }
+{
+    let fill = if sign && x >= 32768 { 0xffff0000u32 } else { 0 };
+    x as u32 + fill
+}
+
+fn extend_word(code: usize, sign: bool, x: u32) -> u64
+    ensures { result ≡ extend_word code sign x }
+{
+    if code < 167 {
+        let a = widen_byte(sign, ((x >> 0) % 256) as u8) as u64;
+        let b = widen_byte(sign, ((x >> 8) % 256) as u8) as u64;
+        let c = widen_byte(sign, ((x >> 16) % 256) as u8) as u64;
+        let d = widen_byte(sign, ((x >> 24) % 256) as u8) as u64;
+        return a + b * (1u64 << 16) + (c + d * (1u64 << 16)) * (1u64 << 32);
+    }
+    if code < 199 {
+        let a = widen_half(sign, ((x >> 0) % 65536) as u16) as u64;
+        let b = widen_half(sign, ((x >> 16) % 65536) as u16) as u64;
+        return a + b * (1u64 << 32);
+    }
+    let fill = if sign && x >= 0x80000000 {
+        0xffffffff00000000u64
+    } else {
+        0
+    };
+    x as u64 + fill
+}
+
+fn extend_lanes(code: usize, input: u128) -> u128
+    ensures { result ≡ extend_lanes code input }
+{
+    let src = if code % 2 == 0 { input >> 64 } else { input };
+    let sign = code % 32 < 9;
+    let base = 1u128 << 32;
+    let a = extend_word(code, sign, ((src >> 0) % base) as u32);
+    let b = extend_word(code, sign, ((src >> 32) % base) as u32);
+    a as u128 + b as u128 * (1u128 << 64)
+}
+
+ghost { from RattleWasm.Lanes use vloaded, vinsert, vstored };
+
+fn vloaded(code: usize, bits: u128) -> u128
+    ensures { result ≡ vloaded code bits }
+{
+    if 1 <= code && code < 7 {
+        let extension = 135 + (code - 1) / 2 * 32 + (code - 1) % 2 * 2;
+        return extend_lanes(extension, bits);
+    }
+    if 7 <= code && code < 11 {
+        return splat_lanes(code + 8, bits);
+    }
+    bits
+}
+
+fn memory_lane(code: usize) -> usize
+    ensures {
+        result ≡ cond (eqb (code % 4) 0) 22
+            (cond (eqb (code % 4) 1) 25 (cond (eqb (code % 4) 2) 27 29))
+    }
+{
+    match code % 4 {
+        0 => 22,
+        1 => 25,
+        2 => 27,
+        _ => 29,
+    }
+}
+
+fn vinsert(code: usize, i: u8, x: u128, bits: u128) -> u128
+    ensures { result ≡ vinsert code i x bits }
+{
+    put_lane(memory_lane(code), i, x, bits)
+}
+
+fn vstored(code: usize, i: u8, x: u128) -> u128
+    ensures { result ≡ vstored code i x }
+{
+    if code == 11 {
+        return x;
+    }
+    get_lane(memory_lane(code), i, x).bits()
+}
+
+#[total]
+fn narrow_one(w: usize, signed_out: bool, a: u64) -> u64
+    requires { (w ≡ 8 ⊎ w ≡ 16) × a < 2 ^ (w + w) }
+    ensures { result ≡ narrow_one w signed_out a }
+    ensures { result < 2 ^ w }
+{
+    let base = 1u64 << (w + w);
+    let target = 1u64 << w;
+    let half = 1u64 << (w - 1);
+    let limit = (if signed_out { half } else { target }) - 1;
+    if a < (1u64 << (w + w - 1)) {
+        if a < limit { a } else { limit }
+    } else if signed_out {
+        if a < base - half {
+            half
+        } else {
+            a - (base - target)
+        }
+    } else {
+        0
+    }
+}
+
+#[total]
+fn narrow_chunk(code: usize, x: u64) -> u32
+    ensures { result ≡ narrow_chunk code x }
+{
+    if code < 128 {
+        let s = code == 101;
+        let a = narrow_one(8, s, x % 65536);
+        let b = narrow_one(8, s, (x >> 16) % 65536);
+        let c = narrow_one(8, s, (x >> 32) % 65536);
+        let d = narrow_one(8, s, (x >> 48) % 65536);
+        (a + b * 256 + c * 65536 + d * 16777216) as u32
+    } else {
+        let s = code == 133;
+        let a = narrow_one(16, s, x % 4294967296);
+        let b = narrow_one(16, s, (x >> 32) % 4294967296);
+        (a + b * 65536) as u32
+    }
+}
+
+#[total]
+fn narrow_lanes(code: usize, left: u128, right: u128) -> u128
+    ensures { result ≡ narrow_lanes code left right }
+{
+    let base = 1u128 << 64;
+    let a = narrow_chunk(code, (left % base) as u64) as u128;
+    let b = narrow_chunk(code, ((left >> 64) % base) as u64) as u128;
+    let c = narrow_chunk(code, (right % base) as u64) as u128;
+    let d = narrow_chunk(code, ((right >> 64) % base) as u64) as u128;
+    a + b * (1u128 << 32) + c * base + d * (1u128 << 96)
+}
+
+fn convert_single(code: usize, n: u32) -> u32
+    ensures { result ≡ convert_single code n }
+{
+    if code == 248 {
+        let value: i32 = FloatCast::cast(operand(((n as u64) % (1u64 << 32)) as u32));
+        return value.cast_unsigned();
+    }
+    if code == 249 {
+        return FloatCast::cast(operand(((n as u64) % (1u64 << 32)) as u32));
+    }
+    if code == 250 {
+        return signed_f32_bits(n);
+    }
+    rounded_bits(FloatCast::cast(n))
+}
+
+fn narrow_double(code: usize, n: u64) -> u32
+    ensures { result ≡ narrow_double code n }
+{
+    if code == 94 {
+        return rounded_bits(FloatCast::cast(factor(n)));
+    }
+    if code == 252 {
+        let value: i32 = FloatCast::cast(factor(n));
+        return value.cast_unsigned();
+    }
+    FloatCast::cast(factor(n))
+}
+
+fn widen_single(code: usize, n: u32) -> u64
+    ensures { result ≡ widen_single code n }
+{
+    if code == 95 {
+        return rounded_double(FloatCast::cast(operand(n)));
+    }
+    if code == 254 {
+        return rounded_double(FloatCast::cast(n.cast_signed()));
+    }
+    rounded_double(FloatCast::cast(n))
+}
+
+fn convert_float(code: usize, input: u128) -> u128
+    ensures { result ≡ convert_float code input }
+{
+    let base = 1u128 << 32;
+    if code >= 248 && code <= 251 {
+        let a = convert_single(code, ((input >> 0) % base) as u32);
+        let b = convert_single(code, ((input >> 32) % base) as u32);
+        let c = convert_single(code, ((input >> 64) % base) as u32);
+        let d = convert_single(code, ((input >> 96) % base) as u32);
+        return a as u128 + b as u128 * base + c as u128 * (1u128 << 64) + d as u128 * (1u128 << 96);
+    }
+    if code == 94 || code == 252 || code == 253 {
+        let a = narrow_double(code, ((input >> 0) % (1u128 << 64)) as u64);
+        let b = narrow_double(code, ((input >> 64) % (1u128 << 64)) as u64);
+        return a as u128 + b as u128 * base;
+    }
+    if code == 95 || code == 254 || code == 255 {
+        let a = widen_single(code, ((input >> 0) % base) as u32);
+        let b = widen_single(code, ((input >> 32) % base) as u32);
+        return a as u128 + b as u128 * (1u128 << 64);
+    }
+    0
+}
+
+fn converts_float(code: usize) -> bool
+    ensures { result ≡ converts_float code }
+{
+    matches!(code, 94 | 95 | 248..=255)
+}
+
+fn extends(code: usize) -> bool
+    ensures { result ≡ extends code }
+{
+    matches!(code, 135..=138 | 167..=170 | 199..=202)
+}
+
+fn narrows(code: usize) -> bool
+    ensures { result ≡ narrows code }
+{
+    matches!(code, 101 | 102 | 133 | 134)
+}
+
+fn same_lanes(code: usize, left: u128, right: u128) -> u128
+    ensures { result ≡ same_lanes code left right }
+{
+    if uses32(code) {
+        let base = 1u128 << 32;
+        let a0 = lane32(
+            code,
+            ((left >> 0) % base) as u32,
+            ((right >> 0) % base) as u32,
+        );
+        let a1 = lane32(
+            code,
+            ((left >> 32) % base) as u32,
+            ((right >> 32) % base) as u32,
+        );
+        let a2 = lane32(
+            code,
+            ((left >> 64) % base) as u32,
+            ((right >> 64) % base) as u32,
+        );
+        let a3 = lane32(
+            code,
+            ((left >> 96) % base) as u32,
+            ((right >> 96) % base) as u32,
+        );
+        a0 as u128 + a1 as u128 * base + a2 as u128 * (1u128 << 64) + a3 as u128 * (1u128 << 96)
+    } else {
+        let base = 1u128 << 64;
+        let a0 = lane64(
+            code,
+            ((left >> 0) % base) as u64,
+            ((right >> 0) % base) as u64,
+        );
+        let a1 = lane64(
+            code,
+            ((left >> 64) % base) as u64,
+            ((right >> 64) % base) as u64,
+        );
+        a0 as u128 + a1 as u128 * base
+    }
+}
+
+fn unary(op: Op<'_>, n: u64) -> u64
     ensures { specs.Unary op n result }
 {
     match op {
@@ -86,10 +1561,231 @@ fn unary(op: Op, n: u64) -> u64
         }
         Op::I32WrapI64 => n % (1 << 32),
         Op::I64ExtendI32S => {
-            if n < 0x8000_0000 { n } else { n.wrapping_add(0xFFFF_FFFF_0000_0000) }
+            if n < 0x8000_0000 {
+                n
+            } else {
+                n.wrapping_add(0xFFFF_FFFF_0000_0000)
+            }
         }
         Op::I64ExtendI32U => n,
+        Op::I32Popcnt => ((n % (1 << 32)) as u32).count_ones() as u64,
+        Op::I64Popcnt => n.count_ones() as u64,
+        Op::I32Extend16S => {
+            let low32_16 = n % 65536;
+            if low32_16 < 32768 {
+                low32_16
+            } else {
+                low32_16 + 0xFFFF_0000
+            }
+        }
+        Op::I64Extend8S => {
+            let low64_8 = n % 256;
+            if low64_8 < 128 {
+                low64_8
+            } else {
+                low64_8 + 0xFFFF_FFFF_FFFF_FF00
+            }
+        }
+        Op::I64Extend16S => {
+            let low64_16 = n % 65536;
+            if low64_16 < 32768 {
+                low64_16
+            } else {
+                low64_16 + 0xFFFF_FFFF_FFFF_0000
+            }
+        }
+        Op::I64Extend32S => {
+            let low64_32 = n % 4294967296;
+            if low64_32 < 2147483648 {
+                low64_32
+            } else {
+                low64_32 + 0xFFFF_FFFF_0000_0000
+            }
+        }
+        Op::F32Abs => n % 0x8000_0000,
+        Op::F32Neg => n.wrapping_add(0x8000_0000) % 0x1_0000_0000,
+        Op::F32ReinterpretI32 => n,
+        Op::F32Ceil => float_bits(f32::from_bits((n % (1 << 32)) as u32).ceil()) as u64,
+        Op::F32Floor => float_bits(f32::from_bits((n % (1 << 32)) as u32).floor()) as u64,
+        Op::F32Trunc => float_bits(f32::from_bits((n % (1 << 32)) as u32).trunc()) as u64,
+        Op::F32Nearest => float_bits(f32::from_bits(
+            (n % (1 << 32)) as u32,
+        ).round_ties_even()) as u64,
+        Op::F32Sqrt => float_bits(f32::from_bits((n % (1 << 32)) as u32).sqrt()) as u64,
+        Op::F64Abs => n % 0x8000_0000_0000_0000,
+        Op::F64Neg => n.wrapping_add(0x8000_0000_0000_0000),
+        Op::F64Ceil => double_bits(f64::from_bits(n).ceil()),
+        Op::F64Floor => double_bits(f64::from_bits(n).floor()),
+        Op::F64Trunc => double_bits(f64::from_bits(n).trunc()),
+        Op::F64Nearest => double_bits(f64::from_bits(n).round_ties_even()),
+        Op::F64Sqrt => rounded_double(factor(n).sqrt()),
+        Op::F64ReinterpretI64 => n,
+        Op::I64ReinterpretF64 => n,
+        Op::F32ConvertI32U => rounded_bits(FloatCast::cast(((n % (1u64 << 32)) as u32))) as u64,
+        Op::F32ConvertI64S => rounded_bits(FloatCast::cast(n.cast_signed())) as u64,
+        Op::F32ConvertI64U => rounded_bits(FloatCast::cast(n)) as u64,
+        Op::F32DemoteF64 => rounded_bits(FloatCast::cast(factor(n))) as u64,
+        Op::F64ConvertI32S => rounded_double(FloatCast::cast(
+            ((n % (1u64 << 32)) as u32).cast_signed(),
+        )),
+        Op::F64ConvertI32U => rounded_double(FloatCast::cast(((n % (1u64 << 32)) as u32))),
+        Op::F64ConvertI64S => rounded_double(FloatCast::cast(n.cast_signed())),
+        Op::F64ConvertI64U => rounded_double(FloatCast::cast(n)),
+        Op::F64PromoteF32 => rounded_double(FloatCast::cast(operand(((n % (1u64 << 32)) as u32)))),
         _ => n,
+    }
+}
+
+ghost { from RattleWasm.Numeric use saturate };
+
+fn saturated(code: usize, raw: u64) -> Value
+    ensures { specs.value-bits result ≡ saturate code raw }
+{
+    match code {
+        0 => {
+            let n: i32 = FloatCast::cast(operand((raw % (1u64 << 32)) as u32));
+            I32(n.cast_unsigned())
+        }
+        1 => {
+            let n: u32 = FloatCast::cast(operand((raw % (1u64 << 32)) as u32));
+            I32(n)
+        }
+        2 => {
+            let n: i32 = FloatCast::cast(factor(raw));
+            I32(n.cast_unsigned())
+        }
+        3 => {
+            let n: u32 = FloatCast::cast(factor(raw));
+            I32(n)
+        }
+        4 => {
+            let n: i64 = FloatCast::cast(operand((raw % (1u64 << 32)) as u32));
+            I64(n.cast_unsigned())
+        }
+        5 => {
+            let n: u64 = FloatCast::cast(operand((raw % (1u64 << 32)) as u32));
+            I64(n)
+        }
+        6 => {
+            let n: i64 = FloatCast::cast(factor(raw));
+            I64(n.cast_unsigned())
+        }
+        _ => {
+            let n: u64 = FloatCast::cast(factor(raw));
+            I64(n)
+        }
+    }
+}
+
+ghost { from RattleWasm.Numeric use trunc-limit as trunc_limit, trunc-valid as trunc_valid };
+
+fn trunc_limit(code: usize, negative: bool) -> u64
+    ensures { result ≡ trunc_limit code negative }
+{
+    match code {
+        0 => if negative { 0x4f00_0001 } else { 0x4f00_0000 },
+        1 => if negative { 0x3f80_0000 } else { 0x4f80_0000 },
+        2 => if negative {
+            0x41e0_0000_0020_0000
+        } else {
+            0x41e0_0000_0000_0000
+        },
+        3 => if negative {
+            0x3ff0_0000_0000_0000
+        } else {
+            0x41f0_0000_0000_0000
+        },
+        4 => if negative { 0x5f00_0001 } else { 0x5f00_0000 },
+        5 => if negative { 0x3f80_0000 } else { 0x5f80_0000 },
+        6 => if negative {
+            0x43e0_0000_0000_0001
+        } else {
+            0x43e0_0000_0000_0000
+        },
+        _ => if negative {
+            0x3ff0_0000_0000_0000
+        } else {
+            0x43f0_0000_0000_0000
+        },
+    }
+}
+
+fn truncate(code: usize, raw: u64, function: usize, offset: usize) -> Result<Value, Fault>
+    ensures {
+        elim result [
+          | Ok value ↦ (trunc_valid code raw ≡ true) × (specs.value-bits value ≡ saturate code raw)
+          | Err fault ↦ (trunc_valid code raw ≡ false) × (fault ≡ specs.trunc-fault code raw function offset)
+        ]
+    }
+{
+    let (sign, infinity) = if code % 4 < 2 {
+        (1u64 << 31, 0x7f80_0000u64)
+    } else {
+        (1u64 << 63, 0x7ff0_0000_0000_0000u64)
+    };
+    let magnitude = raw % sign;
+    if magnitude >= trunc_limit(code, raw >= sign) {
+        return Err(if magnitude > infinity {
+            Fault::InvalidConversion { function, offset }
+        } else {
+            Fault::IntegerOverflow { function, offset }
+        });
+    }
+    Ok(saturated(code, raw))
+}
+
+fn numeric64(op: Op<'_>, bits: u64) -> Value
+    ensures { specs.value-bits result ≡ bits }
+{
+    match op {
+        Op::F64Abs
+        | Op::F64Neg
+        | Op::F64ReinterpretI64
+        | Op::F64Copysign
+        | Op::F64Ceil
+        | Op::F64Floor
+        | Op::F64Trunc
+        | Op::F64Nearest
+        | Op::F64Sqrt
+        | Op::F64Add
+        | Op::F64Sub
+        | Op::F64Mul
+        | Op::F64Div
+        | Op::F64Min
+        | Op::F64Max
+        | Op::F64ConvertI32S
+        | Op::F64ConvertI32U
+        | Op::F64ConvertI64S
+        | Op::F64ConvertI64U
+        | Op::F64PromoteF32 => F64(bits),
+        _ => I64(bits),
+    }
+}
+
+fn numeric32(op: Op<'_>, bits: u32) -> Value
+    ensures { specs.value-bits result ≡ bits }
+{
+    match op {
+        Op::F32Abs
+        | Op::F32Neg
+        | Op::F32ReinterpretI32
+        | Op::F32Copysign
+        | Op::F32Ceil
+        | Op::F32Floor
+        | Op::F32Trunc
+        | Op::F32Nearest
+        | Op::F32Sqrt
+        | Op::F32Add
+        | Op::F32Sub
+        | Op::F32Mul
+        | Op::F32Div
+        | Op::F32Min
+        | Op::F32Max
+        | Op::F32ConvertI32U
+        | Op::F32ConvertI64S
+        | Op::F32ConvertI64U
+        | Op::F32DemoteF64 => F32(bits),
+        _ => I32(bits),
     }
 }
 
@@ -105,6 +1801,11 @@ pub enum Value {
     I32(u32),
     I64(u64),
     F32(u32),
+    F64(u64),
+    V128(u128),
+    NullFunc,
+    FuncRef(u32),
+    ExternRef(Option<u32>),
 }
 
 impl Value {
@@ -113,8 +1814,44 @@ impl Value {
             I32(_) => ValueType::I32,
             I64(_) => ValueType::I64,
             F32(_) => ValueType::F32,
+            F64(_) => ValueType::F64,
+            V128(_) => ValueType::V128,
+            NullFunc | FuncRef(_) => ValueType::FuncRef,
+            ExternRef(_) => ValueType::ExternRef,
         }
     }
+
+    #[total]
+    fn bits(self) -> u128
+        ensures { result ≡ specs.value-bits self }
+    {
+        match self {
+            I32(word) => word as u128,
+            I64(double) => double as u128,
+            F32(single_bits) => single_bits as u128,
+            F64(double_bits) => double_bits as u128,
+            V128(vector) => vector,
+            NullFunc | ExternRef(None) => 0,
+            FuncRef(index) => index as u128 + 1,
+            ExternRef(Some(id)) => id as u128 + 1,
+        }
+    }
+}
+
+fn null_ref(ty: ValueType) -> Value
+    ensures { specs.value-bits result ≡ 0 }
+{
+    if ty == ValueType::ExternRef {
+        ExternRef(None)
+    } else {
+        NullFunc
+    }
+}
+
+fn is_null(bits: u128) -> u32
+    ensures { result ≡ cond (eqb bits 0) 1 0 }
+{
+    if bits == 0 { 1 } else { 0 }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,9 +1859,19 @@ pub enum Fault {
     MissingExport,
     Arity,
     ArgumentType,
+    Exception { tag: usize },
     Unreachable { function: usize, offset: usize },
+    NullReference { function: usize, offset: usize },
     DivideByZero { function: usize, offset: usize },
+    IntegerOverflow { function: usize, offset: usize },
+    InvalidConversion { function: usize, offset: usize },
     MemoryBounds { function: usize, offset: usize },
+    TableBounds { function: usize, offset: usize },
+    UndefinedElement { function: usize, offset: usize },
+    UninitializedElement { function: usize, offset: usize, slot: usize },
+    IndirectType { function: usize, offset: usize },
+    ElementBounds(usize),
+    TableLimit,
     DataBounds(usize),
     MemoryLimit,
     HostBounds,
@@ -136,11 +1883,545 @@ pub enum Fault {
     InvalidState,
 }
 
+#[total]
+fn size_result(memory: Option<Limits>, pages: u64) -> Value
+    requires { (specs.wide-memory memory ≡ true) ⊎ (pages < 2 ^ 32) }
+    ensures { specs.value-bits result ≡ pages }
+{
+    match memory {
+        Some(limits) if limits.wide => I64(pages),
+        _ => I32(pages as u32),
+    }
+}
+
+#[total]
+fn grow_result(memory: Option<Limits>, pages: u32) -> Value
+    ensures {
+        (specs.value-bits result ≡ cond (eqb pages 4294967295)
+            (cond (specs.wide-memory memory) (2 ^ 64 - 1) (2 ^ 32 - 1)) pages)
+        × specs.AddressValue (specs.wide-memory memory) result
+    }
+{
+    match memory {
+        Some(limits) if limits.wide => {
+            if pages == u32::MAX {
+                I64(u64::MAX)
+            } else {
+                I64(pages as u64)
+            }
+        }
+        _ => I32(pages),
+    }
+}
+
+#[total]
+fn is_dropped(index: usize, dropped: &[usize]) -> bool
+    ensures { result ≡ is_dropped index dropped.now }
+{
+    for &candidate in dropped {
+        if index == candidate {
+            return true;
+        }
+    }
+    false
+}
+
+#[total]
+fn mark(index: usize, dropped: &mut Vec<usize>)
+    ensures { dropped.new ≡ mark index dropped.old }
+{
+    if is_dropped(index, dropped) {
+        return;
+    }
+    dropped.push(index);
+}
+
+const EMPTY_DATA: [u8; 0] = [];
+
+#[total]
+fn payload<'a>(segment: Segment<'a>, dropped: bool) -> &'a [u8]
+    ensures { result.now ≡ payload (specs.segment-of segment) dropped }
+{
+    if dropped {
+        return &EMPTY_DATA;
+    }
+    match segment.address {
+        Some(_) => &EMPTY_DATA,
+        None => segment.bytes,
+    }
+}
+
+ghost { from native.List use set as set_elem };
+ghost { from RattleWasm.Machine use ElementsPlaced };
+
+fn place_elements(tables: &mut Vec<Vec<u64>>, elements: &[crate::Element]) -> Result<(), Fault>
+    ensures {
+        elim result [
+          | Ok _ ↦ ElementsPlaced tables.old (map specs.element-of elements.now) tables.new
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let mut next_index = 0usize;
+    for element in elements {
+        let index = next_index;
+        next_index = index.checked_add(1).ok_or(InvalidState)?;
+        let active = match element.active {
+            None => continue,
+            Some(active) => active,
+        };
+        let cells = tables.get(active).ok_or(InvalidState)?;
+        let target = element.offset as usize;
+        let count = element.entries.len();
+        if !memory::fits(cells.len(), target, count) {
+            return Err(Fault::ElementBounds(index));
+        }
+        tables[active][target..target + count].copy_from_slice(&element.entries);
+    }
+    Ok(())
+}
+
+fn allocate_tables(declarations: &[crate::Table]) -> Result<Vec<Vec<u64>>, Fault>
+    ensures {
+        elim result [
+          | Ok tables ↦ tables ≡ map (λ t. repeated t.minimum t.initial) (map specs.table-of declarations.now)
+          | Err error ↦ error ≡ types.TableLimit
+        ]
+    }
+{
+    let mut remaining = 1_048_576usize;
+    let mut tables = Vec::new();
+    if tables.try_reserve_exact(declarations.len()).is_err() {
+        return Err(Fault::TableLimit);
+    }
+    for table in declarations {
+        let size = table.minimum as usize;
+        if size > remaining {
+            return Err(Fault::TableLimit);
+        }
+        remaining -= size;
+        let mut cells = Vec::new();
+        if cells.try_reserve_exact(size).is_err() {
+            return Err(Fault::TableLimit);
+        }
+        cells.resize(size, table.initial);
+        tables.push(cells);
+    }
+    Ok(tables)
+}
+
+fn set_entry(
+    tables: &mut Vec<Vec<u64>>,
+    index: usize,
+    address: usize,
+    value: u64,
+    fault: Fault,
+) -> Result<(), Fault>
+    ensures {
+        elim result [
+          | Ok _ ↦ (cells : List ℕ) × (get_elem? tables.old index ≡ Some cells)
+              × (address < length cells)
+              × (tables.new ≡ set_elem tables.old index (set_elem cells address value))
+          | Err error ↦ (tables.new ≡ tables.old) × (((error ≡ types.InvalidState)
+              × (get_elem? tables.old index ≡ None))
+              ⊎ ((error ≡ fault) × (cells : List ℕ) × (get_elem? tables.old index ≡ Some cells)
+                  × (length cells ≤ address)))
+        ]
+    }
+{
+    let cells = tables.get(index).ok_or(InvalidState)?;
+    let size = cells.len();
+    if address >= size {
+        return Err(fault);
+    }
+    tables[index][address] = value;
+    Ok(())
+}
+
+ghost { from RattleWasm.Module use Table as ModelTable };
+ghost { from RattleWasm.Typing use table-type as table_type };
+ghost { from RattleWasm.Machine use fill-of as fill_of, init-of as init_of };
+
+fn table_fill(
+    tables: &mut Vec<Vec<u64>>,
+    index: usize,
+    target: usize,
+    value: u64,
+    count: usize,
+    budget: &mut usize,
+    fault: Fault,
+) -> Result<(), Fault>
+    ensures {
+        elim result [
+          | Ok _ ↦ (cells : List ℕ) × (get_elem? tables.old index ≡ Some cells)
+              × Access (length cells) target count true
+              × (tables.new ≡ set_elem tables.old index (fill_of cells target value count))
+              × (budget.new + count ≡ budget.old)
+          | Err e ↦ (tables.new ≡ tables.old) × (((e ≡ types.InvalidState)
+              × (get_elem? tables.old index ≡ None))
+              ⊎ ((e ≡ fault) × (cells : List ℕ) × (get_elem? tables.old index ≡ Some cells)
+                  × Access (length cells) target count false)
+              ⊎ (e ≡ types.Budget))
+        ]
+    }
+{
+    let cells = tables.get(index).ok_or(InvalidState)?;
+    if !memory::fits(cells.len(), target, count) {
+        return Err(fault);
+    }
+    *budget = budget.checked_sub(count).ok_or(Fault::Budget)?;
+    tables[index][target..target + count].fill(value);
+    Ok(())
+}
+
+fn table_copy(
+    tables: &mut Vec<Vec<u64>>,
+    dst: usize,
+    src: usize,
+    target: usize,
+    source: usize,
+    count: usize,
+    budget: &mut usize,
+    fault: Fault,
+) -> Result<(), Fault>
+    ensures {
+        elim result [
+          | Ok _ ↦ (out input : List ℕ) × (get_elem? tables.old dst ≡ Some out)
+              × (get_elem? tables.old src ≡ Some input)
+              × Access (length out) target count true
+              × Access (length input) source count true
+              × (tables.new ≡ set_elem tables.old dst (init_of out input target source count))
+              × (budget.new + count ≡ budget.old)
+          | Err e ↦ (tables.new ≡ tables.old) × (((e ≡ types.InvalidState)
+              × ((get_elem? tables.old dst ≡ None) ⊎ (get_elem? tables.old src ≡ None)))
+              ⊎ ((e ≡ fault) × (out input : List ℕ) × (get_elem? tables.old dst ≡ Some out)
+                  × (get_elem? tables.old src ≡ Some input)
+                  × (Access (length out) target count false ⊎ Access (length input) source count false))
+              ⊎ (e ≡ types.Budget))
+        ]
+    }
+{
+    let out = tables.get(dst).ok_or(InvalidState)?;
+    let input = tables.get(src).ok_or(InvalidState)?;
+    if !memory::fits(out.len(), target, count) || !memory::fits(input.len(), source, count) {
+        return Err(fault);
+    }
+    *budget = budget.checked_sub(count).ok_or(Fault::Budget)?;
+    if src == dst {
+        tables[dst].copy_within(source..source + count, target);
+    } else {
+        let entries = input[source..source + count].to_vec();
+        tables[dst][target..target + count].copy_from_slice(&entries);
+    }
+    Ok(())
+}
+
+ghost { from RattleWasm.Machine use entries-of as entries_of };
+
+const EMPTY_ENTRIES: [u64; 0] = [];
+
+fn entries(element: &crate::Element, dropped: bool) -> &[u64]
+    ensures { result.now ≡ entries_of (specs.element-of element.now) dropped }
+{
+    if dropped {
+        return &EMPTY_ENTRIES;
+    }
+    if element.passive {
+        element.entries.as_slice()
+    } else {
+        &EMPTY_ENTRIES
+    }
+}
+
+fn table_init(
+    tables: &mut Vec<Vec<u64>>,
+    dst: usize,
+    input: &[u64],
+    target: usize,
+    source: usize,
+    count: usize,
+    budget: &mut usize,
+    fault: Fault,
+) -> Result<(), Fault>
+    ensures {
+        elim result [
+          | Ok _ ↦ (out : List ℕ) × (get_elem? tables.old dst ≡ Some out)
+              × Access (length out) target count true
+              × Access (length input.now) source count true
+              × (tables.new ≡ set_elem tables.old dst (init_of out input.now target source count))
+              × (budget.new + count ≡ budget.old)
+          | Err e ↦ (tables.new ≡ tables.old) × (((e ≡ types.InvalidState)
+              × (get_elem? tables.old dst ≡ None))
+              ⊎ ((e ≡ fault) × (out : List ℕ) × (get_elem? tables.old dst ≡ Some out)
+                  × (Access (length out) target count false ⊎ Access (length input.now) source count false))
+              ⊎ (e ≡ types.Budget))
+        ]
+    }
+{
+    let out = tables.get(dst).ok_or(InvalidState)?;
+    if !memory::fits(out.len(), target, count) || !memory::fits(input.len(), source, count) {
+        return Err(fault);
+    }
+    *budget = budget.checked_sub(count).ok_or(Fault::Budget)?;
+    tables[dst][target..target + count].copy_from_slice(&input[source..source + count]);
+    Ok(())
+}
+
+pub(crate) fn same_types(x: &[ValueType], y: &[ValueType]) -> bool
+    ensures {
+        (result ≡ true → map specs.scalar x.now ≡ map specs.scalar y.now)
+        × (map specs.scalar x.now ≡ map specs.scalar y.now → result ≡ true)
+    }
+{
+    let count = x.len();
+    if count != y.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < count {
+        if !ValueType::eq(&x[index], &y[index]) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn indirect_target(
+    module: &Module<'_>,
+    tables: &[Vec<u64>],
+    ty: usize,
+    tab: usize,
+    addr: usize,
+    function: usize,
+    offset: usize,
+) -> Result<(usize, usize), Fault>
+    ensures {
+        (m : Model) → specs.Matches module.now m → Valid m →
+        elim result [
+          | Ok pair ↦ specs.Dispatched m tables.now ty tab addr pair.0 pair.1
+          | Err fault ↦ specs.DispatchError m tables.now ty tab addr fault
+        ]
+    }
+{
+    let expected = module.types.get(ty).ok_or(InvalidState)?;
+    let cells = tables.get(tab).ok_or(InvalidState)?;
+    let undefined = Fault::UndefinedElement { function, offset };
+    let raw = *cells.get(addr).ok_or(undefined)?;
+    if raw == 0 {
+        return Err(Fault::UninitializedElement {
+            function,
+            offset,
+            slot: addr,
+        });
+    }
+    let index = (raw - 1) as usize;
+    let actual = module.signature(index).ok_or(undefined)?;
+    if !same_types(&expected.parameters, &actual.parameters)
+        || !same_types(&expected.results, &actual.results)
+    {
+        return Err(Fault::IndirectType { function, offset });
+    }
+    Ok((index, expected.parameters.len()))
+}
+
+fn get_entry(
+    declarations: &[crate::Table],
+    tables: &[Vec<u64>],
+    index: usize,
+    address: usize,
+    fault: Fault,
+) -> Result<Value, Fault>
+    ensures {
+        elim result [
+          | Ok v ↦ (cells : List ℕ) × (get_elem? tables.now index ≡ Some cells)
+              × (get_elem? cells address ≡ Some (specs.value-bits v))
+              × (specs.value-bits v < 2 ^ 64)
+          | Err e ↦ ((e ≡ types.InvalidState) × ((t : ModelTable) (cells : List ℕ)
+              → get_elem? (map specs.table-of declarations.now) index ≡ Some t
+              → get_elem? tables.now index ≡ Some cells
+              → ((a n : ℕ) → get_elem? cells a ≡ Some n → specs.Fits (table_type t) n)
+              → ⊥))
+              ⊎ ((e ≡ fault) × (cells : List ℕ) × (get_elem? tables.now index ≡ Some cells)
+                  × (get_elem? cells address ≡ None))
+        ]
+    }
+{
+    let ty = declarations.get(index).ok_or(InvalidState)?;
+    let cells = tables.get(index).ok_or(InvalidState)?;
+    let bits = *cells.get(address).ok_or(fault)?;
+    if bits > 4294967296 {
+        return Err(InvalidState);
+    }
+    if !ty.external {
+        return Ok(if bits == 0 {
+            NullFunc
+        } else {
+            FuncRef((bits - 1) as u32)
+        });
+    }
+    if bits == 0 {
+        return Ok(ExternRef(None));
+    }
+    Ok(ExternRef(Some((bits - 1) as u32)))
+}
+
+fn table_size(
+    declarations: &[crate::Table],
+    tables: &[Vec<u64>],
+    index: usize,
+) -> Result<Value, Fault>
+    ensures {
+        elim result [
+          | Ok v ↦ (t : types.Table-Type) × (cells : List ℕ) × (get_elem? declarations.now index ≡ Some t)
+              × (get_elem? tables.now index ≡ Some cells) × (length cells < 2 ^ 32)
+              × (specs.value-bits v ≡ length cells)
+          | Err e ↦ (e ≡ types.InvalidState) × ((t : ModelTable) (cells : List ℕ)
+              → get_elem? (map specs.table-of declarations.now) index ≡ Some t
+              → get_elem? tables.now index ≡ Some cells
+              → length cells < 2 ^ 32 → ⊥)
+        ]
+    }
+{
+    let ty = declarations.get(index).ok_or(InvalidState)?;
+    let cells = tables.get(index).ok_or(InvalidState)?;
+    let size = cells.len();
+    if size > 4294967295 {
+        return Err(InvalidState);
+    }
+    Ok(if ty.wide {
+        I64(size as u64)
+    } else {
+        I32(size as u32)
+    })
+}
+
+fn table_room(tables: &[Vec<u64>], delta: usize) -> bool {
+    let mut remaining = 1_048_576usize;
+    for cells in tables {
+        let Some(next) = remaining.checked_sub(cells.len()) else {
+            return false;
+        };
+        remaining = next;
+    }
+    delta <= remaining
+}
+
+fn grow_cells(
+    cells: &mut Vec<u64>,
+    maximum: Option<u64>,
+    delta: usize,
+    entry: u64,
+    budget: &mut usize,
+) -> Result<u32, Fault>
+    ensures {
+        elim result [
+          | Ok previous ↦ ((previous ≡ 4294967295) × (cells.new ≡ cells.old)
+                  × (budget.new ≡ budget.old))
+              ⊎ ((previous ≡ length cells.old)
+                  × (previous + delta < 2 ^ 32)
+                  × ((bound : ℕ) → maximum ≡ Some bound → previous + delta ≤ bound)
+                  × (cells.new ≡ cells.old ++ repeated delta entry)
+                  × (budget.new + delta ≡ budget.old)
+                  × (previous < 4294967295))
+          | Err fault ↦ fault ≡ types.Budget
+        ]
+    }
+{
+    let old = cells.len();
+    if old > 1_048_576 || delta > 1_048_576 {
+        return Ok(u32::MAX);
+    }
+    let size = old + delta;
+    if let Some(bound) = maximum {
+        if size as u64 > bound {
+            return Ok(u32::MAX);
+        }
+    }
+    let remaining = budget.checked_sub(delta).ok_or(Fault::Budget)?;
+    if cells.try_reserve_exact(delta).is_err() {
+        return Ok(u32::MAX);
+    }
+    cells.resize(size, entry);
+    *budget = remaining;
+    Ok(old as u32)
+}
+
+fn table_grow(
+    declarations: &[crate::Table],
+    tables: &mut Vec<Vec<u64>>,
+    index: usize,
+    delta: usize,
+    entry: u64,
+    budget: &mut usize,
+) -> Result<Value, Fault>
+    ensures {
+        elim result [
+          | Ok v ↦ (t : types.Table-Type) × (get_elem? declarations.now index ≡ Some t)
+              × specs.AddressValue t.wide v
+              × TableGrowthResult (specs.table-of t) index delta entry (specs.value-bits v)
+                  tables.old tables.new budget.old budget.new
+          | Err e ↦ (e ≡ types.Budget) ⊎ ((e ≡ types.InvalidState)
+              × ((get_elem? declarations.now index ≡ None) ⊎ (get_elem? tables.old index ≡ None)))
+        ]
+    }
+{
+    let ty = declarations.get(index).ok_or(InvalidState)?;
+    if !table_room(tables, delta) {
+        return Ok(if ty.wide {
+            I64(u64::MAX)
+        } else {
+            I32(u32::MAX)
+        });
+    }
+    let cells = tables.get_mut(index).ok_or(InvalidState)?;
+    let old = grow_cells(cells, ty.maximum, delta, entry, budget)?;
+    if ty.wide && old == u32::MAX {
+        return Ok(I64(u64::MAX));
+    }
+    Ok(if ty.wide { I64(old as u64) } else { I32(old) })
+}
+
 #[derive(Drop)]
 pub struct Instance<'a> {
     module: &'a Module<'a>,
     globals: Vec<Value>,
     bytes: Vec<u8>,
+    dropped: Vec<usize>,
+    tables: Vec<Vec<u64>>,
+    dropped_elements: Vec<usize>,
+    extra: Vec<Vec<u8>>,
+}
+
+fn aligned(module: &Module<'_>) -> bool
+    ensures { result ≡ true → specs.Typed module.now }
+{
+    let bodies = module.bodies.as_slice();
+    let functions = module.functions.as_slice();
+    let count = bodies.len();
+    if count != functions.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < count {
+        if bodies[index].ty != functions[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn entry(module: &Module<'_>, name: Option<&str>) -> Option<usize>
+    ensures {
+        (index : ℕ) → result ≡ Some index
+            → Entry (map specs.export-of module.now.exports) module.now.initializer (specs.entry-name name) index
+    }
+{
+    match name {
+        Some(export) => module.export(export),
+        None => module.initializer,
+    }
 }
 
 impl<'a> Module<'a> {
@@ -149,27 +2430,68 @@ impl<'a> Module<'a> {
             (model : Model) → specs.Matches self.now model → Valid model →
             elim result [
               | Ok instance ↦ (instance.module.now ≡ self.now)
-                  × Instantiated model (specs.store-of instance.globals instance.bytes)
+                  × Instantiated model (specs.store-of instance.globals instance.bytes instance.dropped instance.tables instance.dropped_elements instance.extra)
               | Err _ ↦ ⊤
             ]
         }
     {
+        let mut instance = self.allocate()?;
+        if self.initializer.is_none() {
+            return Ok(instance);
+        }
+        if !aligned(self) {
+            return Err(InvalidState);
+        }
+        let output = instance.run_export(None, &[], DEFAULT_BUDGET, 0, MAX_FRAMES - 1)?;
+        if !output.is_empty() {
+            return Err(InvalidState);
+        }
+        Ok(instance)
+    }
+
+    fn allocate(&self) -> Result<Instance<'_>, Fault>
+        ensures {
+            (model : Model) → specs.Matches self.now model → Valid model →
+            elim result [
+              | Ok instance ↦ (instance.module.now ≡ self.now)
+                  × Allocated model (specs.store-of instance.globals instance.bytes instance.dropped instance.tables instance.dropped_elements instance.extra)
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let extra = memory::initialize_extra(self.memory, &self.extra, &self.data)?;
         let bytes = match self.memory {
-            Some(limits) => memory::initialize(limits, &self.data)?,
+            Some(limits) => memory::initialize(limits, &self.data, 0)?,
             None => Vec::new(),
         };
         let mut globals = Vec::new();
         for global in &self.globals {
             globals.push(match global.ty {
-                ValueType::I32 if global.bits < 1u64 << 32 => I32(global.bits as u32),
-                ValueType::I64 => I64(global.bits),
+                ValueType::I32 if global.bits < 1u128 << 32 => I32(global.bits as u32),
+                ValueType::I64 if global.bits < 1u128 << 64 => I64(global.bits as u64),
+                ValueType::F32 if global.bits < 1u128 << 32 => F32(global.bits as u32),
+                ValueType::F64 if global.bits < 1u128 << 64 => F64(global.bits as u64),
+                ValueType::V128 => V128(global.bits),
+                ValueType::FuncRef if global.bits == 0 => NullFunc,
+                ValueType::FuncRef if global.bits > 0 && global.bits <= 4294967296 => {
+                    FuncRef((global.bits - 1) as u32)
+                }
+                ValueType::ExternRef if global.bits == 0 => ExternRef(None),
                 _ => return Err(InvalidState),
             });
         }
+        let dropped = Vec::new();
+        let dropped_elements = Vec::new();
+        let mut tables = allocate_tables(&self.tables)?;
+        place_elements(&mut tables, &self.elements)?;
         Ok(Instance {
             module: self,
             globals,
             bytes,
+            dropped,
+            tables,
+            dropped_elements,
+            extra,
         })
     }
 }
@@ -179,9 +2501,13 @@ enum Label {
     Exit {
         base: usize,
         after: usize,
-        keep: bool,
+        keep: usize,
     },
-    Repeat { base: usize, entry: usize },
+    Repeat {
+        base: usize,
+        entry: usize,
+        keep: usize,
+    },
 }
 
 #[derive(Drop)]
@@ -215,6 +2541,10 @@ impl Frame {
                 ValueType::I32 => I32(0),
                 ValueType::I64 => I64(0),
                 ValueType::F32 => F32(0),
+                ValueType::F64 => F64(0),
+                ValueType::V128 => V128(0),
+                ValueType::FuncRef => NullFunc,
+                ValueType::ExternRef => ExternRef(None),
             });
         }
         Ok(Frame {
@@ -229,12 +2559,12 @@ impl Frame {
     fn branch(&mut self, depth: usize) -> Option<()>
         ensures frame { (self.new.function ≡ self.old.function) × (self.new.locals ≡ self.old.locals) }
         ensures ready {
-            BranchReady (λ base after keep. types.Exit base after keep) (λ base entry. types.Repeat base entry)
+            BranchReady (λ base after keep. types.Exit base after keep) (λ base entry keep. types.Repeat base entry keep)
                 self.old.labels self.old.stack depth → result ≡ Some tt
         }
         ensures taken {
             result ≡ Some tt →
-            Taken (λ base after keep. types.Exit base after keep) (λ base entry. types.Repeat base entry)
+            Taken (λ base after keep. types.Exit base after keep) (λ base entry keep. types.Repeat base entry keep)
                 self.old.labels self.old.stack depth
                 self.new.labels self.new.stack self.new.pc
         }
@@ -245,29 +2575,33 @@ impl Frame {
         }
         let index = count - depth - 1;
         let label = *self.labels.get(index)?;
+        let height = self.stack.len();
         match label {
-            Label::Repeat { base, entry } => {
-                if base > self.stack.len() {
+            Label::Repeat { base, entry, keep } => {
+                if keep > height {
                     return None;
                 }
+                let start = height - keep;
+                if base > start {
+                    return None;
+                }
+                let mut inputs = self.stack.split_off(start);
                 self.stack.truncate(base);
+                self.stack.append(&mut inputs);
                 self.labels.truncate(count - depth);
                 self.pc = entry;
             }
             Label::Exit { base, after, keep } => {
-                if base > self.stack.len() {
+                if keep > height {
                     return None;
                 }
-                if keep {
-                    if base == self.stack.len() {
-                        return None;
-                    }
-                    let value = self.stack.pop()?;
-                    self.stack.truncate(base);
-                    self.stack.push(value);
-                } else {
-                    self.stack.truncate(base);
+                let end = height - keep;
+                if base > end {
+                    return None;
                 }
+                let mut results = self.stack.split_off(end);
+                self.stack.truncate(base);
+                self.stack.append(&mut results);
                 self.labels.truncate(index);
                 self.pc = after;
             }
@@ -292,6 +2626,30 @@ impl Frame {
         Ok(())
     }
 
+    fn require_reference(&self, offset: usize) -> Result<(), Fault>
+        ensures {
+            elim result [
+              | Ok _ ↦ (xs : List types.execute-Value) × (v : types.execute-Value)
+                  × (self.now.stack ≡ xs ++ [ v ]) × (0 < specs.value-bits v)
+              | Err fault ↦ ((fault ≡ types.InvalidState) × (self.now.stack ≡ []))
+                  ⊎ ((fault ≡ specs.null-reference self.now.function offset)
+                    × (xs : List types.execute-Value) × (v : types.execute-Value)
+                    × (self.now.stack ≡ xs ++ [ v ]) × (specs.value-bits v ≡ 0))
+            ]
+        }
+    {
+        let Some((value, _)) = self.stack.as_slice().split_last() else {
+            return Err(InvalidState);
+        };
+        if value.bits() == 0 {
+            return Err(Fault::NullReference {
+                function: self.function,
+                offset,
+            });
+        }
+        Ok(())
+    }
+
     fn pop32(&mut self) -> Result<u32, Fault>
         ensures {
             elim result [
@@ -304,14 +2662,43 @@ impl Frame {
         }
     {
         match self.stack.pop() {
-            Some(I32(value)) => Ok(value),
-            Some(I64(value)) if value < 1 << 32 => Ok(value as u32),
-            Some(F32(value)) => Ok(value),
-            _ => Err(InvalidState),
+            Some(value) => {
+                let bits = value.bits();
+                if bits < 1 << 32 {
+                    Ok(bits as u32)
+                } else {
+                    Err(InvalidState)
+                }
+            }
+            None => Err(InvalidState),
         }
     }
 
     fn pop64(&mut self) -> Result<u64, Fault>
+        ensures {
+            elim result [
+              | Ok value ↦ (map specs.value-bits self.old.stack
+                    ≡ map specs.value-bits self.new.stack ++ [ value ])
+                  × (self.new.function ≡ self.old.function) × (self.new.pc ≡ self.old.pc)
+                  × (self.new.locals ≡ self.old.locals) × (self.new.labels ≡ self.old.labels)
+              | Err fault ↦ (fault ≡ types.InvalidState) × specs.Wide64 self.old.stack
+            ]
+        }
+    {
+        match self.stack.pop() {
+            Some(value) => {
+                let bits = value.bits();
+                if bits < 1 << 64 {
+                    Ok(bits as u64)
+                } else {
+                    Err(InvalidState)
+                }
+            }
+            None => Err(InvalidState),
+        }
+    }
+
+    fn pop128(&mut self) -> Result<u128, Fault>
         ensures {
             elim result [
               | Ok value ↦ (map specs.value-bits self.old.stack
@@ -323,17 +2710,95 @@ impl Frame {
         }
     {
         match self.stack.pop() {
-            Some(I64(value)) => Ok(value),
-            Some(I32(value)) => Ok(value as u64),
-            Some(F32(value)) => Ok(value as u64),
+            Some(value) => Ok(value.bits()),
             None => Err(InvalidState),
         }
     }
 }
 
+fn table_depth(bytes: &[u8], count: usize, fallback: usize, selector: u32) -> Result<usize, Fault>
+    ensures {
+        (xs rest : List ℕ) → length xs ≡ count → TableLabels bytes.now xs fallback rest
+          → result ≡ Ok (get_or xs selector fallback)
+    }
+{
+    let index = selector as usize;
+    if index >= count {
+        return Ok(fallback);
+    }
+    let mut input = crate::binary::Reader {
+        bytes,
+        end: bytes.len(),
+    };
+    let Ok(depth) = input.targets(index) else {
+        return Err(InvalidState)
+    };
+    Ok(depth)
+}
+
 impl<'a> Instance<'a> {
+    pub fn get_global(&self, name: &str) -> Option<Value>
+        ensures {
+            (value : types.execute-Value) → result ≡ Some value
+                → (index : ℕ) × ExportedGlobal (map specs.export-of self.now.module.now.exports) name.now index
+                    × (get_elem? self.now.globals index ≡ Some value)
+        }
+    {
+        for export in &self.module.exports {
+            if export.name == name {
+                if let crate::Target::Global(index) = export.target {
+                    return Some(*self.globals.get(index)?);
+                }
+                return None;
+            }
+        }
+        None
+    }
+
     pub fn memory_pages(&self) -> Option<u32> {
         self.module.memory.and_then(|_| memory::size(&self.bytes))
+    }
+
+    pub fn memory_bytes(&self, slot: usize) -> Option<&[u8]>
+        ensures {
+            elim result [
+              | Some bytes ↦ memory_at (specs.store-of self.now.globals self.now.bytes self.now.dropped self.now.tables self.now.dropped_elements self.now.extra) slot ≡ Some bytes.now
+              | None ↦ ⊤
+            ]
+        }
+    {
+        if slot == 0 {
+            self.module.memory?;
+            return Some(self.bytes.as_slice());
+        }
+        Some(self.extra.get(slot - 1)?.as_slice())
+    }
+
+    pub fn replace_memory(&mut self, slot: usize, source: &[u8]) -> Result<(), Fault>
+        ensures {
+            (self.new.module ≡ self.old.module) × elim result [
+              | Ok _ ↦ Synchronized
+                  (specs.store-of self.old.globals self.old.bytes self.old.dropped self.old.tables self.old.dropped_elements self.old.extra)
+                  slot source.now
+                  (specs.store-of self.new.globals self.new.bytes self.new.dropped self.new.tables self.new.dropped_elements self.new.extra)
+              | Err _ ↦ self.new ≡ self.old
+            ]
+        }
+    {
+        if slot == 0 {
+            self.module.memory.ok_or(Fault::NoMemory)?;
+            if self.bytes.len() != source.len() {
+                return Err(Fault::HostBounds);
+            }
+            self.bytes.as_mut_slice().copy_from_slice(source);
+            return Ok(());
+        }
+        let bytes = self.extra.get_mut(slot - 1).ok_or(Fault::NoMemory)?;
+        if bytes.len() != source.len() {
+            return Err(Fault::HostBounds);
+        }
+        bytes.as_mut_slice().copy_from_slice(source);
+        Ok(())
     }
 
     pub fn read_memory(&self, address: u32, output: &mut [u8]) -> Result<(), Fault>
@@ -341,7 +2806,9 @@ impl<'a> Instance<'a> {
             elim result [
               | Ok _ ↦ Access (length self.now.bytes) address (length output.old) true
                   × (output.new ≡ take (length output.old) (drop address self.now.bytes))
-              | Err _ ↦ output.new ≡ output.old
+              | Err fault ↦ (output.new ≡ output.old)
+                  × (((fault ≡ types.NoMemory) × (self.now.module.now.memory ≡ None))
+                  ⊎ ((fault ≡ types.HostBounds) × Access (length self.now.bytes) address (length output.old) false))
             ]
         }
     {
@@ -360,16 +2827,18 @@ impl<'a> Instance<'a> {
         ensures {
             (self.new.module ≡ self.old.module) × (self.new.globals ≡ self.old.globals)
             × elim result [
-              | Ok _ ↦ Written (specs.store-of self.old.globals self.old.bytes) address source.now
-                  (specs.store-of self.new.globals self.new.bytes)
-              | Err _ ↦ self.new.bytes ≡ self.old.bytes
+              | Ok _ ↦ Written (specs.store-of self.old.globals self.old.bytes self.old.dropped self.old.tables self.old.dropped_elements self.old.extra) address source.now
+                  (specs.store-of self.new.globals self.new.bytes self.new.dropped self.new.tables self.new.dropped_elements self.new.extra)
+              | Err fault ↦ (self.new ≡ self.old)
+                  × (((fault ≡ types.NoMemory) × (self.old.module.now.memory ≡ None))
+                  ⊎ ((fault ≡ types.HostBounds) × Access (length self.old.bytes) address (length source.now) false))
             ]
         }
     {
         if self.module.memory.is_none() {
             return Err(Fault::NoMemory);
         }
-        if !memory::store(&mut self.bytes, address as usize, source) {
+        if !memory::store(&mut self.bytes, address as u128, source) {
             return Err(Fault::HostBounds);
         }
         Ok(())
@@ -378,16 +2847,26 @@ impl<'a> Instance<'a> {
     pub fn grow_memory(&mut self, delta: u32) -> Result<u32, Fault>
         ensures {
             (self.new.module ≡ self.old.module) × (self.new.globals ≡ self.old.globals)
+            × (self.new.extra ≡ self.old.extra) × (self.new.tables ≡ self.old.tables)
+            × (self.new.dropped ≡ self.old.dropped) × (self.new.dropped_elements ≡ self.old.dropped_elements)
             × elim result [
               | Ok previous ↦ (previous ≡ length self.old.bytes / 65536)
                   × (self.new.bytes ≡ self.old.bytes ++ blank (delta * 65536))
-              | Err _ ↦ ⊤
+                  × (l : types.Limits) × (self.old.module.now.memory ≡ Some l)
+                  × (previous + delta ≤ l.maximum)
+              | Err fault ↦ (self.new ≡ self.old)
+                  × (((fault ≡ types.NoMemory) × (self.old.module.now.memory ≡ None))
+                  ⊎ ((l : types.Limits) × (self.old.module.now.memory ≡ Some l)
+                      × ((fault ≡ types.MemoryLimit)
+                      ⊎ ((fault ≡ types.InvalidState) × (l.wide ≡ false)
+                          × (4294967295 < length self.old.bytes / 65536)))))
             ]
         }
     {
         let limits = self.module.memory.ok_or(Fault::NoMemory)?;
         let mut budget = delta as usize;
-        let previous = memory::grow(&mut self.bytes, limits, delta, &mut budget)?;
+        let room = memory::has_room(self.bytes.len(), &self.extra, delta as u64);
+        let previous = memory::grow(&mut self.bytes, room, limits, delta as u64, &mut budget)?;
         if previous == u32::MAX {
             return Err(Fault::MemoryLimit);
         }
@@ -401,11 +2880,11 @@ impl<'a> Instance<'a> {
             → specs.Typed self.old.module.now →
             elim result [
               | Ok out ↦ Invocation model name.now (map specs.value-bits arguments.now)
-                  types.execute-DEFAULT_BUDGET (specs.store-of self.old.globals self.old.bytes)
-                  (specs.option-bits out) (specs.store-of self.new.globals self.new.bytes)
+                  types.execute-DEFAULT_BUDGET (specs.store-of self.old.globals self.old.bytes self.old.dropped self.old.tables self.old.dropped_elements self.old.extra)
+                  (specs.option-bits out) (specs.store-of self.new.globals self.new.bytes self.new.dropped self.new.tables self.new.dropped_elements self.new.extra)
               | Err fault ↦ specs.Stopped model name.now (map specs.value-bits arguments.now)
-                  types.execute-DEFAULT_BUDGET (specs.store-of self.old.globals self.old.bytes)
-                  (specs.store-of self.new.globals self.new.bytes) fault
+                  types.execute-DEFAULT_BUDGET (specs.store-of self.old.globals self.old.bytes self.old.dropped self.old.tables self.old.dropped_elements self.old.extra)
+                  (specs.store-of self.new.globals self.new.bytes self.new.dropped self.new.tables self.new.dropped_elements self.new.extra) fault
             ])
         }
     {
@@ -416,7 +2895,7 @@ impl<'a> Instance<'a> {
         &mut self,
         name: &str,
         arguments: &[Value],
-        mut budget: usize,
+        budget: usize,
     ) -> Result<Option<Value>, Fault>
         ensures {
             (self.new.module ≡ self.old.module)
@@ -424,18 +2903,94 @@ impl<'a> Instance<'a> {
             → specs.Typed self.old.module.now →
             elim result [
               | Ok out ↦ Invocation model name.now (map specs.value-bits arguments.now) budget
-                  (specs.store-of self.old.globals self.old.bytes) (specs.option-bits out)
-                  (specs.store-of self.new.globals self.new.bytes)
+                  (specs.store-of self.old.globals self.old.bytes self.old.dropped self.old.tables self.old.dropped_elements self.old.extra) (specs.option-bits out)
+                  (specs.store-of self.new.globals self.new.bytes self.new.dropped self.new.tables self.new.dropped_elements self.new.extra)
               | Err fault ↦ specs.Stopped model name.now (map specs.value-bits arguments.now) budget
-                  (specs.store-of self.old.globals self.old.bytes)
-                  (specs.store-of self.new.globals self.new.bytes) fault
+                  (specs.store-of self.old.globals self.old.bytes self.old.dropped self.old.tables self.old.dropped_elements self.old.extra)
+                  (specs.store-of self.new.globals self.new.bytes self.new.dropped self.new.tables self.new.dropped_elements self.new.extra) fault
+            ])
+        }
+    {
+        let mut results = self.run_export(Some(name), arguments, budget, 1, MAX_FRAMES - 1)?;
+        if results.len() > 1 {
+            return Err(Fault::Results);
+        }
+        Ok(results.pop())
+    }
+
+    pub fn invoke_many(
+        &mut self,
+        name: &str,
+        arguments: &[Value],
+        budget: usize,
+    ) -> Result<Vec<Value>, Fault>
+        ensures {
+            (self.new.module ≡ self.old.module)
+            × ((model : Model) → specs.Matches self.old.module.now model → Valid model
+            → specs.Typed self.old.module.now →
+            elim result [
+              | Ok out ↦ Invocation model name.now (map specs.value-bits arguments.now) budget
+                  (specs.store-of self.old.globals self.old.bytes self.old.dropped self.old.tables self.old.dropped_elements self.old.extra) (reverse (map specs.value-bits out))
+                  (specs.store-of self.new.globals self.new.bytes self.new.dropped self.new.tables self.new.dropped_elements self.new.extra)
+              | Err fault ↦ specs.Stopped model name.now (map specs.value-bits arguments.now) budget
+                  (specs.store-of self.old.globals self.old.bytes self.old.dropped self.old.tables self.old.dropped_elements self.old.extra)
+                  (specs.store-of self.new.globals self.new.bytes self.new.dropped self.new.tables self.new.dropped_elements self.new.extra) fault
+            ])
+        }
+    {
+        self.invoke_many_with_caller_limit(name, arguments, budget, MAX_FRAMES - 1)
+    }
+
+    pub fn invoke_many_with_caller_limit(
+        &mut self,
+        name: &str,
+        arguments: &[Value],
+        budget: usize,
+        caller_limit: usize,
+    ) -> Result<Vec<Value>, Fault>
+        ensures {
+            (self.new.module ≡ self.old.module)
+            × ((model : Model) → specs.Matches self.old.module.now model → Valid model
+            → specs.Typed self.old.module.now →
+            elim result [
+              | Ok out ↦ Invocation model name.now (map specs.value-bits arguments.now) budget
+                  (specs.store-of self.old.globals self.old.bytes self.old.dropped self.old.tables self.old.dropped_elements self.old.extra) (reverse (map specs.value-bits out))
+                  (specs.store-of self.new.globals self.new.bytes self.new.dropped self.new.tables self.new.dropped_elements self.new.extra)
+              | Err fault ↦ specs.Stopped model name.now (map specs.value-bits arguments.now) budget
+                  (specs.store-of self.old.globals self.old.bytes self.old.dropped self.old.tables self.old.dropped_elements self.old.extra)
+                  (specs.store-of self.new.globals self.new.bytes self.new.dropped self.new.tables self.new.dropped_elements self.new.extra) fault
+            ])
+        }
+    {
+        self.run_export(Some(name), arguments, budget, usize::MAX, caller_limit)
+    }
+
+    fn run_export(
+        &mut self,
+        name: Option<&str>,
+        arguments: &[Value],
+        mut budget: usize,
+        result_limit: usize,
+        caller_limit: usize,
+    ) -> Result<Vec<Value>, Fault>
+        ensures {
+            (self.new.module ≡ self.old.module)
+            × ((model : Model) → specs.Matches self.old.module.now model → Valid model
+            → specs.Typed self.old.module.now →
+            elim result [
+              | Ok out ↦ Entered model (specs.entry-name name) (map specs.value-bits arguments.now) budget
+                  (specs.store-of self.old.globals self.old.bytes self.old.dropped self.old.tables self.old.dropped_elements self.old.extra) (reverse (map specs.value-bits out))
+                  (specs.store-of self.new.globals self.new.bytes self.new.dropped self.new.tables self.new.dropped_elements self.new.extra)
+              | Err fault ↦ specs.EntryStopped model (specs.entry-name name) (map specs.value-bits arguments.now) budget
+                  (specs.store-of self.old.globals self.old.bytes self.old.dropped self.old.tables self.old.dropped_elements self.old.extra)
+                  (specs.store-of self.new.globals self.new.bytes self.new.dropped self.new.tables self.new.dropped_elements self.new.extra) fault
             ])
         }
     {
         let module = self.module;
-        let function = module.export(name).ok_or(Fault::MissingExport)?;
+        let function = entry(module, name).ok_or(Fault::MissingExport)?;
         let signature = module.signature(function).ok_or(InvalidState)?;
-        if signature.results.len() > 1 {
+        if signature.results.len() > result_limit {
             return Err(Fault::Results);
         }
         if arguments.len() != signature.parameters.len() {
@@ -445,15 +3000,28 @@ impl<'a> Instance<'a> {
             if value.ty() != *ty {
                 return Err(Fault::ArgumentType);
             }
+            if let FuncRef(index) = *value {
+                if index as usize >= module.functions.len() {
+                    return Err(Fault::ArgumentType);
+                }
+            }
         }
         let mut frame = Frame::enter(module, function, arguments.to_vec(), &mut budget)?;
         let mut callers: Vec<Frame> = Vec::new();
         'run: loop {
-            let Some(left) = budget.checked_sub(1) else { return Err(Fault::Budget) };
+            let Some(left) = budget.checked_sub(1) else {
+                return Err(Fault::Budget)
+            };
             budget = left;
-            let Some(body) = module.bodies.get(frame.function) else { return Err(InvalidState) };
-            let Some(instruction) = body.code.get(frame.pc) else { return Err(InvalidState) };
-            let Some(jump) = body.jumps.get(frame.pc) else { return Err(InvalidState) };
+            let Some(body) = module.bodies.get(frame.function) else {
+                return Err(InvalidState)
+            };
+            let Some(instruction) = body.code.get(frame.pc) else {
+                return Err(InvalidState)
+            };
+            let Some(jump) = body.jumps.get(frame.pc) else {
+                return Err(InvalidState)
+            };
             let jump = *jump;
             frame.pc += 1;
             let bounds = Fault::MemoryBounds {
@@ -468,20 +3036,21 @@ impl<'a> Instance<'a> {
                     function: frame.function,
                     offset: instruction.offset,
                 }),
-                Op::Block(result) => {
+                Op::Block(_) => {
                     frame.labels.push(Label::Exit {
-                        base: frame.stack.len(),
+                        base: frame.stack.len().saturating_sub(jump.inputs),
                         after: jump.after,
-                        keep: result.is_some(),
+                        keep: jump.outputs,
                     });
                 }
                 Op::Loop(_) => {
                     frame.labels.push(Label::Repeat {
-                        base: frame.stack.len(),
+                        base: frame.stack.len().saturating_sub(jump.inputs),
                         entry: frame.pc,
+                        keep: jump.inputs,
                     });
                 }
-                Op::If(result) => {
+                Op::If(_) => {
                     if frame.pop32()? == 0 {
                         let Some(otherwise) = jump.alternate else {
                             frame.pc = jump.after;
@@ -490,9 +3059,9 @@ impl<'a> Instance<'a> {
                         frame.pc = otherwise;
                     }
                     frame.labels.push(Label::Exit {
-                        base: frame.stack.len(),
+                        base: frame.stack.len().saturating_sub(jump.inputs),
                         after: jump.after,
-                        keep: result.is_some(),
+                        keep: jump.outputs,
                     });
                 }
                 Op::Else => {
@@ -517,10 +3086,7 @@ impl<'a> Instance<'a> {
                         .ok_or(InvalidState)?;
                     let mut results = frame.stack.split_off(start);
                     let Some(caller) = callers.pop() else {
-                        if results.len() > 1 {
-                            return Err(Fault::Results);
-                        }
-                        return Ok(results.pop());
+                        return Ok(results);
                     };
                     frame = caller;
                     if results.len() > MAX_OPERANDS.saturating_sub(frame.stack.len()) {
@@ -530,7 +3096,7 @@ impl<'a> Instance<'a> {
                     continue;
                 }
                 Op::Call(index) => {
-                    if callers.len() >= MAX_FRAMES - 1 {
+                    if callers.len() >= caller_limit {
                         return Err(Fault::FrameLimit);
                     }
                     let callee = module.signature(index).ok_or(InvalidState)?;
@@ -547,7 +3113,7 @@ impl<'a> Instance<'a> {
                 Op::Drop => {
                     frame.stack.pop().ok_or(InvalidState)?;
                 }
-                Op::Select => {
+                Op::Select(_) => {
                     let condition = frame.pop32()?;
                     let right = frame.stack.pop().ok_or(InvalidState)?;
                     let left = frame.stack.pop().ok_or(InvalidState)?;
@@ -579,22 +3145,28 @@ impl<'a> Instance<'a> {
                     signed,
                     offset,
                 } => {
-                    let address = frame.pop32()? as usize + offset as usize;
+                    let address = frame.pop64()? as u128 + offset as u128;
                     let bits = memory::load(&self.bytes, address, width, signed).ok_or(bounds)?;
                     frame.push(match ty {
                         ValueType::I32 => I32((bits % (1u64 << 32)) as u32),
                         ValueType::I64 => I64(bits),
-                        ValueType::F32 => return Err(InvalidState),
+                        ValueType::F32 => F32((bits % (1u64 << 32)) as u32),
+                        ValueType::F64 => F64(bits),
+                        ValueType::V128 | ValueType::FuncRef | ValueType::ExternRef => return Err(
+                            InvalidState,
+                        ),
                     })?;
                     continue;
                 }
                 Op::Store { ty, width, offset } => {
                     let bits = match ty {
                         ValueType::I32 => frame.pop32()? as u64,
-                        ValueType::I64 => frame.pop64()?,
-                        ValueType::F32 => return Err(InvalidState),
+                        ValueType::I64 | ValueType::F32 | ValueType::F64 => frame.pop64()?,
+                        ValueType::V128 | ValueType::FuncRef | ValueType::ExternRef => return Err(
+                            InvalidState,
+                        ),
                     };
-                    let address = frame.pop32()? as usize + offset as usize;
+                    let address = frame.pop64()? as u128 + offset as u128;
                     let data = bits.to_le_bytes();
                     let (source, _) = data.split_at_checked(width).ok_or(InvalidState)?;
                     if !memory::store(&mut self.bytes, address, source) {
@@ -603,19 +3175,23 @@ impl<'a> Instance<'a> {
                     continue;
                 }
                 Op::MemorySize => {
-                    frame.push(I32(memory::size(&self.bytes).ok_or(InvalidState)?))?
+                    frame.push(size_result(
+                        module.memory,
+                        memory::count(&self.bytes, module.memory).ok_or(InvalidState)?,
+                    ))?
                 }
                 Op::MemoryGrow => {
-                    let delta = frame.pop32()?;
+                    let delta = frame.pop64()?;
                     let limits = module.memory.ok_or(InvalidState)?;
-                    let previous = memory::grow(&mut self.bytes, limits, delta, &mut budget)?;
-                    frame.push(I32(previous))?;
+                    let room = memory::has_room(self.bytes.len(), &self.extra, delta);
+                    let previous = memory::grow(&mut self.bytes, room, limits, delta, &mut budget)?;
+                    frame.push(grow_result(module.memory, previous))?;
                     continue;
                 }
                 Op::MemoryCopy => {
-                    let length = frame.pop32()? as usize;
-                    let source = frame.pop32()?;
-                    let target = frame.pop32()? as usize;
+                    let length = frame.pop64()? as usize;
+                    let source = frame.pop64()?;
+                    let target = frame.pop64()? as usize;
                     memory::copy(
                         &mut self.bytes,
                         target,
@@ -627,9 +3203,9 @@ impl<'a> Instance<'a> {
                     continue;
                 }
                 Op::MemoryFill => {
-                    let length = frame.pop32()? as usize;
+                    let length = frame.pop64()? as usize;
                     let byte = frame.pop32()?;
-                    let target = frame.pop32()? as usize;
+                    let target = frame.pop64()? as usize;
                     memory::fill(
                         &mut self.bytes,
                         target,
@@ -642,9 +3218,25 @@ impl<'a> Instance<'a> {
                 }
                 Op::I32Const(bits) => frame.push(I32(bits))?,
                 Op::I64Const(bits) => frame.push(I64(bits))?,
-                Op::I32Eqz | Op::I32Clz | Op::I32Ctz | Op::I32Extend8S => {
+                Op::I32Eqz
+                | Op::I32Clz
+                | Op::I32Ctz
+                | Op::I32Extend8S
+                | Op::I32Popcnt
+                | Op::I32Extend16S
+                | Op::F32Abs
+                | Op::F32Neg
+                | Op::F32ReinterpretI32
+                | Op::F32Ceil
+                | Op::F32Floor
+                | Op::F32Trunc
+                | Op::F32Nearest
+                | Op::F32Sqrt => {
                     let n = frame.pop32()? as u64;
-                    frame.push(I32((unary(instruction.op, n) % (1u64 << 32)) as u32))?;
+                    frame.push(numeric32(
+                        instruction.op,
+                        (unary(instruction.op, n) % (1u64 << 32)) as u32,
+                    ))?;
                 }
                 Op::I64ExtendI32S | Op::I64ExtendI32U => {
                     let n = frame.pop32()? as u64;
@@ -666,25 +3258,85 @@ impl<'a> Instance<'a> {
                 | Op::I32Or
                 | Op::I32Xor
                 | Op::I32Shl
-                | Op::I32ShrU => {
+                | Op::I32ShrU
+                | Op::I32GtS
+                | Op::I32LeS
+                | Op::I32GeS
+                | Op::I32ShrS
+                | Op::I32Rotl
+                | Op::I32Rotr
+                | Op::I32DivS
+                | Op::I32RemS
+                | Op::F32Eq
+                | Op::F32Ne
+                | Op::F32Lt
+                | Op::F32Gt
+                | Op::F32Le
+                | Op::F32Ge
+                | Op::F32Copysign
+                | Op::F32Add
+                | Op::F32Sub
+                | Op::F32Mul
+                | Op::F32Div
+                | Op::F32Min
+                | Op::F32Max => {
                     let right = frame.pop32()?;
                     let left = frame.pop32()?;
-                    let zero = Fault::DivideByZero {
-                        function: frame.function,
-                        offset: instruction.offset,
-                    };
-                    let value = binary32(instruction.op, left, right).ok_or(zero)?;
-                    frame.push(I32(value))?;
+                    let fault = division_fault(right as u64, frame.function, instruction.offset);
+                    let value = binary32(instruction.op, left, right).ok_or(fault)?;
+                    frame.push(numeric32(instruction.op, value))?;
                 }
-                Op::I64Eqz | Op::I32WrapI64 => {
+                Op::I64Eqz
+                | Op::I32WrapI64
+                | Op::F32ConvertI32U
+                | Op::F32ConvertI64S
+                | Op::F32ConvertI64U
+                | Op::F32DemoteF64 => {
                     let n = frame.pop64()?;
-                    frame.push(I32((unary(instruction.op, n) % (1u64 << 32)) as u32))?;
+                    frame.push(numeric32(
+                        instruction.op,
+                        (unary(instruction.op, n) % (1u64 << 32)) as u32,
+                    ))?;
                 }
-                Op::I64Clz | Op::I64Ctz => {
+                Op::I64Clz
+                | Op::I64Ctz
+                | Op::I64Popcnt
+                | Op::I64Extend8S
+                | Op::I64Extend16S
+                | Op::I64Extend32S
+                | Op::F64Abs
+                | Op::F64Neg
+                | Op::F64Ceil
+                | Op::F64Floor
+                | Op::F64Trunc
+                | Op::F64Nearest
+                | Op::F64Sqrt
+                | Op::F64ReinterpretI64
+                | Op::I64ReinterpretF64
+                | Op::F64ConvertI32S
+                | Op::F64ConvertI32U
+                | Op::F64ConvertI64S
+                | Op::F64ConvertI64U
+                | Op::F64PromoteF32 => {
                     let n = frame.pop64()?;
-                    frame.push(I64(unary(instruction.op, n)))?;
+                    frame.push(numeric64(instruction.op, unary(instruction.op, n)))?;
                 }
-                Op::I64Eq | Op::I64Ne | Op::I64LtU | Op::I64GtU | Op::I64LeU | Op::I64GeU => {
+                Op::I64Eq
+                | Op::I64Ne
+                | Op::I64LtU
+                | Op::I64GtU
+                | Op::I64LeU
+                | Op::I64GeU
+                | Op::I64LtS
+                | Op::I64GtS
+                | Op::I64LeS
+                | Op::I64GeS
+                | Op::F64Eq
+                | Op::F64Ne
+                | Op::F64Lt
+                | Op::F64Gt
+                | Op::F64Le
+                | Op::F64Ge => {
                     let right = frame.pop64()?;
                     let left = frame.pop64()?;
                     let value = binary64(instruction.op, left, right).ok_or(InvalidState)?;
@@ -699,15 +3351,24 @@ impl<'a> Instance<'a> {
                 | Op::I64Or
                 | Op::I64Xor
                 | Op::I64Shl
-                | Op::I64ShrU => {
+                | Op::I64ShrU
+                | Op::I64ShrS
+                | Op::I64Rotl
+                | Op::I64Rotr
+                | Op::I64DivS
+                | Op::I64RemS
+                | Op::F64Copysign
+                | Op::F64Add
+                | Op::F64Sub
+                | Op::F64Mul
+                | Op::F64Div
+                | Op::F64Min
+                | Op::F64Max => {
                     let right = frame.pop64()?;
                     let left = frame.pop64()?;
-                    let zero = Fault::DivideByZero {
-                        function: frame.function,
-                        offset: instruction.offset,
-                    };
-                    let value = binary64(instruction.op, left, right).ok_or(zero)?;
-                    frame.push(I64(value))?;
+                    let fault = division_fault(right, frame.function, instruction.offset);
+                    let value = binary64(instruction.op, left, right).ok_or(fault)?;
+                    frame.push(numeric64(instruction.op, value))?;
                 }
                 Op::F32ConvertI32S => {
                     let bits = signed_f32_bits(frame.pop32()?);
@@ -718,6 +3379,461 @@ impl<'a> Instance<'a> {
                     let bits = frame.pop32()?;
                     frame.push(I32(bits))?;
                 }
+                Op::Nop => {}
+                Op::F32Const(bits) => frame.push(F32(bits))?,
+                Op::F64Const(bits) => frame.push(F64(bits))?,
+                Op::Saturate(code) => {
+                    let raw = frame.pop64()?;
+                    frame.push(saturated(code, raw))?;
+                }
+                Op::Truncate(code) => {
+                    let input = frame.pop64()?;
+                    let converted = truncate(code, input, frame.function, instruction.offset)?;
+                    frame.push(converted)?;
+                }
+                Op::V128Const(bits) => frame.push(V128(bits))?,
+                Op::Vector(code) => {
+                    if crate::binary::vector_single(code) {
+                        let input = frame.pop128()?;
+                        frame.push(unary_vector(code, input))?;
+                    } else {
+                        let right = frame.pop128()?;
+                        let left = frame.pop128()?;
+                        frame.push(V128(vector_result(code, left, right)))?;
+                    }
+                }
+                Op::Lane(code, i) => {
+                    if crate::binary::replacing(code) {
+                        let replacement = frame.pop128()?;
+                        let original = frame.pop128()?;
+                        frame.push(V128(put_lane(code, i, original, replacement)))?;
+                    } else {
+                        let source = frame.pop128()?;
+                        frame.push(get_lane(code, i, source))?;
+                    }
+                }
+                Op::Shuffle(pattern) => {
+                    let second = frame.pop128()?;
+                    let first = frame.pop128()?;
+                    frame.push(V128(shuffle(first, second, pattern)))?;
+                }
+                Op::Bitselect => {
+                    let mask = frame.pop128()?;
+                    let off = frame.pop128()?;
+                    let on = frame.pop128()?;
+                    frame.push(V128(bitselect(on, off, mask)))?;
+                }
+                Op::VectorLoad(load_code, load_offset, load_memory) => {
+                    let load_address = frame.pop64()? as u128 + load_offset as u128;
+                    let load_width = crate::binary::vmem_width(load_code);
+                    let load_fault = memory::vector_fault(&self.extra, load_memory, bounds);
+                    let load_bits = memory::load_vector(
+                        &self.bytes,
+                        &self.extra,
+                        load_memory,
+                        load_address,
+                        load_width,
+                    )
+                    .ok_or(load_fault)?;
+                    frame.push(V128(vloaded(load_code, load_bits)))?;
+                    continue;
+                }
+                Op::VectorLoadLane(insert_code, insert_offset, insert_index, insert_memory) => {
+                    let insert_vector = frame.pop128()?;
+                    let insert_address = frame.pop64()? as u128 + insert_offset as u128;
+                    let insert_width = crate::binary::vmem_width(insert_code);
+                    let insert_fault = memory::vector_fault(&self.extra, insert_memory, bounds);
+                    let insert_bits = memory::load_vector(
+                        &self.bytes,
+                        &self.extra,
+                        insert_memory,
+                        insert_address,
+                        insert_width,
+                    )
+                    .ok_or(insert_fault)?;
+                    frame.push(V128(vinsert(
+                        insert_code,
+                        insert_index,
+                        insert_vector,
+                        insert_bits,
+                    )))?;
+                    continue;
+                }
+                Op::VectorStore(store_code, store_offset, store_index, store_memory) => {
+                    let store_vector = frame.pop128()?;
+                    let store_address = frame.pop64()? as u128 + store_offset as u128;
+                    let store_width = crate::binary::vmem_width(store_code);
+                    let store_bits = vstored(store_code, store_index, store_vector);
+                    let store_fault = memory::vector_fault(&self.extra, store_memory, bounds);
+                    if !memory::store_vector(
+                        &mut self.bytes,
+                        &mut self.extra,
+                        store_memory,
+                        store_address,
+                        store_width,
+                        store_bits,
+                    ) {
+                        return Err(store_fault);
+                    }
+                    continue;
+                }
+                Op::Relaxed(code) => match crate::binary::relaxed_arity(code) {
+                    1 => {
+                        let unary_x = frame.pop128()?;
+                        frame.push(V128(relaxed_result(code, unary_x, 0, 0)))?;
+                    }
+                    2 => {
+                        let binary_y = frame.pop128()?;
+                        let binary_x = frame.pop128()?;
+                        frame.push(V128(relaxed_result(code, binary_x, binary_y, 0)))?;
+                    }
+                    _ => {
+                        let ternary_z = frame.pop128()?;
+                        let ternary_y = frame.pop128()?;
+                        let ternary_x = frame.pop128()?;
+                        frame.push(V128(relaxed_result(code, ternary_x, ternary_y, ternary_z)))?;
+                    }
+                },
+                Op::BrTable(targets, count, fallback) => {
+                    let selector = frame.pop32()?;
+                    let selected = table_depth(targets, count, fallback, selector)?;
+                    if selected != frame.labels.len() {
+                        frame.branch(selected).ok_or(InvalidState)?;
+                        continue;
+                    }
+                    let returning = module.signature(frame.function).ok_or(InvalidState)?;
+                    let base = frame
+                        .stack
+                        .len()
+                        .checked_sub(returning.results.len())
+                        .ok_or(InvalidState)?;
+                    let mut output = frame.stack.split_off(base);
+                    let Some(parent) = callers.pop() else {
+                        return Ok(output);
+                    };
+                    frame = parent;
+                    if output.len() > MAX_OPERANDS.saturating_sub(frame.stack.len()) {
+                        return Err(Fault::OperandLimit);
+                    }
+                    frame.stack.append(&mut output);
+                    continue;
+                }
+                Op::ReturnCall(index) => {
+                    let target_sig = module.signature(index).ok_or(InvalidState)?;
+                    let tail_base = frame
+                        .stack
+                        .len()
+                        .checked_sub(target_sig.parameters.len())
+                        .ok_or(InvalidState)?;
+                    let actuals = frame.stack.split_off(tail_base);
+                    frame = Frame::enter(module, index, actuals, &mut budget)?;
+                    continue;
+                }
+                Op::MemoryInit(index) => {
+                    let init_count = frame.pop32()? as usize;
+                    let init_source = frame.pop32()? as usize;
+                    let init_target = frame.pop64()? as usize;
+                    let init_segment = module.data.get(index).ok_or(InvalidState)?;
+                    let init_dropped = is_dropped(index, &self.dropped);
+                    let init_data = payload(*init_segment, init_dropped);
+                    memory::init(
+                        &mut self.bytes,
+                        init_data,
+                        init_target,
+                        init_source,
+                        init_count,
+                        &mut budget,
+                        bounds,
+                    )?;
+                    continue;
+                }
+                Op::DataDrop(index) => {
+                    let drop_segment = module.data.get(index).ok_or(InvalidState)?;
+                    mark(index, &mut self.dropped);
+                    continue;
+                }
+                Op::RefNull(ty) => frame.push(null_ref(ty))?,
+                Op::RefIsNull => {
+                    let reference = frame.pop128()?;
+                    frame.push(I32(is_null(reference)))?;
+                }
+                Op::TableGet(index) => {
+                    let read_at = frame.pop64()?;
+                    let read_fault = Fault::TableBounds {
+                        function: frame.function,
+                        offset: instruction.offset,
+                    };
+                    let read_entry = get_entry(
+                        &self.module.tables,
+                        &self.tables,
+                        index,
+                        read_at as usize,
+                        read_fault,
+                    )?;
+                    frame.push(read_entry)?;
+                    continue;
+                }
+                Op::TableSet(index) => {
+                    let entry_bits = frame.pop64()?;
+                    let write_at = frame.pop64()?;
+                    let write_fault = Fault::TableBounds {
+                        function: frame.function,
+                        offset: instruction.offset,
+                    };
+                    set_entry(
+                        &mut self.tables,
+                        index,
+                        write_at as usize,
+                        entry_bits,
+                        write_fault,
+                    )?;
+                    continue;
+                }
+                Op::TableSize(index) => {
+                    let table_length = table_size(&self.module.tables, &self.tables, index)?;
+                    frame.push(table_length)?;
+                    continue;
+                }
+                Op::TableFill(index) => {
+                    let fill_count = frame.pop64()? as usize;
+                    let fill_entry = frame.pop64()?;
+                    let fill_at = frame.pop64()? as usize;
+                    let fill_fault = Fault::TableBounds {
+                        function: frame.function,
+                        offset: instruction.offset,
+                    };
+                    table_fill(
+                        &mut self.tables,
+                        index,
+                        fill_at,
+                        fill_entry,
+                        fill_count,
+                        &mut budget,
+                        fill_fault,
+                    )?;
+                    continue;
+                }
+                Op::TableCopy(dst, src) => {
+                    let copy_count = frame.pop64()? as usize;
+                    let copy_from = frame.pop64()? as usize;
+                    let copy_to = frame.pop64()? as usize;
+                    let copy_fault = Fault::TableBounds {
+                        function: frame.function,
+                        offset: instruction.offset,
+                    };
+                    table_copy(
+                        &mut self.tables,
+                        dst,
+                        src,
+                        copy_to,
+                        copy_from,
+                        copy_count,
+                        &mut budget,
+                        copy_fault,
+                    )?;
+                    continue;
+                }
+                Op::TableGrow(index) => {
+                    let grow_count = frame.pop64()? as usize;
+                    let grow_entry = frame.pop64()?;
+                    let grow_previous = table_grow(
+                        &module.tables,
+                        &mut self.tables,
+                        index,
+                        grow_count,
+                        grow_entry,
+                        &mut budget,
+                    )?;
+                    frame.push(grow_previous)?;
+                    continue;
+                }
+                Op::TableInit(elem, dst) => {
+                    let item_count = frame.pop32()? as usize;
+                    let item_source = frame.pop32()? as usize;
+                    let item_target = frame.pop64()? as usize;
+                    let item_segment = module.elements.get(elem).ok_or(InvalidState)?;
+                    let item_dropped = is_dropped(elem, &self.dropped_elements);
+                    let item_data = entries(item_segment, item_dropped);
+                    let item_fault = Fault::TableBounds {
+                        function: frame.function,
+                        offset: instruction.offset,
+                    };
+                    table_init(
+                        &mut self.tables,
+                        dst,
+                        item_data,
+                        item_target,
+                        item_source,
+                        item_count,
+                        &mut budget,
+                        item_fault,
+                    )?;
+                    continue;
+                }
+                Op::ElemDrop(elem) => {
+                    let drop_element = module.elements.get(elem).ok_or(InvalidState)?;
+                    mark(elem, &mut self.dropped_elements);
+                    continue;
+                }
+                Op::CallIndirect(ty, tab) => {
+                    let slot = frame.pop64()?;
+                    let dispatch = indirect_target(
+                        module,
+                        &self.tables,
+                        ty,
+                        tab,
+                        slot as usize,
+                        frame.function,
+                        instruction.offset,
+                    )?;
+                    if callers.len() >= caller_limit {
+                        return Err(Fault::FrameLimit);
+                    }
+                    let base = frame
+                        .stack
+                        .len()
+                        .checked_sub(dispatch.1)
+                        .ok_or(InvalidState)?;
+                    let inputs = frame.stack.split_off(base);
+                    callers.push(frame);
+                    frame = Frame::enter(module, dispatch.0, inputs, &mut budget)?;
+                    continue;
+                }
+                Op::ReturnCallIndirect(ty, tab) => {
+                    let tail_slot = frame.pop64()?;
+                    let target = indirect_target(
+                        module,
+                        &self.tables,
+                        ty,
+                        tab,
+                        tail_slot as usize,
+                        frame.function,
+                        instruction.offset,
+                    )?;
+                    let indirect_base = frame
+                        .stack
+                        .len()
+                        .checked_sub(target.1)
+                        .ok_or(InvalidState)?;
+                    let tail_inputs = frame.stack.split_off(indirect_base);
+                    frame = Frame::enter(module, target.0, tail_inputs, &mut budget)?;
+                    continue;
+                }
+                Op::ExtraLoad {
+                    ty,
+                    width,
+                    signed,
+                    offset,
+                    memory,
+                } => {
+                    let read_address = frame.pop64()? as u128 + offset as u128;
+                    let readable = self.extra.get(memory).ok_or(InvalidState)?;
+                    let read_bits = memory::load(readable, read_address, width, signed).ok_or(
+                        bounds,
+                    )?;
+                    frame.push(match ty {
+                        ValueType::I32 => I32((read_bits % (1u64 << 32)) as u32),
+                        ValueType::I64 => I64(read_bits),
+                        ValueType::F32 => F32((read_bits % (1u64 << 32)) as u32),
+                        ValueType::F64 => F64(read_bits),
+                        ValueType::V128 | ValueType::FuncRef | ValueType::ExternRef => return Err(
+                            InvalidState,
+                        ),
+                    })?;
+                    continue;
+                }
+                Op::ExtraStore {
+                    ty,
+                    width,
+                    offset,
+                    memory,
+                } => {
+                    let write_bits = frame.pop64()?;
+                    let write_address = frame.pop64()? as u128 + offset as u128;
+                    let write_data = write_bits.to_le_bytes();
+                    let (write_source, _) = write_data.split_at_checked(width).ok_or(InvalidState)?;
+                    let writable = self.extra.get_mut(memory).ok_or(InvalidState)?;
+                    if !memory::store(writable, write_address, write_source) {
+                        return Err(bounds);
+                    }
+                    continue;
+                }
+                Op::ExtraSize(memory) => {
+                    let size_limits = *module.extra.get(memory).ok_or(InvalidState)?;
+                    let sized = self.extra.get(memory).ok_or(InvalidState)?;
+                    let measured = memory::count(sized, Some(size_limits)).ok_or(InvalidState)?;
+                    frame.push(size_result(Some(size_limits), measured))?;
+                    continue;
+                }
+                Op::ExtraGrow(memory) => {
+                    let increase = frame.pop64()?;
+                    let grow_limits = *module.extra.get(memory).ok_or(InvalidState)?;
+                    let available = memory::has_room(self.bytes.len(), &self.extra, increase);
+                    let growing = self.extra.get_mut(memory).ok_or(InvalidState)?;
+                    let original_pages = memory::grow(
+                        growing,
+                        available,
+                        grow_limits,
+                        increase,
+                        &mut budget,
+                    )?;
+                    frame.push(grow_result(Some(grow_limits), original_pages))?;
+                    continue;
+                }
+                Op::IndexedCopy(dst, src) => {
+                    let transfer_count = frame.pop64()? as usize;
+                    let transfer_source = frame.pop64()? as usize;
+                    let transfer_target = frame.pop64()? as usize;
+                    memory::copy_indexed(
+                        &mut self.bytes,
+                        &mut self.extra,
+                        dst,
+                        src,
+                        transfer_target,
+                        transfer_source,
+                        transfer_count,
+                        &mut budget,
+                        bounds,
+                    )?;
+                    continue;
+                }
+                Op::ExtraFill(memory) => {
+                    let fill_count = frame.pop64()? as usize;
+                    let fill_byte = frame.pop32()?;
+                    let fill_target = frame.pop64()? as usize;
+                    let filled = self.extra.get_mut(memory).ok_or(InvalidState)?;
+                    memory::fill(
+                        filled,
+                        fill_target,
+                        (fill_byte % 256) as u8,
+                        fill_count,
+                        &mut budget,
+                        bounds,
+                    )?;
+                    continue;
+                }
+                Op::ExtraInit(index, memory) => {
+                    let range_count = frame.pop32()? as usize;
+                    let range_source = frame.pop32()? as usize;
+                    let range_target = frame.pop64()? as usize;
+                    let range_segment = module.data.get(index).ok_or(InvalidState)?;
+                    let range_dropped = is_dropped(index, &self.dropped);
+                    let range_data = payload(*range_segment, range_dropped);
+                    let initialized = self.extra.get_mut(memory).ok_or(InvalidState)?;
+                    memory::init(
+                        initialized,
+                        range_data,
+                        range_target,
+                        range_source,
+                        range_count,
+                        &mut budget,
+                        bounds,
+                    )?;
+                    continue;
+                }
+                Op::RefFunc(index) => frame.push(FuncRef((index % 4294967296) as u32))?,
+                Op::Throw(tag) => return Err(Fault::Exception { tag }),
+                Op::RefAsNonNull => frame.require_reference(instruction.offset)?,
             }
         }
     }

@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 pub mod Binary
+pub mod Lanes
 pub mod Numeric
 pub mod Typing
 pub mod Execution
@@ -10,23 +11,685 @@ pub mod Module
 pub mod Machine
 pub mod Pair
 pub mod Memory
+pub mod I31
+pub mod CoreSyntax
+pub mod CoreText
+pub mod CoreBinary
+pub mod CoreTypes
+pub mod CoreValid
+pub mod CoreState
+pub mod CoreControl
+pub mod CoreStorage
+pub mod CoreScalar
+pub mod CoreVector
+pub mod CoreReferences
+pub mod CoreHeap
+pub mod CoreExceptions
+pub mod CoreImports
+pub mod CoreInstances
+pub mod CoreLimits
+pub mod CoreProgress
+pub mod CorePublic
 from Prim use ⊥
-from Prim.Native.Nat use suc, ℕ
+from Prim.Native.Nat use suc, zero, ℕ
 from RattleWasm.Binary use
-    Signed32, Unsigned, bounded, continued, more, negative, positive, terminal, width
+    BrTable, Signed32, TableLabels, Unsigned, bounded, byte, continued, continued64, entry,
+    fallback, more, negative, negative64, positive, positive64, table, terminal, terminal64,
+    unsigned-rest, width
 from RattleWasm.Execution use
-    Invoke, Trace, add-stack, copies, declared, discard, early, finish, get-local, group, invoke,
-    literal, none-left, one-export, returned, running, set-local, single-context, step, stop,
-    trapped, unary-step, zero-divisor
+    Invoke, Trace, add-stack, binary-trap, copies, declared, discard, early, finish, get-local,
+    group, invoke, literal, none-left, one-export, returned, running, set-local, single-context,
+    step, stop, trapped, unary-step
+from RattleWasm.Machine use
+    Callee, Frame, Instantiated, Run, Step, Store, active, again-table, back-table, branch-table,
+    by-end, callee, data-drop, elem-drop, elements-none, elements-put, elements-skip, exit, faulted,
+    finished, frame, halt, indirect, indirect-fault, init-fault, invocation, load-extra,
+    memory-init, memory-refuse, missing-function, next as advance, no-slot, no-start, null-fault,
+    null-slot, out, out-table, ref-as-non-null, ref-func, ref-null, repeat, started, store-extra,
+    store-extra-fault, table-copy, table-copy-fault, table-fill, table-fill-fault, table-get,
+    table-get-fault, table-init, table-init-fault, table-set, table-set-fault, table-size,
+    tail-call as recur, tail-indirect, throw-tag, thrown, without-memory, wrong-type
+from RattleWasm.Module use
+    Constant, Content, DataEntry, Decodes, Memories, Module as Model, Valid, bounded-wide,
+    constant-element, data-content, data-entry-wide, data-extra-wide, decoded as module-decoded,
+    done, element-active-indices, element-index, element-offset, element-passive-expressions,
+    elements-content, empty, export-content, exports-in-range, extra-memory, extra-memory-export,
+    function-constant, function-type, i64-constant, implicit-table, in-range, initialized-table,
+    item, known, magic, memories-content, memory-zero, null-constant, references, start,
+    start-content, table-export, table-extern, table32, table32-max, table64, table64-max,
+    tables-content, tag-entry, tag-export, tag-extern, tags-content, type-content, unbounded-entry,
+    unbounded-entry-wide, uncounted, value-type, vector
 from RattleWasm.Numeric use Scalar, convert, div32, div64, reinterpret, rem32, rem64
 from RattleWasm.Typing use
-    Body, Context, add32, block, br, br-if, const, end, fallthrough, get, i32, i64, leave, loop,
-    next, set, trap, unary-op
+    Body, Context, Expression, TableTypes, add32, aligned, block, bottom, br, br-if, br-table,
+    const, data-drop as check-drop, default-type, elem-drop as check-elem-drop, end, entry-type,
+    externref, f32, f64, fallthrough, funcref, get, heap-extern, heap-noextern, heap-nofunc, i32,
+    i64, indexed-extra, indirect as check-indirect, leave, load, load-extra as check-extra-load,
+    loop, memory-init as check-init, memory-size, mixed-type, next,
+    ref-as-non-null as check-non-null, ref-as-non-null-bottom, ref-func as check-ref-func,
+    ref-is-null, ref-null as check-null, select, set, single-default, single-entry,
+    store-extra as check-extra-store, table-copy as check-copy, table-fill as check-fill,
+    table-get as check-get, table-init as check-table-init, table-set as check-set,
+    table-size as check-size, tail-call, tail-indirect as check-tail-indirect,
+    throw-tag as check-throw, trap, unary-op, written-short
 from native.List use get_elem?
-from std.Bool use false
+from std.Bool use false, true
 from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
 from std.Option use none, some
 from std.Path use refl, ◌≡◌
+
+abbrev tag-module : Model
+tag-module = record empty {
+  types = [ record { parameters = [ i32 ]; results = [] } ];
+  tags = [ 0 ];
+  exports = [ record { name = []; target = tag-extern 0 } ];
+}
+
+pub tag-declarations :
+    Decodes (magic ++ [ 1, 5, 1, 96, 1, 127, 0, 13, 3, 1, 0, 0, 7, 4, 1, 0, 4, 0 ]) tag-module
+tag-declarations =
+    module-decoded
+      (known
+        (known
+          (known start (byte omega) omega omega (
+            type-content (
+              vector (byte omega) (
+                item
+                  (function-type (vector (byte omega) (item value-type done))
+                    (vector (byte omega) done))
+                  done))))
+          (byte omega) omega omega
+          (tags-content (vector (byte omega) (item (tag-entry (byte omega) refl refl) done))))
+        (byte omega) omega omega
+        (export-content
+          (vector (byte omega) (item (tag-export (byte omega) omega refl (byte omega)) done))))
+      uncounted
+
+pub tag-export-bounds :
+    (exports-in-range tag-module tag-module.exports ≡ true)
+    × (in-range tag-module (tag-extern 1) ≡ false)
+tag-export-bounds = (refl, refl)
+
+pub throw-body :
+    Body
+      (record (single-context []) { types = tag-module.types; tags = tag-module.tags })
+      [ 65, 42, 8, 0, 11 ]
+throw-body =
+    next (const (positive omega omega λ last. absurd omega))
+      (next (check-throw {before = []} (byte omega) refl refl refl) end)
+
+pub uncaught-throw : (st : Store) (cs : List Frame)
+    → Step tag-module (active (frame 1 [ 8, 0, 11 ] [ 42 ] [] []) cs st) (thrown 0 st)
+uncaught-throw st cs = throw-tag (byte omega)
+
+abbrev table-module : Model
+table-module = record empty {
+  tables = [
+    record { external = false; wide = false; minimum = 0; maximum = none; initial = 0 },
+    record { external = true; wide = false; minimum = 1; maximum = some 1; initial = 0 },
+    record { external = true; wide = true; minimum = 2; maximum = none; initial = 0 },
+    record { external = false; wide = true; minimum = 3; maximum = some 4; initial = 0 },
+  ];
+  exports = [ record { name = []; target = table-extern 3 } ];
+}
+
+pub table-declarations :
+    Decodes
+      (magic ++ [ 4, 20, 4, 112, 0, 128, 128, 128, 128, 128, 0, 111, 1, 1, 1, 111, 4, 2, 112, 5, 3,
+        4, 7, 4, 1, 0, 1, 3 ])
+      table-module
+table-declarations =
+    module-decoded
+      (known
+        (known start (byte omega) omega omega (
+          tables-content (
+            vector (byte omega) (
+              item
+                (implicit-table (
+                  table32 written-short
+                    (continued64 omega omega omega (
+                      continued64 omega omega omega (
+                        continued64 omega omega omega (
+                          continued64 omega omega omega
+                            (continued64 omega omega omega (terminal64 omega omega λ _. omega))))))
+                    omega))
+                (item
+                  (implicit-table (
+                    table32-max written-short (terminal64 omega omega λ _. omega)
+                      (terminal64 omega omega λ _. omega) omega omega))
+                  (item
+                    (implicit-table (table64 written-short (terminal64 omega omega λ h. omega h)))
+                    (item
+                      (implicit-table (
+                        table64-max written-short (terminal64 omega omega λ h. omega h)
+                          (terminal64 omega omega λ h. omega h) omega))
+                      done)))))))
+        (byte omega) omega omega
+        (export-content
+          (vector (byte omega) (item (table-export (byte omega) omega refl (byte omega)) done))))
+      uncounted
+
+pub table-export-bounds :
+    (exports-in-range table-module table-module.exports ≡ true)
+    × (in-range table-module (table-extern 4) ≡ false)
+table-export-bounds = (refl, refl)
+
+abbrev table-store : Store
+table-store = record {
+  globals = [];
+  memory = [];
+  extra = [];
+  dropped = [];
+  tables = [ [], [ 0 ], [ 0, 0 ], [ 0, 0, 0 ] ];
+  dropped-elements = [];
+}
+
+pub tables-initialized : Instantiated table-module table-store
+tables-initialized = no-start (without-memory refl refl refl elements-none) refl
+
+abbrev indirect-module : Model
+indirect-module = record table-module {
+  types = [
+    record { parameters = []; results = [] },
+    record { parameters = [ i32 ]; results = [ i32 ] },
+  ];
+  functions = [ 1 ];
+  codes = [ record { locals = []; code = [ 32, 0, 11 ] } ];
+}
+
+abbrev startup : Model
+startup = record table-module {
+  types = [ record { parameters = []; results = [] } ];
+  functions = [ 0 ];
+  codes = [ record { locals = []; code = [ 11 ] } ];
+}
+
+abbrev initialized-module : Model
+initialized-module = record startup {
+  tables = [ record { external = false; wide = false; minimum = 2; maximum = none; initial = 1 } ];
+  exports = [];
+}
+
+pub initialized-section :
+    Content 4
+      [ 1, 64, 0, 112, 0, 2, 210, 0, 11 ]
+      (record initialized-module { tables = [] })
+      initialized-module none none
+initialized-section = tables-content (
+    vector (byte omega) (
+      item
+        (initialized-table
+          {t = record { external = false; wide = false; minimum = 2; maximum = none; initial = 0 }}
+          (table32 written-short (terminal64 omega omega λ h. omega h) omega)
+          (function-constant (byte omega) omega))
+        done))
+
+pub initialized-cells :
+    Instantiated initialized-module (record table-store { tables = [ [ 1, 1 ] ] })
+initialized-cells = no-start (without-memory refl refl refl elements-none) refl
+
+pub initialized-ref-body :
+    Body
+      (record (single-context []) { refs = references [] [] [] initialized-module.tables })
+      [ 210, 0, 209, 11 ]
+initialized-ref-body =
+    next (check-ref-func (byte omega) omega (2, 0, [ 1 ], refl, refl)) (next (ref-is-null refl) end)
+
+pub start-section : Content 8 [ 0 ] startup (record startup { initializer = some 0 }) none none
+start-section = start-content (byte omega) refl refl
+
+pub start-runs : Instantiated (record startup { initializer = some 0 }) table-store
+start-runs =
+    started {budget = 1} (without-memory refl refl refl elements-none)
+      (invocation {i = 0} refl (callee refl refl refl) refl (advance (out by-end) halt))
+
+pub missing-start : Valid (record startup { initializer = some 1 }) → ⊥
+missing-start v = grind (v.starting 1 refl).1
+
+pub wrong-start-type : Valid (record indirect-module { initializer = some 0 }) → ⊥
+wrong-start-type v = grind ((v.starting 0 refl).1, (v.starting 0 refl).2)
+
+abbrev indirect-store : Store
+indirect-store = record table-store { tables = [ [], [ 0 ], [ 0, 0 ], [ 0, 1, 2 ] ] }
+
+pub indirect-types :
+    Expression
+      (record (single-context []) { types = indirect-module.types; tables = table-module.tables })
+      [] 11
+      [ 17, 1, 3, 19, 1, 0, 11 ]
+      [ i64, i32, i32 ]
+      [] []
+indirect-types =
+    next (check-indirect {s = [ i32 ]} (byte omega) (byte omega) refl refl refl)
+      (next (check-tail-indirect {s = []} (byte omega) (byte omega) refl refl refl refl) end)
+
+pub indirect-frames :
+    Step indirect-module
+      (active (frame 1 [ 17, 1, 3, 11 ] [ 1, 42, 7 ] [] []) [] indirect-store)
+      (active (frame 1 [ 32, 0, 11 ] [] [ 42 ] []) [ frame 1 [ 11 ] [ 7 ] [] [] ] indirect-store)
+    × Step indirect-module
+        (active (frame 1 [ 19, 1, 3, 11 ] [ 1, 42, 7 ] [] []) [] indirect-store)
+        (active (frame 1 [ 32, 0, 11 ] [] [ 42 ] []) [] indirect-store)
+indirect-frames =
+    (indirect {i = 0} (byte omega) (byte omega) refl refl refl (callee refl refl refl) omega,
+      tail-indirect {i = 0} (byte omega) (byte omega) refl refl refl (callee refl refl refl) omega)
+
+pub indirect-traps :
+    Step indirect-module
+      (active (frame 1 [ 17, 1, 3 ] [ 3, 42 ] [] []) [] indirect-store)
+      (faulted indirect-store)
+    × Step indirect-module
+        (active (frame 1 [ 19, 1, 3 ] [ 0, 42 ] [] []) [] indirect-store)
+        (faulted indirect-store)
+    × Step indirect-module
+        (active (frame 0 [ 17, 0, 3 ] [ 1 ] [] []) [] indirect-store)
+        (faulted indirect-store)
+    × Step indirect-module
+        (active (frame 1 [ 19, 1, 3 ] [ 2, 42 ] [] []) [] indirect-store)
+        (faulted indirect-store)
+indirect-traps = (indirect-fault (inl refl) (byte omega) (byte omega) refl refl (no-slot refl),
+    indirect-fault (inr refl) (byte omega) (byte omega) refl refl (null-slot refl),
+    indirect-fault (inl refl) (byte omega) (byte omega) refl refl
+      (wrong-type {i = 0} refl refl refl λ h. cc h),
+    indirect-fault (inr refl) (byte omega) (byte omega) refl refl
+      (missing-function {i = 1} refl refl))
+
+abbrev before-elements : Model
+before-elements = record table-module { functions = [ 0 ] }
+
+abbrev after-elements : Model
+after-elements = record before-elements {
+  elements = [
+    record { active = none; offset = 0; external = true; passive = true; entries = [ 0 ] },
+    record { active = some 3; offset = 1; external = false; passive = false; entries = [ 1 ] },
+  ];
+}
+
+pub null-constants :
+    Constant 0 funcref [ 208, 115, 11 ] 0 [] × Constant 0 externref [ 208, 114, 11 ] 0 []
+null-constants = (null-constant heap-nofunc, null-constant heap-noextern)
+
+pub nofunc-body : Body (single-context []) [ 208, 115, 209, 11 ]
+nofunc-body = next (check-null heap-nofunc) (next (ref-is-null refl) end)
+
+pub noextern-step : (st : Store) (cs : List Frame)
+    → Step empty
+        (active (frame 1 [ 208, 114, 11 ] [] [] []) cs st)
+        (active (frame 1 [ 11 ] [ 0 ] [] []) cs st)
+noextern-step st cs = ref-null heap-noextern
+
+pub non-null-func-body :
+    Body
+      (record (single-context []) { refs = references [] [] [] initialized-module.tables })
+      [ 210, 0, 212, 209, 11 ]
+non-null-func-body =
+    next (check-ref-func (byte omega) omega (2, 0, [ 1 ], refl, refl))
+      (next (check-non-null refl) (next (ref-is-null refl) end))
+
+pub null-extern-body : Body (single-context []) [ 208, 114, 212, 209, 11 ]
+null-extern-body =
+    next (check-null heap-noextern) (next (check-non-null refl) (next (ref-is-null refl) end))
+
+pub unreachable-non-null-body : Body (single-context []) [ 0, 212, 11 ]
+unreachable-non-null-body = next trap (next ref-as-non-null-bottom end)
+
+pub non-null-func-step : (st : Store) (cs : List Frame)
+    → Step initialized-module
+        (active (frame 1 [ 212, 209, 11 ] [ 1 ] [] []) cs st)
+        (active (frame 1 [ 209, 11 ] [ 1 ] [] []) cs st)
+non-null-func-step st cs = ref-as-non-null omega
+
+pub null-extern-step : (st : Store) (cs : List Frame)
+    → Step empty (active (frame 1 [ 212, 209, 11 ] [ 0 ] [] []) cs st) (faulted st)
+null-extern-step st cs = null-fault
+
+pub element-section :
+    Content 9
+      [ 2, 5, 111, 1, 208, 111, 11, 2, 3, 66, 1, 11, 0, 1, 0 ]
+      before-elements after-elements none none
+element-section = elements-content (
+    vector (byte omega) (
+      item
+        (element-passive-expressions (byte omega) written-short
+          (vector (byte omega) (item (constant-element (null-constant heap-extern)) done)))
+        (item
+          (element-active-indices (byte omega) (byte omega)
+            (element-offset refl refl (inl (i64-constant (positive64 omega omega λ h. omega h))))
+            (vector (byte omega) (item (element-index (byte omega) omega) done)))
+          done)))
+
+pub element-initialization :
+    Instantiated after-elements
+      (record table-store { tables = [ [], [ 0 ], [ 0, 0 ], [ 0, 1, 0 ] ] })
+element-initialization =
+    no-start
+      (without-memory refl refl refl
+        (elements-skip refl (elements-put refl refl omega elements-none)))
+      refl
+
+pub element-ref-body :
+    Body
+      (record (single-context []) {
+        refs =
+            references after-elements.globals after-elements.exports after-elements.elements
+              after-elements.tables;
+      })
+      [ 210, 0, 209, 11 ]
+element-ref-body =
+    next (check-ref-func (byte omega) omega (4, 0, [ 1 ], refl, refl)) (next (ref-is-null refl) end)
+
+pub element-ref-step :
+    Step after-elements
+      (active (frame 1 [ 210, 0, 209, 11 ] [] [] []) [] table-store)
+      (active (frame 1 [ 209, 11 ] [ 1 ] [] []) [] table-store)
+element-ref-step = ref-func (byte omega)
+
+pub element-types :
+    Expression
+      (record (single-context []) { tables = table-module.tables; element-types = [ true, false ] })
+      [] 11
+      [ 252, 12, 0, 2, 252, 13, 0, 11 ]
+      [ i32, i32, i64 ]
+      [] []
+element-types =
+    next (check-table-init (byte omega) (byte omega) (byte omega) refl refl)
+      (next (check-elem-drop (byte omega) (byte omega) refl) end)
+
+pub table-init-drop-trap :
+    Run after-elements 5
+      (active
+        (frame 0
+          [ 252, 12, 0, 2, 252, 13, 0, 252, 13, 0, 252, 12, 0, 2, 252, 12, 0, 2 ]
+          [ 1, 0, 1, 0, 0, 2, 1, 0, 0 ]
+          [] [])
+        []
+        (record table-store { tables = [ [], [ 0 ], [ 0, 42 ], [ 0, 0, 0 ] ]; dropped = [ 0 ] }))
+      (faulted (record table-store { dropped = [ 0 ]; dropped-elements = [ 0 ] }))
+table-init-drop-trap =
+    advance
+      (table-init (byte omega) (byte omega) (byte omega) refl refl omega omega
+        λ i n h. elim i [ zero ↦ grind h | suc _ ↦ grind h ])
+      (advance (elem-drop (byte omega) (byte omega) refl) (
+        advance (elem-drop (byte omega) (byte omega) refl) (
+          advance
+            (table-init (byte omega) (byte omega) (byte omega) refl refl omega omega
+              λ _ _ h. grind h)
+            (advance (table-init-fault (byte omega) (byte omega) (byte omega) refl refl (inr omega))
+              halt))))
+
+pub table-init-bounds :
+    Step after-elements
+      (active (frame 0 [ 252, 12, 0, 2 ] [ 1, 0, 2 ] [] []) [] table-store)
+      (faulted table-store)
+    × Step after-elements
+        (active (frame 0 [ 252, 12, 1, 3 ] [ 1, 0, 0 ] [] []) [] table-store)
+        (faulted table-store)
+table-init-bounds = (table-init-fault (byte omega) (byte omega) (byte omega) refl refl (inl omega),
+    table-init-fault (byte omega) (byte omega) (byte omega) refl refl (inr omega))
+
+pub table-access :
+    Run table-module 3
+      (active (frame 0 [ 38, 2, 37, 2, 252, 16, 2 ] [ 42, 1, 1 ] [] []) [] table-store)
+      (active
+        (frame 0 [] [ 2, 42 ] [] [])
+        []
+        (record table-store { tables = [ [], [ 0 ], [ 0, 42 ], [ 0, 0, 0 ] ] }))
+table-access = advance (table-set (byte omega) refl omega) (
+    advance (table-get (byte omega) refl refl omega)
+      (advance (table-size (byte omega) (byte omega) refl refl omega) halt))
+
+pub table-bounds :
+    Step table-module (active (frame 0 [ 37, 0 ] [ 0 ] [] []) [] table-store) (faulted table-store)
+    × Step table-module
+        (active (frame 0 [ 38, 3 ] [ 0, 3 ] [] []) [] table-store)
+        (faulted table-store)
+table-bounds = (table-get-fault (byte omega) refl refl, table-set-fault (byte omega) refl omega)
+
+pub bulk-table-types :
+    Expression
+      (record (single-context []) { tables = table-module.tables })
+      [] 11
+      [ 252, 17, 2, 252, 14, 1, 2, 11 ]
+      [ i64, externref, i64, i32, i64, i32 ]
+      [] []
+bulk-table-types =
+    next (check-fill (byte omega) (byte omega) refl)
+      (next (check-copy (byte omega) (byte omega) (byte omega) refl refl refl) end)
+
+pub bulk-table-access :
+    Run table-module 2
+      (active (frame 0 [ 252, 17, 2, 252, 14, 1, 2 ] [ 2, 300, 0, 1, 1, 0 ] [] []) [] table-store)
+      (active
+        (frame 0 [] [] [] [])
+        []
+        (record table-store { tables = [ [], [ 300 ], [ 300, 300 ], [ 0, 0, 0 ] ] }))
+bulk-table-access =
+    advance (table-fill (byte omega) (byte omega) refl omega)
+      (advance (table-copy (byte omega) (byte omega) (byte omega) refl refl omega omega) halt)
+
+pub overlapping-table-copy :
+    Step table-module
+      (active
+        (frame 0 [ 252, 14, 3, 3 ] [ 2, 0, 1 ] [] [])
+        []
+        (record table-store { tables = [ [], [ 0 ], [ 0, 0 ], [ 1, 2, 3 ] ] }))
+      (active
+        (frame 0 [] [] [] [])
+        []
+        (record table-store { tables = [ [], [ 0 ], [ 0, 0 ], [ 1, 1, 2 ] ] }))
+overlapping-table-copy = table-copy (byte omega) (byte omega) (byte omega) refl refl omega omega
+
+pub bulk-table-bounds :
+    Step table-module
+      (active (frame 0 [ 252, 17, 2 ] [ 2, 42, 1 ] [] []) [] table-store)
+      (faulted table-store)
+    × Step table-module
+        (active (frame 0 [ 252, 14, 1, 2 ] [ 2, 0, 0 ] [] []) [] table-store)
+        (faulted table-store)
+    × Step table-module
+        (active (frame 0 [ 252, 14, 2, 1 ] [ 2, 0, 0 ] [] []) [] table-store)
+        (faulted table-store)
+bulk-table-bounds = (table-fill-fault (byte omega) (byte omega) refl omega,
+    table-copy-fault (byte omega) (byte omega) (byte omega) refl refl (inl omega),
+    table-copy-fault (byte omega) (byte omega) (byte omega) refl refl (inr omega))
+
+pub wide-table-access :
+    Expression
+      (record (single-context []) { tables = table-module.tables })
+      [] 11
+      [ 37, 3, 252, 16, 3, 11 ]
+      [ i64 ]
+      [ i64, funcref ]
+      []
+wide-table-access =
+    next (check-get (byte omega) refl) (next (check-size (byte omega) (byte omega) refl) end)
+
+pub table-access-body :
+    Body
+      (record (single-context []) { tables = table-module.tables })
+      [ 65, 0, 65, 0, 37, 1, 38, 1, 252, 16, 1, 11 ]
+table-access-body = next (const (positive omega omega λ _. omega)) (
+    next (const (positive omega omega λ _. omega)) (
+      next (check-get (byte omega) refl) (
+        next (check-set (byte omega) refl) (next (check-size (byte omega) (byte omega) refl) end))))
+
+abbrev multi : Model
+multi = record empty {
+  memory = some (record { minimum = 0; maximum = 65536; wide = false });
+  extra = [ record { minimum = 1; maximum = 281474976710656; wide = true } ];
+  exports = [ record { name = []; target = extra-memory 0 } ];
+  segments = [ record { idx = 1; address = some 0; bytes = [ 42 ] } ];
+}
+
+pub multi-decoded :
+    Decodes
+      (magic ++ [ 5, 5, 2, 0, 0, 4, 1, 7, 4, 1, 0, 2, 1, 11, 8, 1, 2, 1, 66, 0, 11, 1, 42 ])
+      multi
+multi-decoded =
+    module-decoded
+      (known
+        (known
+          (known start (byte omega) omega omega (
+            memories-content (byte omega)
+              (unbounded-entry (terminal64 omega omega λ _. omega) omega)
+              (item (unbounded-entry-wide (terminal64 omega omega λ _. omega) omega) done)))
+          (byte omega) omega omega
+          (export-content (
+            vector (byte omega)
+              (item (extra-memory-export (byte omega) omega refl (byte omega)) done))))
+        (byte omega) omega omega
+        (data-content (
+          vector (byte omega) (
+            item
+              (data-extra-wide (byte omega) (byte omega) refl
+                (inl (i64-constant (positive64 omega omega λ _. omega))) (byte omega) omega)
+              done))))
+      uncounted
+
+pub multi-export-bounds :
+    (exports-in-range multi multi.exports ≡ true) × (in-range multi (extra-memory 1) ≡ false)
+multi-export-bounds = (refl, refl)
+
+pub multi-typed :
+    Expression
+      (record (single-context []) { memory = true; extra = [ true ] })
+      [] 11
+      [ 58, 64, 1, 0, 45, 64, 1, 0, 11 ]
+      [ i32, i64, i64 ]
+      [ i32 ]
+      []
+multi-typed =
+    next
+      (check-extra-store refl refl omega
+        (indexed-extra (byte omega) omega omega (byte omega) omega
+          (terminal64 omega omega λ _. omega))
+        (inl refl))
+      (next
+        (check-extra-load refl refl omega
+          (indexed-extra (byte omega) omega omega (byte omega) omega
+            (terminal64 omega omega λ _. omega))
+          (inl refl))
+        end)
+
+pub multi-run : (st : Store) (others : List (List ℕ))
+    → Run multi 2
+        (active
+          (frame 1 [ 58, 64, 1, 0, 45, 64, 1, 0 ] [ 7, 0, 0 ] [] [])
+          []
+          (record st { extra = [ 42 ] ∷ others }))
+        (active (frame 1 [] [ 7 ] [] []) [] (record st { extra = [ 7 ] ∷ others }))
+multi-run st others =
+    advance
+      (store-extra {memory = [ 7 ]} refl omega
+        (indexed-extra (byte omega) omega omega (byte omega) omega
+          (terminal64 omega omega λ _. omega))
+        refl (omega, refl))
+      (advance
+        (load-extra refl omega
+          (indexed-extra (byte omega) omega omega (byte omega) omega
+            (terminal64 omega omega λ _. omega))
+          refl omega)
+        halt)
+
+pub multi-fault : (st : Store)
+    → Step multi
+        (active (frame 1 [ 58, 64, 1, 0 ] [ 7, 1 ] [] []) [] (record st { extra = [ [ 42 ] ] }))
+        (faulted (record st { extra = [ [ 42 ] ] }))
+multi-fault st =
+    store-extra-fault refl omega
+      (indexed-extra (byte omega) omega omega (byte omega) omega
+        (terminal64 omega omega λ _. omega))
+      refl omega
+
+abbrev wide-module : Model
+wide-module = record empty { memory = some (record { minimum = 1; maximum = 1; wide = true }) }
+
+pub wide-limits : Memories [ 1, 5, 1, 1 ] wide-module.memory []
+wide-limits =
+    bounded-wide (byte omega) (terminal64 omega omega λ _. omega)
+      (terminal64 omega omega λ _. omega) omega omega
+
+pub wide-segment :
+    DataEntry true [] []
+      [ 0, 66, 127, 11, 1, 42 ]
+      (record { idx = 0; address = some 18446744073709551615; bytes = [ 42 ] })
+      []
+wide-segment =
+    data-entry-wide refl (memory-zero (byte omega))
+      (inl (i64-constant (negative64 omega omega omega λ _. omega))) (byte omega) omega
+
+pub wide-load :
+    Body
+      (record (single-context []) { memory = true; wide = true; results = [ i32 ] })
+      [ 63, 0, 40, 2, 128, 128, 128, 128, 16, 11 ]
+wide-load = next (memory-size refl (byte omega)) (
+    next
+      (load refl refl omega
+        (aligned (byte omega) omega omega (
+          continued64 omega omega omega (
+            continued64 omega omega omega (
+              continued64 omega omega omega
+                (continued64 omega omega omega (terminal64 omega omega λ last. absurd omega))))))
+        (inl refl))
+      end)
+
+pub wide-refusal : (st : Store)
+    → Step wide-module
+        (active (frame 1 [ 64, 0 ] [ 1 ] [] []) [] st)
+        (active (frame 1 [] [ 18446744073709551615 ] [] []) [] st)
+wide-refusal st = memory-refuse (byte omega)
+
+abbrev pub passive : Model
+passive = record empty {
+  declared = some 1;
+  memory = some (record { minimum = 1; maximum = 1; wide = false });
+  segments = [ record { idx = 0; address = none; bytes = [ 42, 43 ] } ];
+}
+
+pub init-drop-body :
+    Body
+      (record (single-context []) { results = []; memory = true; declared = some 1 })
+      [ 65, 0, 65, 1, 65, 1, 252, 8, 0, 0, 252, 9, 0, 11 ]
+init-drop-body = next (const (positive omega omega λ _. omega)) (
+    next (const (positive omega omega λ _. omega)) (
+      next (const (positive omega omega λ _. omega)) (
+        next (check-init refl (byte omega) (byte omega) (byte omega) refl omega)
+          (next (check-drop (byte omega) (byte omega) refl omega) end))))
+
+pub init-drop-trap :
+    Run passive 5
+      (active
+        (frame 0
+          [ 252, 8, 0, 0, 252, 9, 0, 252, 9, 0, 252, 8, 0, 0, 252, 8, 0, 0 ]
+          [ 1, 1, 0, 0, 0, 2, 1, 0, 1 ]
+          [] [])
+        []
+        (record {
+          globals = [];
+          memory = [ 0, 7 ];
+          extra = [];
+          dropped = [];
+          tables = [];
+          dropped-elements = [];
+        }))
+      (faulted (record {
+        globals = [];
+        memory = [ 43, 7 ];
+        extra = [];
+        dropped = [ 0 ];
+        tables = [];
+        dropped-elements = [];
+      }))
+init-drop-trap =
+    advance
+      (memory-init (byte omega) (byte omega) (byte omega) refl omega omega
+        λ i b h. elim i [ zero ↦ grind h | suc _ ↦ grind h ])
+      (advance (data-drop (byte omega) (byte omega) refl) (
+        advance (data-drop (byte omega) (byte omega) refl) (
+          advance
+            (memory-init (byte omega) (byte omega) (byte omega) refl omega omega λ _ _ h. grind h)
+            (advance (init-fault (byte omega) (byte omega) (byte omega) refl (inr omega)) halt))))
 
 pub padded-size : (tail : List ℕ) → Unsigned 5 (138 ∷ 0 ∷ tail) 10 tail
 padded-size _ = continued {high = 0} omega omega omega (terminal omega omega λ _. omega)
@@ -105,7 +768,29 @@ unary = record {
   results = [ i32 ];
   globals = [];
   memory = false;
+  wide = false;
+  extra = [];
+  declared = none;
+  tables = [];
+  element-types = [];
+  refs = [];
+  tags = [];
+  types = [];
 }
+
+pub tail-recursive : Body unary [ 32, 0, 18, 0, 11 ]
+tail-recursive =
+    next (get (terminal omega omega λ _. omega) refl)
+      (next (tail-call {index = 0} {s = []} (terminal omega omega λ _. omega) refl refl) end)
+
+pub tail-reentry : {m : Model} {cs : List Frame} {st : Store} {x : ℕ}
+    → Callee m 0
+        (record { parameters = [ i32 ]; results = [ i32 ] })
+        (record { locals = []; code = [ 32, 0, 18, 0, 11 ] })
+    → Step m
+        (active (frame 1 [ 18, 0, 11 ] [ x ] [ x ] []) cs st)
+        (active (frame 1 [ 32, 0, 18, 0, 11 ] [] [ x ] []) cs st)
+tail-reentry cal = recur (terminal omega omega λ _. omega) cal omega
 
 pub conversion : Body unary [ 32, 0, 178, 188, 11 ]
 conversion =
@@ -125,16 +810,16 @@ abbrev ZeroTrap : ℕ → Type 0
 ZeroTrap op = (rest s ls : List ℕ) (n : ℕ) → Trace 1 (running (op ∷ rest) (0 ∷ n ∷ s) ls) trapped
 
 pub divide-trap : ZeroTrap 110
-divide-trap _ _ _ _ = step (zero-divisor div32 refl) stop
+divide-trap _ _ _ _ = step (binary-trap div32 refl) stop
 
 pub remainder-trap : ZeroTrap 112
-remainder-trap _ _ _ _ = step (zero-divisor rem32 refl) stop
+remainder-trap _ _ _ _ = step (binary-trap rem32 refl) stop
 
 pub divide64-trap : ZeroTrap 128
-divide64-trap _ _ _ _ = step (zero-divisor div64 refl) stop
+divide64-trap _ _ _ _ = step (binary-trap div64 refl) stop
 
 pub remainder64-trap : ZeroTrap 130
-remainder64-trap _ _ _ _ = step (zero-divisor rem64 refl) stop
+remainder64-trap _ _ _ _ = step (binary-trap rem64 refl) stop
 
 pub nested-block-value : Body unary [ 65, 1, 2, 127, 65, 4, 65, 8, 12, 0, 106, 11, 106, 11 ]
 nested-block-value = next (const (positive omega omega λ _. omega)) (
@@ -172,3 +857,109 @@ pub bad-operands :
       fallthrough (get_elem? [ [], [ i32 ], [ i32 ] ] 1) [ i32 ] ]
     ≡ [ none, none, none ]
 bad-operands = refl
+
+pub two-targets : BrTable [ 130, 0, 1, 128, 0, 2, 11 ] [ 1, 0 ] 2 [ 11 ]
+two-targets = table (continued {high = 0} omega omega omega (terminal omega omega λ _. omega)) (
+    entry (byte omega) (
+      entry (continued {high = 0} omega omega omega (terminal omega omega λ _. omega))
+        (fallback (byte omega))))
+
+pub unreachable-table : Body unary [ 0, 14, 0, 0, 106, 11 ]
+unreachable-table = next trap (
+    br-table {ty = [ i32 ]} {before = []}
+      (table {targets = []} (byte omega) (fallback (byte omega))) (default-type refl)
+      (next add32 end))
+
+pub table-body : Body unary [ 65, 42, 32, 0, 14, 1, 0, 0, 11 ]
+table-body = next (const (positive omega omega λ last. omega)) (
+    next (get (byte omega) refl) (
+      br-table {ty = [ i32 ]}
+        (table {targets = [ 0 ]} (byte omega) (entry (byte omega) (fallback (byte omega))))
+        (entry-type refl (default-type refl)) end))
+
+bottom-table :
+    Expression unary [ [ f32 ], [ f64 ] ] 11 [ 65, 1, 14, 2, 0, 1, 1, 11 ] [ bottom ] [ f32 ] []
+bottom-table = next (const (positive omega omega λ _. omega)) (
+    br-table {ty = [ bottom ]} {before = []}
+      (table {targets = [ 0, 1 ]} (byte omega)
+        (entry (byte omega) (entry (byte omega) (fallback (byte omega)))))
+      (mixed-type refl (single-entry refl (single-entry refl (single-default refl)))) end)
+
+pub meet-bottom :
+    Expression unary [ [ f32 ], [ f64 ] ] 11 [ 0, 65, 1, 14, 2, 0, 1, 1, 11 ] [] [ f32 ] []
+meet-bottom = next trap bottom-table
+
+pub meet-bottom-select :
+    Expression unary [ [ f32 ], [ f64 ] ] 11 [ 0, 27, 65, 1, 14, 2, 0, 1, 1, 11 ] [] [ f32 ] []
+meet-bottom-select = next trap (next (select {ty = bottom} refl) bottom-table)
+
+pub mixed-targets :
+    {ty : List Scalar} → TableTypes [ [ i32 ], [ i64 ] ] ty [ 0 ] 1 → ty ≡ [ bottom ]
+mixed-targets (mixed-type e _) = e
+mixed-targets (entry-type g (default-type h)) = absurd cc
+mixed-targets (entry-type _ (mixed-type e _)) = e
+
+pub missing-target : {ty : List Scalar} → TableTypes [ [] ] ty [ 0, 1 ] 0 → ⊥
+missing-target (entry-type _ (entry-type g _)) = cc
+missing-target (entry-type _ (mixed-type _ (single-entry g _))) = cc
+missing-target (mixed-type _ (single-entry _ (single-entry g _))) = cc
+
+pub missing-default : {ty : List Scalar} → TableTypes [ [] ] ty [] 1 → ⊥
+missing-default (default-type g) = cc
+missing-default (mixed-type _ (single-default g)) = cc
+
+no-labels : {xs rest : List ℕ} {d : ℕ} → TableLabels [] xs d rest → ⊥
+no-labels (fallback u) = elim u [ ]
+no-labels (entry u _) = elim u [ ]
+
+pub truncated-table : {xs rest : List ℕ} {d : ℕ} → BrTable [ 0 ] xs d rest → ⊥
+truncated-table (table u labels) = no-labels (rw (unsigned-rest u (byte omega)) at labels)
+
+pub table-first : (m : Model) (st : Store)
+    → Step m
+        (active
+          (frame 1
+            [ 14, 130, 0, 1, 128, 0, 2, 11 ]
+            [ 0, 42, 9, 8 ]
+            []
+            [ exit 1 [ 11 ] 2, exit 1 [ 26, 11 ] 1 ])
+          [] st)
+        (active (frame 1 [ 26, 11 ] [ 42, 8 ] [] []) [] st)
+table-first _ _ = branch-table {depth = 1} two-targets refl refl
+
+pub table-last : (m : Model) (st : Store)
+    → Step m
+        (active
+          (frame 0
+            [ 14, 130, 0, 1, 128, 0, 2, 11 ]
+            [ 1, 9, 8 ]
+            []
+            [ repeat 0 [ 1, 11 ] 1, exit 0 [ 11 ] 0 ])
+          [] st)
+        (active (frame 0 [ 1, 11 ] [ 8 ] [] [ repeat 0 [ 1, 11 ] 1, exit 0 [ 11 ] 0 ]) [] st)
+table-last _ _ = again-table {depth = 0} two-targets refl refl
+
+pub table-boundary : (m : Model) (st : Store)
+    → Step m
+        (active
+          (frame 1
+            [ 14, 130, 0, 1, 128, 0, 2, 11 ]
+            [ 2, 42, 9 ]
+            []
+            [ exit 1 [ 11 ] 1, exit 1 [ 11 ] 0 ])
+          [] st)
+        (finished [ 42 ] st)
+table-boundary _ _ = out-table two-targets refl
+
+pub table-max : (m : Model) (st : Store)
+    → Step m
+        (active
+          (frame 1
+            [ 14, 130, 0, 1, 128, 0, 2, 11 ]
+            [ 4294967295, 42 ]
+            []
+            [ exit 1 [ 11 ] 1, exit 1 [ 11 ] 0 ])
+          [ frame 1 [ 11 ] [ 8 ] [] [] ]
+          st)
+        (active (frame 1 [ 11 ] [ 42, 8 ] [] []) [] st)
+table-max _ _ = back-table two-targets refl

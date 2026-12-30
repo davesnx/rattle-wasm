@@ -53,7 +53,15 @@ restored memory p n q k st mem idle good sp =
       | inl old ↦ omega (old, idle.2)
       | inr grew ↦ omega (grew, good.2)
     ] in
-    (good.0, λ i. record { globals = globals i; memory = st.memory },
+    (good.0,
+      λ i. record {
+        globals = globals i;
+        memory = st.memory;
+        extra = good.7.3 i;
+        dropped = good.7.0 i;
+        tables = good.7.1 i;
+        dropped-elements = good.7.2 i;
+      },
       (good.3.3, exact, limit, good.3.2), good.6.0)
 
 pub data Codec : Type 0 where

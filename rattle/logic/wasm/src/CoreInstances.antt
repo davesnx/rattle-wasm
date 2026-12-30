@@ -1,0 +1,160 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleWasm.Binary use Unsigned
+from RattleWasm.Machine use
+    Allocated, Config, ElementsPlaced, Entered, Instantiated, Label, PlacedAt, Run, Step, Store,
+    active, entries-of, faulted, frame, halt, init-extra-fault, init-fault, is-dropped, next,
+    no-start, payload, placed-append, placed-split, started, table-init-fault
+from RattleWasm.Memory use Access
+from RattleWasm.Module use Element, Module, Segment
+from native.List use drop, get_elem?, length, set, take
+from native.Nat use add_comm, suc-add
+from std.Bool use false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+pub data StartResult (m : Module) : Store → Store → Type 0 where
+  absent : {st : Store} → m.initializer ≡ none → StartResult m st st
+  invoked : {st final : Store} {budget : ℕ}
+      → Entered m none [] budget st [] final
+      → StartResult m st final
+
+pub instantiated-stages : {m : Module} {final : Store}
+    → Instantiated m final
+    → (allocated : Store) × Allocated m allocated × StartResult m allocated final
+instantiated-stages (no-start allocation no-entry) = (_, allocation, absent no-entry)
+instantiated-stages (started allocation entry) = (_, allocation, invoked entry)
+
+pub data DataPhases (idx : ℕ) (before : List ℕ)
+    : List Segment → List Segment → List ℕ → Type 0 where
+  phases : {first second : List Segment} {middle after : List ℕ}
+      → PlacedAt idx before first middle
+      → PlacedAt idx middle second after
+      → DataPhases idx before first second after
+
+pub ordered-data-iff : {idx : ℕ} {before after : List ℕ} (first second : List Segment)
+    → (PlacedAt idx before (first ++ second) after → DataPhases idx before first second after)
+      × (DataPhases idx before first second after → PlacedAt idx before (first ++ second) after)
+ordered-data-iff first second =
+    (λ ordered. let (middle, left, right) = placed-split first second ordered in phases left right,
+      λ p. elim p [ phases left right ↦ placed-append left right ])
+
+pub data ElementPhases (before : List (List ℕ))
+    : List Element → List Element → List (List ℕ) → Type 0 where
+  element-phases : {first second : List Element} {middle after : List (List ℕ)}
+      → ElementsPlaced before first middle
+      → ElementsPlaced middle second after
+      → ElementPhases before first second after
+
+pub elements-append : {before middle after : List (List ℕ)} {first second : List Element}
+    → ElementsPlaced before first middle
+    → ElementsPlaced middle second after
+    → ElementsPlaced before (first ++ second) after
+elements-append RattleWasm.Machine.elements-none q = q
+elements-append (RattleWasm.Machine.elements-skip passive p) q =
+    RattleWasm.Machine.elements-skip passive (elements-append p q)
+elements-append (RattleWasm.Machine.elements-put is-active cell bounds p) q =
+    RattleWasm.Machine.elements-put is-active cell bounds (elements-append p q)
+
+pub elements-split : {before after : List (List ℕ)} (first second : List Element)
+    → ElementsPlaced before (first ++ second) after
+    → ElementPhases before first second after
+elements-split [] second p = element-phases RattleWasm.Machine.elements-none p
+elements-split (e ∷ first) second (RattleWasm.Machine.elements-skip passive p) =
+    elim (elements-split first second p) [
+      | element-phases left right ↦
+          element-phases (RattleWasm.Machine.elements-skip passive left) right
+    ]
+elements-split {before} (e ∷ first) second
+      (RattleWasm.Machine.elements-put {idx} {cells} is-active cell bounds p) =
+    elim (elements-split
+      {before = set before idx
+        (take e.offset cells ++ e.entries ++ drop (e.offset + length e.entries) cells)}
+      first second p) [
+        | element-phases left right ↦
+            element-phases (RattleWasm.Machine.elements-put is-active cell bounds left) right
+      ]
+
+pub ordered-elements-iff : {before after : List (List ℕ)} (first second : List Element)
+    → (ElementsPlaced before (first ++ second) after → ElementPhases before first second after)
+      × (ElementPhases before first second after → ElementsPlaced before (first ++ second) after)
+ordered-elements-iff first second = (elements-split first second,
+    λ p. elim p [ element-phases left right ↦ elements-append left right ])
+
+pub extend-budget :
+    {m : Module} {n : ℕ} {a b : Config} (extra : ℕ) → Run m n a b → Run m (n + extra) a b
+extend-budget extra halt = halt
+extend-budget extra (next {budget} step rest) =
+    rw (suc-add budget extra) (next step (extend-budget extra rest))
+
+pub run-prefix :
+    {m : Module} {n k : ℕ} {a b c : Config} → Run m n a b → Run m k b c → Run m (n + k) a c
+run-prefix {n} {k} halt tail = rw (← add_comm k n) (extend-budget n tail)
+run-prefix {k} (next {budget} step prefix) tail =
+    rw (suc-add budget k) (next step (run-prefix prefix tail))
+
+plus-one : (n : ℕ) → n + suc zero ≡ suc n
+plus-one n = omega
+
+pub failure-keeps-prefix :
+    {m : Module} {n : ℕ} {initial : Config} {st : Store} {r : ℕ} {code stack locals : List ℕ}
+    {labels : List Label} {frames : List RattleWasm.Machine.Frame}
+    → Run m n initial (active (frame r code stack locals labels) frames st)
+    → Step m (active (frame r code stack locals labels) frames st) (faulted st)
+    → Run m (suc n) initial (faulted st)
+failure-keeps-prefix {n} prefix failure =
+    rw (← plus-one n) (run-prefix prefix (next {budget = zero} failure halt))
+
+pub data-init-failure-keeps-prefix :
+    {m : Module} {n r target source count index : ℕ} {initial : Config} {st : Store}
+    {segment : Segment} {bytes first second rest stack ls : List ℕ} {labels : List Label}
+    {frames : List RattleWasm.Machine.Frame}
+    → Run m n initial
+        (active (frame r (252 ∷ bytes) (count ∷ source ∷ target ∷ stack) ls labels) frames st)
+    → Unsigned 5 bytes 8 first
+    → Unsigned 5 first index second
+    → Unsigned 5 second 0 rest
+    → get_elem? m.segments index ≡ some segment
+    → Access (length st.memory) target count false
+      ⊎ Access (length (payload segment (is-dropped index st.dropped))) source count false
+    → Run m (suc n) initial (faulted st)
+data-init-failure-keeps-prefix prefix opcode data-index mem-index segment fault =
+    failure-keeps-prefix prefix (init-fault opcode data-index mem-index segment fault)
+
+pub extra-data-init-failure-keeps-prefix :
+    {m : Module} {n r i target source count index : ℕ} {initial : Config} {st : Store}
+    {segment : Segment} {bytes first second rest stack ls bytesMem : List ℕ} {labels : List Label}
+    {frames : List RattleWasm.Machine.Frame}
+    → Run m n initial
+        (active (frame r (252 ∷ bytes) (count ∷ source ∷ target ∷ stack) ls labels) frames st)
+    → Unsigned 5 bytes 8 first
+    → Unsigned 5 first index second
+    → Unsigned 5 second (suc i) rest
+    → get_elem? st.extra i ≡ some bytesMem
+    → get_elem? m.segments index ≡ some segment
+    → Access (length bytesMem) target count false
+      ⊎ Access (length (payload segment (is-dropped index st.dropped))) source count false
+    → Run m (suc n) initial (faulted st)
+extra-data-init-failure-keeps-prefix prefix opcode data-index mem-index mem segment fault =
+    failure-keeps-prefix prefix (init-extra-fault opcode data-index mem-index mem segment fault)
+
+pub element-init-failure-keeps-prefix :
+    {m : Module} {n r idx dst target source count : ℕ} {initial : Config} {st : Store}
+    {element : Element} {bytes more tail rest stack ls cells : List ℕ} {labels : List Label}
+    {frames : List RattleWasm.Machine.Frame}
+    → Run m n initial
+        (active (frame r (252 ∷ bytes) (count ∷ source ∷ target ∷ stack) ls labels) frames st)
+    → Unsigned 5 bytes 12 more
+    → Unsigned 5 more idx tail
+    → Unsigned 5 tail dst rest
+    → get_elem? m.elements idx ≡ some element
+    → get_elem? st.tables dst ≡ some cells
+    → Access (length cells) target count false
+      ⊎ Access (length (entries-of element (is-dropped idx st.dropped-elements))) source count false
+    → Run m (suc n) initial (faulted st)
+element-init-failure-keeps-prefix prefix opcode elem-index table-index element cells fault =
+    failure-keeps-prefix prefix (table-init-fault opcode elem-index table-index element cells fault)

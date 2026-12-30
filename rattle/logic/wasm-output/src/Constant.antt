@@ -49,10 +49,16 @@ constant-module name value = record {
   types = [ nullary ];
   functions = [ 0 ];
   memory = none;
+  extra = [];
+  tables = [];
   globals = [];
   exports = [ record { name = [ name ]; target = function 0 } ];
   codes = [ record { locals = declared-locals; code = code value } ];
+  elements = [];
   segments = [];
+  declared = none;
+  tags = [];
+  initializer = none;
 }
 
 abbrev sections : ℕ → ℕ → List ℕ
@@ -103,7 +109,14 @@ emitted value small =
       (returns (λ e. omega) (copied refl (one-get (byte omega) no-gets)))
 
 abbrev empty : Store
-empty = record { globals = []; memory = [] }
+empty = record {
+  globals = [];
+  memory = [];
+  extra = [];
+  dropped = [];
+  tables = [];
+  dropped-elements = [];
+}
 
 -- Whatever the MIR function returns, calling the export returns the same word.
 abbrev pub Refines : List ℕ → ℕ → ℕ → Type 1

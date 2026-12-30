@@ -1,0 +1,163 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleWasm.Numeric use Scalar, externref, f32, f64, funcref, i32, i64, v128
+from RattleWasm.Typing use Context, GlobalType, Signature, Table, WidthAt, width-first, width-next
+from native.List use get_elem?
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, some-injective
+from std.Path use refl, ◌≡◌
+
+pub data Space : Type 0 where
+  type-space tag-space global-space table-space memory-space function-space : Space
+  data-space element-space local-space label-space field-space : Space
+
+pub data Index : Space → Type 0 where
+  at : {space : Space} (i : ℕ) → i < 4294967296 → Index space
+
+abbrev pub index-number : {space : Space} → Index space → ℕ
+index-number (at i _) = i
+
+pub data HeapType : Type 0 where
+  heap-any heap-eq heap-i31 heap-struct heap-array heap-none : HeapType
+  heap-func heap-nofunc heap-exn heap-noexn heap-extern heap-noextern : HeapType
+  heap-index : Index type-space → HeapType
+  heap-rec : ℕ → HeapType
+
+pub data ValueType : Type 0 where
+  int32 int64 float32 float64 vector128 : ValueType
+  nullable-func nullable-extern : ValueType
+  ref-type : Bool → HeapType → ValueType
+
+pub data Represented : ValueType → Scalar → Type 0 where
+  rep-int32 : Represented int32 i32
+  rep-int64 : Represented int64 i64
+  rep-float32 : Represented float32 f32
+  rep-float64 : Represented float64 f64
+  rep-vector128 : Represented vector128 v128
+  rep-func : Represented nullable-func funcref
+  rep-extern : Represented nullable-extern externref
+
+pub data ValuesFit : List ValueType → List Scalar → Type 0 where
+  values-empty : ValuesFit [] []
+  values-next : {x : ValueType} {y : Scalar} {xs : List ValueType} {ys : List Scalar}
+      → Represented x y
+      → ValuesFit xs ys
+      → ValuesFit (x ∷ xs) (y ∷ ys)
+
+pub record FunctionType : Type 0 where
+  pub parameters : List ValueType
+  pub results : List ValueType
+
+pub data FunctionFits : FunctionType → Signature → Type 0 where
+  function-fits : {f : FunctionType} {s : Signature}
+      → ValuesFit f.parameters s.parameters
+      → ValuesFit f.results s.results
+      → FunctionFits f s
+
+pub data FunctionsFit : List FunctionType → List Signature → Type 0 where
+  functions-empty : FunctionsFit [] []
+  functions-next : {f : FunctionType} {s : Signature} {fs : List FunctionType} {ss : List Signature}
+      → FunctionFits f s
+      → FunctionsFit fs ss
+      → FunctionsFit (f ∷ fs) (s ∷ ss)
+
+pub record SyntaxContext : Type 0 where
+  pub types : List Signature
+  pub tags : List ℕ
+  pub globals : List GlobalType
+  pub tables : List Table
+  pub memories : List Bool
+  pub functions : List FunctionType
+  pub data-count : Option ℕ
+  pub elements : List Bool
+  pub locals : List Scalar
+  pub refs : List (List ℕ)
+  pub results : List Scalar
+
+pub data MemoriesFit (m : Context) : List Bool → Type 0 where
+  absent : m.memory ≡ false → m.extra ≡ [] → MemoriesFit m []
+  present : m.memory ≡ true → MemoriesFit m (m.wide ∷ m.extra)
+
+pub data ContextFits : SyntaxContext → Context → Type 0 where
+  fits : {s : SyntaxContext} {m : Context}
+      → s.types ≡ m.types
+      → s.tags ≡ m.tags
+      → s.globals ≡ m.globals
+      → s.tables ≡ m.tables
+      → FunctionsFit s.functions m.functions
+      → s.data-count ≡ m.declared
+      → s.elements ≡ m.element-types
+      → s.locals ≡ m.locals
+      → s.results ≡ m.results
+      → s.refs ≡ m.refs
+      → MemoriesFit m s.memories
+      → ContextFits s m
+
+pub data Lookup {A : Type 0} : List A → ℕ → A → Type 0 where
+  here : {x : A} {xs : List A} → Lookup (x ∷ xs) zero x
+  there : {x y : A} {xs : List A} {i : ℕ} → Lookup xs i y → Lookup (x ∷ xs) (suc i) y
+
+pub lookup-to-model :
+    {A : Type 0} {xs : List A} {i : ℕ} {x : A} → Lookup xs i x → get_elem? xs i ≡ some x
+lookup-to-model here = refl
+lookup-to-model (there p) = lookup-to-model p
+
+pub model-to-lookup :
+    {A : Type 0} (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ some x → Lookup xs i x
+model-to-lookup [] i x p = absurd cc
+model-to-lookup (a ∷ xs) zero x p = rw (some-injective a x p) (here {x = x})
+model-to-lookup (a ∷ xs) (suc i) x p = there (model-to-lookup xs i x p)
+
+pub function-to-model : {fs : List FunctionType} {ss : List Signature} {i : ℕ} {f : FunctionType}
+    → FunctionsFit fs ss
+    → Lookup fs i f
+    → (s : Signature) × FunctionFits f s × (get_elem? ss i ≡ some s)
+function-to-model functions-empty p = elim p [ ]
+function-to-model (functions-next r _) here = (_, r, refl)
+function-to-model (functions-next _ rs) (there p) = function-to-model rs p
+
+pub function-to-syntax : {fs : List FunctionType} {ss : List Signature} {i : ℕ} {s : Signature}
+    → FunctionsFit fs ss
+    → Lookup ss i s
+    → (f : FunctionType) × FunctionFits f s × Lookup fs i f
+function-to-syntax functions-empty p = elim p [ ]
+function-to-syntax (functions-next r _) here = (_, r, here)
+function-to-syntax (functions-next _ rs) (there p) =
+    let (f, r, q) = function-to-syntax rs p in (f, r, there q)
+
+pub syntax-function-to-model : {a : SyntaxContext} {m : Context} {f : FunctionType}
+    → ContextFits a m
+    → (i : Index function-space) → Lookup a.functions (index-number i) f
+    → (s : Signature) × FunctionFits f s × (get_elem? m.functions (index-number i) ≡ some s)
+syntax-function-to-model (fits _ _ _ _ r _ _ _ _ _ _) (at i _) p = function-to-model r p
+
+pub model-function-to-syntax : {a : SyntaxContext} {m : Context} {s : Signature}
+    → ContextFits a m
+    → (i : Index function-space) → get_elem? m.functions (index-number i) ≡ some s
+    → (f : FunctionType) × FunctionFits f s × Lookup a.functions (index-number i) f
+model-function-to-syntax (fits _ _ _ _ r _ _ _ _ _ _) (at i _) p =
+    function-to-syntax r (model-to-lookup _ _ _ p)
+
+pub syntax-memory-to-model : {m : Context} {ws : List Bool} {i : ℕ} {w : Bool}
+    → MemoriesFit m ws
+    → Lookup ws i w
+    → WidthAt m i w
+syntax-memory-to-model (absent _ _) p = elim p [ ]
+syntax-memory-to-model (present has) here = width-first has
+syntax-memory-to-model (present _) (there p) = width-next (lookup-to-model p)
+
+pub model-memory-to-syntax : {m : Context} {ws : List Bool} {i : ℕ} {w : Bool}
+    → MemoriesFit m ws
+    → WidthAt m i w
+    → Lookup ws i w
+model-memory-to-syntax (absent missing _) (width-first has) = absurd (cc (missing, has))
+model-memory-to-syntax (absent _ empty) (width-next {i = i} found) =
+    let impossible = rw empty at found in absent-lookup i impossible
+  where
+    absent-lookup : (k : ℕ) {w : Bool} → get_elem? [] k ≡ some w → Lookup [] (suc k) w
+    absent-lookup k eq = absurd (cc eq)
+model-memory-to-syntax (present _) (width-first _) = here
+model-memory-to-syntax (present _) (width-next found) = there (model-to-lookup _ _ _ found)

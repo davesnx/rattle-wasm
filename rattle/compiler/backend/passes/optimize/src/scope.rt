@@ -20,7 +20,23 @@ use crate::reads::{add_mentions, add_passed};
 use crate::table::Table;
 use crate::typing::{count_terms, header_is_in, statement_is_in};
 use crate::uses::works_on_lanes;
-use mir::{Body, Entry, Function, Local, Preorder, Statement, VectorOp};
+use crate::writer::Writer;
+use mir::{Body, Entry, Function, Local, Preorder, Statement, Ty, VectorOp};
+
+impl Writer {
+    pub fn try_control(&mut self, body: Body<'_>, result: Ty, locals: u32, terms: usize) -> bool {
+        let own = Counts {
+            locals: locals as u64,
+            terms: terms as u64,
+        };
+        if !fits(body.clone(), own, 0, &mut Table::new()) {
+            return false;
+        }
+        let mut lent = false;
+        crate::control(body, true, result, locals, self, &mut lent);
+        true
+    }
+}
 
 /// Whether the function is no coroutine, has each local and term that it names, its terms are in
 /// order, each exit has its target, and no statement is one that the optimizer leaves alone.

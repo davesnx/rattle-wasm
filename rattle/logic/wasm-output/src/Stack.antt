@@ -804,7 +804,7 @@ growth l (suc n) =
       λ i v has old. grind (at i, has, old, blank-byte count (i - length l) v))
 
 abbrev pub allocated : Store → ℕ → ℕ → ℕ → ℕ → Store
-allocated st address size after delta = record {
+allocated st address size after delta = record st {
   globals = set st.globals 1 after;
   memory = fill-of (enlarged st.memory delta) address 0 size;
 }
@@ -969,6 +969,10 @@ mod _ (initial : Store) (p n q m : ℕ) where
       × Pinned mem
       × (next-page mem ≡ cursor)
       × Capacity (length st.memory) cursor
+      × ((st.dropped ≡ initial.dropped)
+          × (st.tables ≡ initial.tables)
+          × (st.dropped-elements ≡ initial.dropped-elements)
+          × (st.extra ≡ initial.extra))
 
   pub buffered-start :
       initial.globals ≡ [ stack-top, 1280 ]
@@ -979,7 +983,7 @@ mod _ (initial : Store) (p n q m : ℕ) where
       → Buffered initial (buffers initial p n q m)
   buffered-start globals bytes input output apart = (1280, omega, omega,
       stacked-buffers initial p n q m globals bytes input output apart,
-      (cell initial.memory, [], refl), refl, (omega, inl refl))
+      (cell initial.memory, [], refl), refl, (omega, inl refl), (refl, refl, refl, refl))
 
   appended : (mem : Memory) (b : Block) → Pinned mem → Pinned (mem ++ [ b ])
   appended mem b pin = (pin.0, pin.1 ++ [ b ], ap (λ xs. xs ++ [ b ]) pin.2)
@@ -1026,7 +1030,7 @@ mod _ (initial : Store) (p n q m : ℕ) where
       let put = stacked-keep st mem mem' pointer bytes b prov good.3 stored first small in
       (put.0, (good.0, good.1, good.2, put.1, write-pin mem mem' pointer 1 bytes good.4 stored,
         cursor-write mem mem' pointer 1 bytes stored ∙ good.5,
-        subst (λ size. Capacity size good.0) (grind (lengths, put.0)) good.6))
+        subst (λ size. Capacity size good.0) (grind (lengths, put.0)) good.6, good.7))
 
   pub buffered-reserve : (platform : Target) → Reserves platform Buffered
   buffered-reserve platform st mem mem' address size align pointer good put did =
@@ -1040,7 +1044,7 @@ mod _ (initial : Store) (p n q m : ℕ) where
       let appended-block : mem' ≡ mem ++ [ fresh ] = cc parts.1 in
       (r.0, r.1, r.2, r.3, r.4, r.5, (good.0, good.1, good.2, r.6,
         subst Pinned (cc parts.1) (appended mem fresh good.4),
-        ap next-page appended-block ∙ advanced mem fresh good.4 ∙ omega good.5, good.6))
+        ap next-page appended-block ∙ advanced mem fresh good.4 ∙ omega good.5, good.6, good.7))
 
   buffered-release : Releases Buffered
   buffered-release st mem mem' pointer size good freed =
@@ -1054,7 +1058,7 @@ mod _ (initial : Store) (p n q m : ℕ) where
         ap next-page out.5
           ∙ cursor-set mem out.0 out.1 (record out.1 { live = false }) out.2 refl
           ∙ good.5,
-        good.6))
+        good.6, good.7))
 
   pub buffered-ops : StackOps Buffered
   buffered-ops = (buffered-release,
@@ -1063,13 +1067,14 @@ mod _ (initial : Store) (p n q m : ℕ) where
         (r.0, (good.0, good.1, good.2, r.1, write-pin mem mem' pointer size bytes good.4 stored,
           cursor-write mem mem' pointer size bytes stored ∙ good.5,
           subst (λ len. Capacity len good.0)
-            (sym (fill-length st.memory pointer.address size b r.0)) good.6)),
+            (sym (fill-length st.memory pointer.address size b r.0)) good.6,
+          good.7)),
       λ st mem pointer good. stacked-ops.2 st mem pointer good.3,
       λ st mem mem' to from size bytes good within loaded stored.
         let r = stacked-copy st mem mem' to from size bytes good.3 within loaded stored in
         (r.0, r.1, (good.0, good.1, good.2, r.2, write-pin mem mem' to size bytes good.4 stored,
           cursor-write mem mem' to size bytes stored ∙ good.5,
-          subst (λ len. Capacity len good.0) (grind (lengths, r.0, r.1)) good.6)),
+          subst (λ len. Capacity len good.0) (grind (lengths, r.0, r.1)) good.6, good.7)),
       λ st mem pointer size align off width bytes b good.
         stacked-read st mem pointer size align off width bytes b good.3,
       λ st mem mem' pointer size b good positive stored.
@@ -1079,7 +1084,7 @@ mod _ (initial : Store) (p n q m : ℕ) where
           unaligned pointer.address size _ stored in
         (r.0, r.1, (good.0, good.1, good.2, r.2, write-pin mem mem' pointer size bytes good.4 put,
             cursor-write mem mem' pointer size bytes put ∙ good.5,
-            subst (λ len. Capacity len good.0) (grind (lengths, r.0, r.1)) good.6),
+            subst (λ len. Capacity len good.0) (grind (lengths, r.0, r.1)) good.6, good.7),
           r.3),
       λ st mem mem' pointer size align bytes raw good positive stored matches small.
         let r =
@@ -1089,7 +1094,7 @@ mod _ (initial : Store) (p n q m : ℕ) where
           unaligned pointer.address align _ stored in
         (r.0, (good.0, good.1, good.2, r.1, write-pin mem mem' pointer size bytes good.4 put,
           cursor-write mem mem' pointer size bytes put ∙ good.5,
-          subst (λ len. Capacity len good.0) (grind (lengths, r.0)) good.6)))
+          subst (λ len. Capacity len good.0) (grind (lengths, r.0)) good.6, good.7)))
 
   pub choose-map :
       (st : Store) (mem : Memory) (size : ℕ) (choice : Option ℕ) (good : Buffered st mem)
@@ -1137,8 +1142,17 @@ mod _ (initial : Store) (p n q m : ℕ) where
         stacked-map platform st mem mem' good.0 size choice after delta answer good.1 good.2 alloc
           good.3 did in
       let track = progress choice after delta alloc did in
-      (after, omega (good.1, r.1), r.2, r.3, pin choice did, track.0, track.1)
+      (after, omega (good.1, r.1), r.2, r.3, pin choice did, track.0, track.1, preserved choice)
     where
+      preserved : (where-to : Option ℕ)
+          → ((mapped-store st size where-to after delta).dropped ≡ initial.dropped)
+            × ((mapped-store st size where-to after delta).tables ≡ initial.tables)
+            × ((mapped-store st size where-to after delta).dropped-elements
+                ≡ initial.dropped-elements)
+            × ((mapped-store st size where-to after delta).extra ≡ initial.extra)
+      preserved none = good.7
+      preserved (some _) = good.7
+
       pin : (where-to : Option ℕ)
           → perform_memory platform (map_pages size) where-to mem ≡ done (answer, mem')
           → Pinned mem'

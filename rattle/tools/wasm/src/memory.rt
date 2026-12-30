@@ -3,9 +3,12 @@
 
 use crate::{Fault, Limits, Segment};
 
-ghost { from RattleWasm.Machine use Placed, blank, copy-of as copy_of, fill-of as fill_of, little };
+ghost { from RattleWasm.Machine use ExtraPlaced, PlacedAt, blank, copy-of as copy_of, fill-of as fill_of, little };
+ghost { from RattleWasm.Machine use bytes-of as bytes_of, init-of as init_of };
 ghost { from std.List use map };
 ghost { from RattleWasm.Memory use Access, Store };
+ghost { from RattleWasm.CoreStorage use MemoryGrowthResult };
+ghost { from native.List use get_elem?, set as set_elem };
 
 const PAGE: usize = 65536;
 const MAX_PAGES: usize = 8192;
@@ -16,10 +19,14 @@ pub(crate) fn fits(size: usize, address: usize, width: usize) -> bool
     address <= size && width <= size - address
 }
 
-pub(crate) fn initialize(limits: Limits, segments: &[Segment<'_>]) -> Result<Vec<u8>, Fault>
+pub(crate) fn initialize(
+    limits: Limits,
+    segments: &[Segment<'_>],
+    idx: usize,
+) -> Result<Vec<u8>, Fault>
     ensures {
         elim result [
-          | Ok bytes ↦ Placed (blank (limits.minimum * 65536)) (map specs.segment-of segments.now)
+          | Ok bytes ↦ PlacedAt idx (blank (limits.minimum * 65536)) (map specs.segment-of segments.now)
               bytes
           | Err _ ↦ ⊤
         ]
@@ -30,9 +37,13 @@ pub(crate) fn initialize(limits: Limits, segments: &[Segment<'_>]) -> Result<Vec
     }
     let length = limits.minimum * PAGE;
     for (index, segment) in segments.iter().enumerate() {
-        let address = segment.address as usize;
-        if !fits(length, address, segment.bytes.len()) {
-            return Err(Fault::DataBounds(index));
+        if segment.idx != idx {
+            continue;
+        }
+        if let Some(start) = segment.address {
+            if !fits(length, start as usize, segment.bytes.len()) {
+                return Err(Fault::DataBounds(index));
+            }
         }
     }
     let mut bytes = Vec::new();
@@ -41,11 +52,63 @@ pub(crate) fn initialize(limits: Limits, segments: &[Segment<'_>]) -> Result<Vec
         .map_err(|_| Fault::MemoryLimit)?;
     bytes.resize(length, 0);
     for segment in segments {
-        if !store(&mut bytes, segment.address as usize, segment.bytes) {
+        if segment.idx != idx {
+            continue;
+        }
+        let address = match segment.address {
+            None => continue,
+            Some(address) => address,
+        };
+        if !store(&mut bytes, address as u128, segment.bytes) {
             return Err(Fault::InvalidState);
         }
     }
     Ok(bytes)
+}
+
+pub(crate) fn initialize_extra(
+    primary: Option<Limits>,
+    extra: &[Limits],
+    data: &[Segment<'_>],
+) -> Result<Vec<Vec<u8>>, Fault>
+    ensures {
+        elim result [
+          | Ok out ↦ ExtraPlaced 1 (map specs.limits-of extra.now) (map specs.segment-of data.now) out
+              × (primary ≡ None → (extra.now ≡ []) × (out ≡ []))
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let first = match primary {
+        Some(limits) => limits.minimum,
+        None => {
+            if !extra.is_empty() {
+                return Err(Fault::InvalidState);
+            }
+            return Ok(Vec::new());
+        }
+    };
+    if first > MAX_PAGES {
+        return Err(Fault::MemoryLimit);
+    }
+    let mut remaining = MAX_PAGES - first;
+    for limit in extra {
+        if limit.minimum > remaining {
+            return Err(Fault::MemoryLimit);
+        }
+        remaining -= limit.minimum;
+    }
+    let mut out = Vec::new();
+    if out.try_reserve_exact(extra.len()).is_err() {
+        return Err(Fault::MemoryLimit);
+    }
+    let mut idx = 1usize;
+    for declaration in extra {
+        let bytes = initialize(*declaration, data, idx)?;
+        out.push(bytes);
+        idx = idx.checked_add(1).ok_or(Fault::InvalidState)?;
+    }
+    Ok(out)
 }
 
 pub(crate) fn size(bytes: &[u8]) -> Option<u32>
@@ -63,28 +126,67 @@ pub(crate) fn size(bytes: &[u8]) -> Option<u32>
     Some(pages as u32)
 }
 
+pub(crate) fn count(bytes: &[u8], memory: Option<Limits>) -> Option<u64>
+    ensures {
+        elim result [
+          | Some pages ↦ (pages ≡ length bytes.now / 65536)
+              × ((specs.wide-memory memory ≡ true) ⊎ (pages < 2 ^ 32))
+          | None ↦ (specs.wide-memory memory ≡ false) × (4294967295 < length bytes.now / 65536)
+        ]
+    }
+{
+    match memory {
+        Some(limits) if limits.wide => Some((bytes.len() / PAGE) as u64),
+        _ => Some(size(bytes)? as u64),
+    }
+}
+
+pub(crate) fn has_room(primary: usize, extra: &[Vec<u8>], delta: u64) -> bool {
+    let Some(mut remaining) = MAX_PAGES.checked_sub(primary / PAGE) else {
+        return false;
+    };
+    for memory in extra {
+        let Some(next) = remaining.checked_sub(memory.len() / PAGE) else {
+            return false;
+        };
+        remaining = next;
+    }
+    delta <= remaining as u64
+}
+
 pub(crate) fn grow(
     bytes: &mut Vec<u8>,
+    room: bool,
     limits: Limits,
-    delta: u32,
+    delta: u64,
     budget: &mut usize,
 ) -> Result<u32, Fault>
     ensures {
         elim result [
-          | Ok previous ↦ ((previous ≡ 4294967295) × (bytes.new ≡ bytes.old)
-                  × (budget.new ≤ budget.old))
-              ⊎ ((previous ≡ length bytes.old / 65536)
-                  × (length bytes.old / 65536 + delta ≤ limits.maximum)
-                  × (bytes.new ≡ bytes.old ++ blank (delta * 65536))
-                  × (budget.new + delta ≡ budget.old))
-          | Err fault ↦ ((fault ≡ types.InvalidState) × (4294967295 < length bytes.old / 65536))
+          | Ok previous ↦ MemoryGrowthResult (specs.limits limits) delta previous
+              bytes.old bytes.new budget.old budget.new
+          | Err fault ↦ ((fault ≡ types.InvalidState) × (limits.wide ≡ false)
+                × (4294967295 < length bytes.old / 65536))
               ⊎ (fault ≡ types.Budget)
         ]
     }
+    ensures failure {
+        elim result [
+          | Ok _ ↦ ⊤
+          | Err fault ↦ (bytes.new ≡ bytes.old) × (fault ≡ types.Budget → budget.old < delta)
+        ]
+    }
 {
-    let old = size(bytes).ok_or(Fault::InvalidState)?;
+    let old = count(bytes, Some(limits)).ok_or(Fault::InvalidState)?;
+    if old > MAX_PAGES as u64 || delta > MAX_PAGES as u64 {
+        return Ok(u32::MAX);
+    }
+    prove! { old < 4294967295 };
     let pages = old as usize + delta as usize;
     if pages > MAX_PAGES || pages > limits.maximum {
+        return Ok(u32::MAX);
+    }
+    if !room {
         return Ok(u32::MAX);
     }
     *budget = budget.checked_sub(delta as usize).ok_or(Fault::Budget)?;
@@ -92,20 +194,24 @@ pub(crate) fn grow(
         return Ok(u32::MAX);
     }
     bytes.resize(bytes.len() + delta as usize * PAGE, 0);
-    Ok(old)
+    Ok(old as u32)
 }
 
-pub(crate) fn store(bytes: &mut [u8], address: usize, source: &[u8]) -> bool
+pub(crate) fn store(bytes: &mut [u8], address: u128, source: &[u8]) -> bool
     ensures { Store bytes.old address source.now result bytes.new }
 {
-    if !fits(bytes.len(), address, source.len()) {
+    if address > usize::MAX as u128 {
         return false;
     }
-    bytes[address..address + source.len()].copy_from_slice(source);
+    let start = address as usize;
+    if !fits(bytes.len(), start, source.len()) {
+        return false;
+    }
+    bytes[start..start + source.len()].copy_from_slice(source);
     true
 }
 
-pub(crate) fn load(bytes: &[u8], address: usize, width: usize, signed: bool) -> Option<u64>
+pub(crate) fn load(bytes: &[u8], address: u128, width: usize, signed: bool) -> Option<u64>
     ensures {
         elim result [
           | Some bits ↦ (width ≤ 8) × Access (length bytes.now) address width true
@@ -118,17 +224,152 @@ pub(crate) fn load(bytes: &[u8], address: usize, width: usize, signed: bool) -> 
         ]
     }
 {
-    if width > 8 || !fits(bytes.len(), address, width) {
+    if address > usize::MAX as u128 {
+        return None;
+    }
+    let start = address as usize;
+    if width > 8 || !fits(bytes.len(), start, width) {
         return None;
     }
     let mut value = [0u8; 8];
-    value[..width].copy_from_slice(&bytes[address..address + width]);
+    value[..width].copy_from_slice(&bytes[start..start + width]);
     let bits = u64::from_le_bytes(value);
     let shift = 8 * width as u64;
     if signed && 0 < width && width < 8 && bits >= 1 << (shift - 1) {
         return Some(bits + (u64::MAX - ((1 << shift) - 1)));
     }
     Some(bits)
+}
+
+pub(crate) fn load128(bytes: &[u8], address: u128, width: usize) -> Option<u128>
+    ensures {
+        elim result [
+          | Some bits ↦ (width ≤ 16) × Access (length bytes.now) address width true
+              × (little (take width (drop address bytes.now)) < 2 ^ (8 * width))
+              × (bits ≡ little (take width (drop address bytes.now)))
+          | None ↦ (16 < width) ⊎ Access (length bytes.now) address width false
+        ]
+    }
+{
+    if address > usize::MAX as u128 {
+        return None;
+    }
+    let start = address as usize;
+    if width > 16 || !fits(bytes.len(), start, width) {
+        return None;
+    }
+    let mut value = [0u8; 16];
+    value[..width].copy_from_slice(&bytes[start..start + width]);
+    let bits = u128::from_le_bytes(value);
+    Some(bits)
+}
+
+pub(crate) fn store128(bytes: &mut [u8], address: u128, width: usize, bits: u128) -> bool
+    requires { width ≤ 16 }
+    ensures { Store bytes.old address (bytes_of width bits) result bytes.new }
+{
+    let data = bits.to_le_bytes();
+    store(bytes, address, &data[..width])
+}
+
+pub(crate) fn vector_fault(extra: &Vec<Vec<u8>>, mem: usize, bounds: Fault) -> Fault
+    ensures {
+        ((result ≡ types.InvalidState) × (length extra.now < mem))
+        ⊎ ((result ≡ bounds) × (mem ≤ length extra.now))
+    }
+{
+    if mem > extra.len() {
+        Fault::InvalidState
+    } else {
+        bounds
+    }
+}
+
+pub(crate) fn load_vector(
+    primary: &[u8],
+    extra: &[Vec<u8>],
+    mem: usize,
+    address: u128,
+    width: usize,
+) -> Option<u128>
+    requires { width ≤ 16 }
+    ensures {
+        elim result [
+          | Some bits ↦ (buf : List ℕ) × (get_elem? (primary.now ∷ extra.now) mem ≡ Some buf)
+              × Access (length buf) address width true
+              × (bits ≡ little (take width (drop address buf)))
+          | None ↦ (buf : List ℕ) → get_elem? (primary.now ∷ extra.now) mem ≡ Some buf
+              → Access (length buf) address width false
+        ]
+    }
+{
+    if mem > extra.len() {
+        return None;
+    }
+    let bytes = if mem == 0 { primary } else { &*extra[mem - 1] };
+    load128(bytes, address, width)
+}
+
+pub(crate) fn store_vector(
+    primary: &mut Vec<u8>,
+    extra: &mut Vec<Vec<u8>>,
+    mem: usize,
+    address: u128,
+    width: usize,
+    bits: u128,
+) -> bool
+    requires { width ≤ 16 }
+    ensures {
+        elim result [
+          | true ↦ (buf fresh : List ℕ) × (get_elem? (primary.old ∷ extra.old) mem ≡ Some buf)
+              × Store buf address (bytes_of width bits) true fresh
+              × ((primary.new ∷ extra.new) ≡ set_elem (primary.old ∷ extra.old) mem fresh)
+          | false ↦ ((primary.new ∷ extra.new) ≡ (primary.old ∷ extra.old))
+              × ((buf : List ℕ) → get_elem? (primary.old ∷ extra.old) mem ≡ Some buf
+                  → Access (length buf) address width false)
+        ]
+    }
+{
+    if mem > extra.len() {
+        return false;
+    }
+    let bytes = if mem == 0 {
+        &mut **primary
+    } else {
+        &mut *extra[mem - 1]
+    };
+    store128(&mut *bytes, address, width, bits)
+}
+
+pub(crate) fn init(
+    bytes: &mut [u8],
+    data: &[u8],
+    target: usize,
+    source: usize,
+    count: usize,
+    budget: &mut usize,
+    trap: Fault,
+) -> Result<(), Fault>
+    ensures {
+        elim result [
+          | Ok _ ↦ Access (length bytes.old) target count true
+              × Access (length data.now) source count true
+              × (bytes.new ≡ init_of bytes.old data.now target source count)
+              × (budget.new + count ≡ budget.old)
+              × specs.Bytes (take count (drop source data.now))
+          | Err fault ↦ ((fault ≡ trap) × (bytes.new ≡ bytes.old)
+                × ((Access (length bytes.old) target count false)
+                  ⊎ (Access (length data.now) source count false)))
+              ⊎ (fault ≡ types.Budget)
+        ]
+    }
+{
+    if !fits(bytes.len(), target, count) || !fits(data.len(), source, count) {
+        return Err(trap);
+    }
+    *budget = budget.checked_sub(count).ok_or(Fault::Budget)?;
+    bytes[target..target + count].copy_from_slice(&data[source..source + count]);
+    Ok(())
 }
 
 pub(crate) fn copy(
@@ -157,6 +398,73 @@ pub(crate) fn copy(
     }
     *budget = budget.checked_sub(count).ok_or(Fault::Budget)?;
     bytes.copy_within(source..source + count, target);
+    Ok(())
+}
+
+pub(crate) fn copy_indexed(
+    primary: &mut Vec<u8>,
+    extra: &mut Vec<Vec<u8>>,
+    dst: usize,
+    src: usize,
+    target: usize,
+    source: usize,
+    count: usize,
+    budget: &mut usize,
+    trap: Fault,
+) -> Result<(), Fault>
+    ensures {
+        elim result [
+          | Ok _ ↦ (out input : List ℕ) × (get_elem? (primary.old ∷ extra.old) dst ≡ Some out)
+              × (get_elem? (primary.old ∷ extra.old) src ≡ Some input)
+              × Access (length out) target count true
+              × Access (length input) source count true
+              × ((primary.new ∷ extra.new) ≡ set_elem (primary.old ∷ extra.old) dst
+                  (init_of out input target source count))
+              × (budget.new + count ≡ budget.old)
+          | Err e ↦ ((primary.new ∷ extra.new) ≡ (primary.old ∷ extra.old)) × (((e ≡ types.InvalidState)
+              × ((get_elem? (primary.old ∷ extra.old) dst ≡ None)
+                  ⊎ (get_elem? (primary.old ∷ extra.old) src ≡ None)))
+              ⊎ ((e ≡ trap) × (out input : List ℕ) × (get_elem? (primary.old ∷ extra.old) dst ≡ Some out)
+                  × (get_elem? (primary.old ∷ extra.old) src ≡ Some input)
+                  × (Access (length out) target count false ⊎ Access (length input) source count false))
+              ⊎ (e ≡ types.Budget))
+        ]
+    }
+{
+    if dst > extra.len() {
+        return Err(Fault::InvalidState);
+    }
+    if src > extra.len() {
+        return Err(Fault::InvalidState);
+    }
+    let out = if dst == 0 { &*primary } else { &extra[dst - 1] };
+    let input = if src == 0 { &*primary } else { &extra[src - 1] };
+    if !fits(out.len(), target, count) || !fits(input.len(), source, count) {
+        return Err(trap);
+    }
+    *budget = budget.checked_sub(count).ok_or(Fault::Budget)?;
+    if dst > 0 {
+        if src == dst {
+            extra[dst - 1].copy_within(source..source + count, target);
+        } else {
+            if src > 0 {
+                let bytes = input[source..source + count].to_vec();
+                extra[dst - 1][target..target + count].copy_from_slice(&bytes);
+            } else {
+                extra[dst - 1][target..target + count].copy_from_slice(
+                    &primary[source..source + count],
+                );
+            }
+        }
+    } else {
+        if src != 0 {
+            primary[target..target + count].copy_from_slice(
+                &extra[src - 1][source..source + count],
+            );
+        } else {
+            primary.copy_within(source..source + count, target);
+        }
+    }
     Ok(())
 }
 
