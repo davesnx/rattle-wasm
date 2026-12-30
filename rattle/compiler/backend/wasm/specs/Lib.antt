@@ -91,11 +91,13 @@ part-of FieldPart.Length = L.part-length
 
 abbrev pub argument : Argument → Term
 argument (Argument.«Type» ty) = type_term (ty_of ty)
+argument (Argument.Named id) = named_term id []
 argument (Argument.Const n) = const_term n
 argument (Argument.Impl id) = impl_term id []
 
 abbrev pub value : Argument → Concrete
 value (Argument.«Type» ty) = scalar (ty_of ty)
+value (Argument.Named id) = instance_of id no_args
 value (Argument.Const n) = a_const n
 value (Argument.Impl id) = witness_of id no_args
 
@@ -126,12 +128,19 @@ Tracks terms env =
 
 same-value : (x y : Argument) → argument x ≡ argument y → value x ≡ value y
 same-value (Argument.«Type» _) (Argument.«Type» _) e = grind only e
+same-value (Argument.«Type» _) (Argument.Named _) e = absurd (grind only e)
 same-value (Argument.«Type» _) (Argument.Const _) e = absurd (grind only e)
 same-value (Argument.«Type» _) (Argument.Impl _) e = absurd (grind only e)
+same-value (Argument.Named _) (Argument.«Type» _) e = absurd (grind only e)
+same-value (Argument.Named _) (Argument.Named _) e = grind only e
+same-value (Argument.Named _) (Argument.Const _) e = absurd (grind only e)
+same-value (Argument.Named _) (Argument.Impl _) e = absurd (grind only e)
 same-value (Argument.Const _) (Argument.«Type» _) e = absurd (grind only e)
+same-value (Argument.Const _) (Argument.Named _) e = absurd (grind only e)
 same-value (Argument.Const _) (Argument.Const _) e = grind only e
 same-value (Argument.Const _) (Argument.Impl _) e = absurd (grind only e)
 same-value (Argument.Impl _) (Argument.«Type» _) e = absurd (grind only e)
+same-value (Argument.Impl _) (Argument.Named _) e = absurd (grind only e)
 same-value (Argument.Impl _) (Argument.Const _) e = absurd (grind only e)
 same-value (Argument.Impl _) (Argument.Impl _) e = grind only e
 

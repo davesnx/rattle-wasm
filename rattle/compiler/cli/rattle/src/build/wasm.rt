@@ -1226,16 +1226,16 @@ fn encode<'a>(
     }
     let mut rewritten = backend::Writer::new();
     let mut body = function.body;
-    if optimize && word.is_none() && locals.types.len() <= u32::MAX as usize {
-        let mut lent = false;
-        backend::control(
-            body,
-            true,
+    if optimize
+        && word.is_none()
+        && locals.types.len() <= u32::MAX as usize
+        && rewritten.try_control(
+            body.clone(),
             function.result,
             locals.types.len() as u32,
-            &mut rewritten,
-            &mut lent,
-        );
+            types.terms.len(),
+        )
+    {
         body = rewritten.body.as_body();
     }
     let mut calls = Vec::new();

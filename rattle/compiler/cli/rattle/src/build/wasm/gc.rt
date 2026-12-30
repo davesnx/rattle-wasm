@@ -5,6 +5,7 @@ use super::{
     ItemId, Locals, Types, constant, get, operand, scalar, signed_leb, unsigned, wasm_type,
 };
 use mir::{Declaration, Operand, Place, Projection, Term, Ty};
+use std::marker::Model;
 
 #[never_panics]
 fn boxed_type(types: &Types<'_>, ty: Ty) -> Option<ItemId> {
@@ -89,6 +90,16 @@ enum Shape {
     Record(Vec<Shape>),
     Enum(Vec<Shape>),
     Array(Box<Shape>, usize),
+}
+
+impl Model for Shape {
+    ghost Value = { ℕ };
+    ghost Cell = { λ _. 0 };
+    ghost Owned = { λ child. child + 1 };
+    ghost Record = { specs.shape_size };
+    ghost Enum = { specs.shape_size };
+    ghost Array = { λ child _. child + 1 };
+    ghost any = { 0 };
 }
 
 #[never_panics]
@@ -248,7 +259,7 @@ impl Shape {
             Shape::Owned(_) => definition.extend_from_slice(&[1, 0x6d, 1]),
             Shape::Array(child, n) => {
                 let index = child.define(structures, None)?;
-                definition = array_type(index);
+                definition = array_type(index)?;
                 if let Some(out) = init.as_deref_mut() {
                     for _ in 0..*n {
                         child.define(structures, Some(out))?;
@@ -260,7 +271,7 @@ impl Shape {
                 for child in children {
                     let index = child.define(structures, init.as_deref_mut())?;
                     definition.push(0x64);
-                    signed_leb(&mut definition, index as i64);
+                    signed_leb(&mut definition, checked_index(index)? as i64);
                     definition.push(0);
                 }
             }
@@ -285,11 +296,19 @@ impl Shape {
 }
 
 #[never_panics]
-fn array_type(child: usize) -> Vec<u8> {
+fn checked_index(index: usize) -> Result<u32, String> {
+    if index > u32::MAX as usize {
+        return Err(String::from("Wasm index exceeds 32 bits"));
+    }
+    Ok(index as u32)
+}
+
+#[never_panics]
+fn array_type(child: usize) -> Result<Vec<u8>, String> {
     let mut definition = vec![0x5e, 0x64];
-    signed_leb(&mut definition, child as i64);
+    signed_leb(&mut definition, checked_index(child)? as i64);
     definition.push(0);
-    definition
+    Ok(definition)
 }
 
 #[never_panics]
@@ -354,7 +373,7 @@ pub(super) fn construct(
         unsigned(out, temporary)?;
         let mut path = Vec::new();
         get(&mut path, temporary)?;
-        cast(&mut path, index);
+        cast(&mut path, index)?;
         let mut word = 0usize;
         return transfer(
             out,
@@ -426,7 +445,7 @@ pub(super) fn payload(
         }
         let mut path = Vec::new();
         get(&mut path, *start)?;
-        cast(&mut path, inner.define(structures, None)?);
+        cast(&mut path, inner.define(structures, None)?)?;
         let mut word = 0usize;
         transfer(
             out,
@@ -492,9 +511,11 @@ fn field(path: &mut Vec<u8>, index: usize, number: usize) -> Result<(), String> 
 }
 
 #[never_panics]
-fn cast(path: &mut Vec<u8>, index: usize) {
+fn cast(path: &mut Vec<u8>, index: usize) -> Result<(), String> {
+    let ty = checked_index(index)?;
     path.extend_from_slice(&[0xfb, 0x16]);
-    signed_leb(path, index as i64);
+    signed_leb(path, ty as i64);
+    Ok(())
 }
 
 #[never_panics]
@@ -506,18 +527,18 @@ fn element(
     cell: usize,
     structures: &mut Vec<Vec<u8>>,
 ) -> Result<(), String> {
-    let owner = intern(structures, array_type(cell));
+    let owner = intern(structures, array_type(cell)?);
     let mut definition = vec![0x5f, 2, 0x64];
-    signed_leb(&mut definition, owner as i64);
+    signed_leb(&mut definition, checked_index(owner)? as i64);
     definition.extend_from_slice(&[0, 0x7f, 0]);
     let cursor = intern(structures, definition);
     operand(path, locals, pointer)?;
     path.extend_from_slice(&[0xfb, 0x14]);
-    signed_leb(path, cursor as i64);
+    signed_leb(path, checked_index(cursor)? as i64);
     path.extend_from_slice(&[0x04, 0x6d]);
     for n in 0..2 {
         operand(path, locals, pointer)?;
-        cast(path, cursor);
+        cast(path, cursor)?;
         field(path, cursor, n)?;
     }
     if let Some(index) = advance {
@@ -531,7 +552,7 @@ fn element(
     path.push(0x05);
     operand(path, locals, pointer)?;
     if let Some(index) = advance {
-        cast(path, owner);
+        cast(path, owner)?;
         operand(path, locals, index)?;
         path.extend_from_slice(&[0xfb, 0]);
         unsigned(path, cursor)?;
@@ -568,13 +589,13 @@ pub(super) fn access(
     } else {
         operand(&mut path, locals, place.pointer)?;
     }
-    cast(&mut path, index);
+    cast(&mut path, index)?;
     for projection in place.projections {
         let index = current.define(structures, None)?;
         current = match (projection, current) {
             (Projection::Field(0, 0), Shape::Owned(inner)) => {
                 field(&mut path, index, 0)?;
-                cast(&mut path, inner.define(structures, None)?);
+                cast(&mut path, inner.define(structures, None)?)?;
                 inner
             }
             (Projection::Field(variant, n), Shape::Enum(children)) => {
@@ -655,7 +676,7 @@ fn transfer(
         Shape::Array(child, n) => {
             for i in 0..*n {
                 let start = path.len();
-                constant(path, i as u32);
+                constant(path, checked_index(i)?);
                 path.extend_from_slice(&[0xfb, 11]);
                 unsigned(path, index)?;
                 transfer(out, locals, child, operation, structures, path, word)?;

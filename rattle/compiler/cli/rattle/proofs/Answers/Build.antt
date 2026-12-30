@@ -6,10 +6,12 @@ mod Build {𝓁} ⦃this_target : ThisTarget⦄ where
 pub mod Schedule
 pub mod Round
 pub mod Crates
-from Prim.Native.Nat use ◌-◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌
+from Rattle.core.specs.Sequences.Slice use HasAt
 use Rattle.goal_lemmas.specs.Loops as loops
 use Rattle.rattle.crate.needs {𝓁} as goal
-from std.List use ◌∷◌
+from Rattle.rattle.specs use shape_size
+from std.List use List, [], ◌∷◌
 from std.Path use ◌≡◌
 
 pub build-impl-Build-add_at_once-loop-it-preserved :
@@ -27,3 +29,18 @@ build-impl-Build-add_in_turn-loop-it-preserved known =
     let it-steps : known.loop-it.it-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
       rw known.in-Some.is at known.next.ensures.value.lower in
     loops.counted_step it-loop it-steps grind_qf
+
+smaller_shape : (children : List ℕ) (index child : ℕ) → HasAt children index child → child < shape_size children
+smaller_shape [] _ _ at = absurd (grind only at)
+smaller_shape (_ ∷ _) zero _ at = grind only at
+smaller_shape (_ ∷ rest) (suc index) child at = grind only (smaller_shape rest index child at)
+
+pub build-wasm-gc-Shape-impl-Drop-drop-drop-value-field-0-ends-2 :
+    goal.build-wasm-gc-Shape-impl-Drop-drop-drop-value-field-0-ends-2-goal
+build-wasm-gc-Shape-impl-Drop-drop-drop-value-field-0-ends-2 known _ limit within =
+    grind (smaller_shape known.in-Record.field-0)
+
+pub build-wasm-gc-Shape-impl-Drop-drop-drop-value-field-0-ends-3 :
+    goal.build-wasm-gc-Shape-impl-Drop-drop-drop-value-field-0-ends-3-goal
+build-wasm-gc-Shape-impl-Drop-drop-drop-value-field-0-ends-3 known _ limit within =
+    grind (smaller_shape known.in-Enum.field-0)

@@ -10,6 +10,7 @@ pub mod Foreign
 pub mod Build
 pub mod Axioms
 pub mod Assembly
+from Prim.Native.Nat use ℕ
 pub from Rattle.rattle.crate.invariants.Assembly {𝓁} use
     assembly-check_references, assembly-first_effect
 pub from Rattle.rattle.crate.invariants.Axioms {𝓁} use axioms-check, axioms-describe, axioms-list
@@ -31,3 +32,6 @@ pub from Rattle.rattle.crate.invariants.Interpret {𝓁} use interpret-run
 pub from Rattle.rattle.crate.invariants.Proved {𝓁} use proved-write_executable
 pub from Rattle.rattle.crate.invariants.Sources {𝓁} use sources-needs_itself
 pub from Rattle.rattle.crate.invariants.Testing {𝓁} use testing-hexadecimal, testing-list_of
+
+abbrev pub build-wasm-gc-Shape-impl-Drop-drop-size : ℕ → ℕ
+build-wasm-gc-Shape-impl-Drop-drop-size below = below
