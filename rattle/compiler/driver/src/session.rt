@@ -237,7 +237,7 @@ impl Session {
     }
 
     pub fn set_wasm_dependencies(&mut self, dependencies: &[WasmDependency]) -> bool {
-        if self.passes.scope.target != BuildTarget::WasmJs {
+        if !self.passes.scope.target.is_wasm() {
             return false;
         }
         let mut types = Vec::new();

@@ -5,6 +5,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod specs ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_front, same_or_not
+from Rattle.mir.specs.Bodies use Body as SourceBody, body_of
 from Rattle.mir.specs.Items use function_of
 from Rattle.mir.specs.Meaning use operand_of, place_of, project, ty_of
 from Rattle.mir.specs.Types.Rvalues.RvaluePlace use Place
@@ -504,6 +505,15 @@ abbrev pub Initializes : List Instance → Instance → ℕ → Mir → Mir → 
 Initializes table item count body left code tail =
     (rest : List ℕ) (scopes : List Bool) (debt : ℕ)
     → Fragment table item count left tail rest scopes debt
+    → Fragment table item count body code rest scopes debt
+
+abbrev pub Reaches :
+    List Instance → Instance → ℕ → Mir → List ℕ → List Bool → ℕ → Option SourceBody → List ℕ → Type 0
+Reaches table item count body code scopes debt none tail =
+    Fragment table item count body code tail scopes debt
+Reaches table item count body code scopes debt (some left) tail =
+    (rest : List ℕ)
+    → Fragment table item count (body_of left) tail rest scopes debt
     → Fragment table item count body code rest scopes debt
 
 abbrev pub goal-of : Option ℕ → Option (ℕ × ℕ)

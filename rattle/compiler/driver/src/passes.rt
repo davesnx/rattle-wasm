@@ -524,7 +524,7 @@ fn check_declaration(
     if item.is_linked() {
         return Ok(());
     }
-    if scope.target == resolve::BuildTarget::WasmJs
+    if scope.target.is_wasm()
         && let ItemKind::Type(definition) = item.kind()
         && definition.tag().is_none()
         && !definition.discriminants().is_empty()

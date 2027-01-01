@@ -160,7 +160,7 @@ impl Session {
             BuildTarget::X64Linux => update_in_place(self, pool).map_err(|failure| errors_of(
                 self, failure,
             ))?,
-            BuildTarget::WasmJs => Update::Refused,
+            BuildTarget::WasmJs | BuildTarget::Wasm64 => Update::Refused,
         };
         if update == Update::Refused {
             self.are_outputs_kept = false;
@@ -420,7 +420,7 @@ pub fn resolve_round(
             Error::UnsupportedTarget(target)
         )]);
     }
-    if target == BuildTarget::WasmJs {
+    if target.is_wasm() {
         for location in &locations {
             let Some(item) = definitions.items().find(location.id) else {
                 return Err(vec![modules.broken(Rule::IdsAreItems)]);

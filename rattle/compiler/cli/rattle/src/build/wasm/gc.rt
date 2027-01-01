@@ -237,7 +237,7 @@ fn shape(types: &Types<'_>, ty: Ty, budget: &mut usize, depth: usize) -> Option<
     let depth = depth.checked_sub(1)?;
     *budget = budget.checked_sub(1)?;
     let ty = types.resolve(ty);
-    if scalar(ty) && ty != Ty::RawPointer {
+    if scalar(ty) && (!types.managed || ty != Ty::RawPointer) {
         return Some(Shape::Cell(ty));
     }
     let Ty::Term(index) = ty else {
@@ -305,15 +305,21 @@ fn shape(types: &Types<'_>, ty: Ty, budget: &mut usize, depth: usize) -> Option<
         let mut terms = Vec::new();
         for argument in args.clone() {
             let ty = types.resolve(Ty::Term(argument));
-            if !scalar(ty) {
-                return None;
-            }
-            terms.push(Term::Type(ty));
+            terms.push(match ty {
+                ty if scalar(ty) => Term::Type(ty),
+                Ty::Term(i) if !types.managed => match types.terms.get(i as usize)? {
+                    Term::Named(id, args) if args.len() == 0 => Term::Named(*id, mir::List::empty()),
+                    _ => return None,
+                },
+                _ => return None,
+            });
         }
         for term in definition.generics.terms {
             terms.push(term);
         }
         let members = Types {
+            memory64: types.memory64,
+            managed: types.managed,
             terms,
             lang: types.lang,
             declarations: types.declarations,
@@ -336,26 +342,6 @@ fn shape(types: &Types<'_>, ty: Ty, budget: &mut usize, depth: usize) -> Option<
         }
     }
     Some(Shape::Record(children))
-}
-
-#[never_panics]
-pub(super) fn destructor(
-    types: &Types<'_>,
-    id: ItemId,
-    trait_id: ItemId,
-) -> Result<ItemId, String> {
-    if let Some(decl) = types.declarations.get(&id) {
-        if let Declaration::Impl(mut implementation) = decl.get() {
-            if implementation.trait_id == trait_id && implementation.generics.parameter_count == 0 {
-                if let Some(method) = implementation.methods.next() {
-                    if method.arguments.len() == 0 {
-                        return Ok(method.function);
-                    }
-                }
-            }
-        }
-    }
-    Err(String::from("unsupported managed destructor"))
 }
 
 impl Shape {
@@ -397,7 +383,7 @@ impl Shape {
     ) -> Result<usize, String> {
         let mut definition = vec![0x5f];
         match self {
-            Shape::Cell(ty) => definition.extend_from_slice(&[1, wasm_type(*ty, true), 1]),
+            Shape::Cell(ty) => definition.extend_from_slice(&[1, wasm_type(*ty, true, false), 1]),
             Shape::Owned(_) => definition.extend_from_slice(&[1, 0x6d, 1]),
             Shape::Array(child, n) => {
                 let index = child.define(structures, None)?;
@@ -467,6 +453,76 @@ fn intern(structures: &mut Vec<Vec<u8>>, definition: Vec<u8>) -> usize {
     let index = structures.len();
     structures.push(definition);
     index
+}
+
+#[never_panics]
+pub(super) fn word_enum(types: &Types<'_>, ty: Ty) -> Option<Vec<Vec<Ty>>> {
+    let Ty::Term(index) = ty else { return None };
+    let Term::Named(id, _) = types.terms.get(index as usize)? else { return None };
+    let Declaration::Type(definition) = types.declarations.get(id)?.get() else { return None };
+    if definition.variants.len() < 2 {
+        return None;
+    }
+    let fields = fields(types, ty)?;
+    for field in &fields {
+        for &word in field {
+            if !super::integer(word) && !matches!(word, Ty::RawPointer | Ty::NonNull | Ty::Unit) {
+                return None;
+            }
+        }
+    }
+    Some(fields)
+}
+
+#[never_panics]
+pub(super) fn enum_load(
+    out: &mut Vec<u8>,
+    types: &Types<'_>,
+    locals: &Locals,
+    place: Place<'_>,
+    tag: bool,
+) -> Result<(), String> {
+    let root = storage(types, place.ty)?;
+    let mut current = &root;
+    let mut prefix = Vec::new();
+    let mut offset = 0usize;
+    for projection in place.projections {
+        let (Projection::Field(variant, index), Shape::Enum(children)) = (projection, current) else {
+            return Err(String::from("unsupported enum projection"));
+        };
+        operand(out, locals, place.pointer)?;
+        out.extend_from_slice(&[0x28, 0]);
+        unsigned(out, offset)?;
+        check_variant(out, variant);
+        let active = (variant as usize).saturating_add(1);
+        let Some(Shape::Record(fields)) = children.get(active) else {
+            return Err(String::from("invalid enum variant"));
+        };
+        for child in children.iter().take(active) {
+            child.flatten(&mut prefix);
+        }
+        for field in fields.iter().take(index as usize) {
+            field.flatten(&mut prefix);
+        }
+        current = fields.get(index as usize).ok_or_else(|| String::from("invalid enum field"))?;
+        for &word in &prefix {
+            offset = offset.saturating_add(super::memory::width(types, word) as usize);
+        }
+        prefix.clear();
+    }
+    if tag && !matches!(current, Shape::Enum(_)) {
+        return Err(String::from("expected enum tag"));
+    }
+    let mut result = Vec::new();
+    current.flatten(&mut result);
+    for &word in result.iter().take(if tag { 1 } else { result.len() }) {
+        operand(out, locals, place.pointer)?;
+        let stride = super::memory::width(types, word);
+        out.extend_from_slice(&[if stride == 8 { 0x29 } else { 0x28 }, 0]);
+        unsigned(out, offset)?;
+        offset = offset.saturating_add(stride as usize);
+    }
+    Ok(())
 }
 
 #[never_panics]
@@ -544,8 +600,9 @@ pub(super) fn construct(
             child.flatten(&mut words);
             for word in words {
                 match word {
-                    Ty::NonNull => out.extend_from_slice(&[0xd0, 0x6d]),
-                    Ty::Int(super::IntTy::U64) => out.extend_from_slice(&[0x42, 0]),
+                    Ty::NonNull if types.managed => out.extend_from_slice(&[0xd0, 0x6d]),
+                    _ if wasm_type(word, types.managed, types.memory64) == 0x7e =>
+                        out.extend_from_slice(&[0x42, 0]),
                     _ => constant(out, 0),
                 }
             }

@@ -137,7 +137,7 @@ pub fn with_path(listed: &[Crate<'_>], position: usize, mut error: String) -> St
     let Some(failed) = listed.get(position) else {
         return error
     };
-    if failed.target == BuildTarget::WasmJs && failed.is_wanted {
+    if failed.target.is_wasm() && failed.is_wanted {
         let mut path = vec![failed.name];
         let mut below = position;
         for it in listed {

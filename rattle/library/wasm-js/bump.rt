@@ -1,0 +1,8 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+#![targets("wasm-js", "wasm64")]
+
+const REUSE: bool = false;
+mod pages;
+pub use pages::{Held, Lease, allocate, allocate_zeroed, deallocate, reallocate};

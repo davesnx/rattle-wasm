@@ -110,7 +110,7 @@ impl Session {
     }
 
     pub fn wasm_dependency(&mut self, pool: &Pool) -> Result<crate::WasmDependency, Errors> {
-        if self.passes.scope.target != resolve::BuildTarget::WasmJs {
+        if !self.passes.scope.target.is_wasm() {
             return Err(vec![Diagnostic::new(
                 ItemId::root(self.name.as_str()),
                 base::Span::new(0, 0),

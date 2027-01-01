@@ -46,7 +46,7 @@ pub fn run(arguments: &Arguments<'_>, listed: &[Crate<'_>], pool: &Pool) -> Resu
     let outcome = build.serve(arguments, listed, pool);
     let cleaned = match arguments.target {
         BuildTarget::X64Linux => build.executable.clean_up(),
-        BuildTarget::WasmJs => Ok(()),
+        BuildTarget::WasmJs | BuildTarget::Wasm64 => Ok(()),
     };
 
     // The process is about to exit, so freeing this would only waste time.
@@ -177,7 +177,7 @@ impl Build {
     ) -> Result<(), String>
         panics_only_if { AnttMayPanic }
     {
-        if arguments.target == BuildTarget::WasmJs {
+        if arguments.target.is_wasm() {
             disk::remove_old_output(arguments.output)?;
             return round::wasm(listed, &mut self.crates, &mut self.bases, arguments, pool);
         }

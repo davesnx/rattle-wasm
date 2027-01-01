@@ -183,7 +183,7 @@ impl<'a> Exchange<'a> {
 
 #[never_panics]
 pub fn import(session: &mut Session, below: &Below, target: BuildTarget) -> Result<(), String> {
-    if target == BuildTarget::WasmJs {
+    if target.is_wasm() {
         let mut dependencies = Vec::new();
         for it in &below.all {
             let Some(dependency) = &it.wasm else {
@@ -237,7 +237,7 @@ pub fn export(
     target: BuildTarget,
     pool: &Pool,
 ) -> Result<Interfaces, String> {
-    if target == BuildTarget::WasmJs {
+    if target.is_wasm() {
         let outcome = session.wasm_dependency(pool);
         let dependency = worded(session, outcome)?;
         let mut interfaces = Interfaces::made(
@@ -306,7 +306,7 @@ impl Finish<'_> {
             pool
         };
         let result = match parsed.listed.target {
-            BuildTarget::WasmJs => {
+            BuildTarget::WasmJs | BuildTarget::Wasm64 => {
                 let outcome = parsed.session.check(pool);
                 worded(&parsed.session, outcome).map(|units| {
                     Compiled::Wasm(super::wasm::source(&parsed.session, parsed.listed.name, units))

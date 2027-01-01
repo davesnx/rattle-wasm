@@ -12,6 +12,526 @@ import { constants, deflateSync, inflateSync } from "node:zlib";
 
 const compiler = resolve(process.env.RATTLE ?? "build/rattle");
 
+function compareNative(t, source, call, expected, name, extraCore = "", options = []) {
+    const cwd = mkdtempSync(join(tmpdir(), "rattle-compare-"));
+    t.after(() => rmSync(cwd, { recursive: true, force: true }));
+    const app = join(cwd, "app.rt");
+    const output = join(cwd, "native");
+    writeFileSync(app, source + `fn main() -> u8 { (${call}) as u8 }\n`);
+    const native = spawnSync(compiler, [
+        "build", "--unproved", "--crate-name", "app", "--library-crates", "core",
+        "--output", output, `core=${resolve("library/core/src/lib.rt")}`, "app=app.rt,core",
+    ], { cwd, encoding: "utf8" });
+    assert.ifError(native.error);
+    assert.equal(native.status, 0, native.stderr);
+    assert.equal(spawnSync(output).status, expected);
+    writeFileSync(app, `#![targets("wasm-js")]\n${source}`);
+    writeFileSync(join(cwd, "core.rt"), readFileSync("examples/zlib/wasm/core.rt", "utf8") + extraCore);
+    const wasm = spawnSync(compiler, [
+        "build", "--unproved", "--target", "wasm-js", ...options, "--wasm-export", name,
+        "--crate-name", "app", "--library-crates", "core", "--output", "out.wasm",
+        "core=core.rt", "app=app.rt,core",
+    ], { cwd, encoding: "utf8" });
+    assert.ifError(wasm.error);
+    assert.equal(wasm.status, 0, wasm.stderr);
+    const module = new WebAssembly.Module(readFileSync(join(cwd, "out.wasm")));
+    return new WebAssembly.Instance(module).exports[name];
+}
+
+test("generic tuple swaps preserve both layouts across native and Wasm calls", t => {
+    const swapped = compareNative(t, `
+fn swap<A, B>(pair: (A, B)) -> (B, A) { (pair.1, pair.0) }
+pub fn swapped(x: u32, y: u32) -> u32 {
+    let (a, b) = swap((x as u8, y));
+    let (c, d) = swap((x, y as u64));
+    a * 10 + b as u32 + c as u32 * 2 + d
+}
+`, "swapped(3, 7)", 90, "swapped");
+    assert.equal(swapped(3, 7), 90);
+    assert.equal(swapped(255, 65536), 786942);
+});
+
+test("generic alignment follows the concrete element type", t => {
+    const alignment = compareNative(t, `
+pub fn alignment() -> usize {
+    core::mem::align_of::<u8>() * 10 + core::mem::align_of::<u32>()
+}
+`, "alignment()", 14, "alignment", `
+pub mod mem {
+    #[intrinsic = "align_of"]
+    pub fn align_of<T>() -> usize;
+}
+`);
+    assert.equal(alignment(), 14);
+});
+
+test("word rotations wrap the amount and bit counts include zero", t => {
+    const bits = compareNative(t, `
+pub fn bits(x: u32, n: u32) -> u32 {
+    x.rotate_left(n).trailing_zeros() + x.rotate_right(n).leading_zeros() * 2 + x.count_ones()
+}
+`, "bits(1, 33)", 2, "bits", `
+#[intrinsic = "rotate_left"]
+fn rotate_left<T>(value: T, amount: u32) -> T;
+#[intrinsic = "rotate_right"]
+fn rotate_right<T>(value: T, amount: u32) -> T;
+#[intrinsic = "count_ones"]
+fn count_ones<T>(value: T) -> T;
+#[intrinsic = "trailing_zeros"]
+fn trailing_zeros<T>(value: T) -> T;
+impl u32 {
+    pub fn rotate_left(self, n: u32) -> u32 { rotate_left(self, n) }
+    pub fn rotate_right(self, n: u32) -> u32 { rotate_right(self, n) }
+    pub fn leading_zeros(self) -> u32 { leading_zeros(self) }
+    pub fn trailing_zeros(self) -> u32 { trailing_zeros(self) }
+    pub fn count_ones(self) -> u32 { count_ones(self) }
+}
+`);
+    assert.equal(bits(1, 33), 2);
+    assert.equal(bits(0, 0), 96);
+    assert.equal(bits(-1, 32), 32);
+    assert.equal(bits(0x80000000, 1), 3);
+});
+
+test("bit reversal moves both endpoints and the middle pair", t => {
+    const reverse = compareNative(t, `
+pub fn reverse(x: u32) -> u32 { x.reverse_bits() }
+`, "reverse(2147483648)", 1, "reverse", `
+#[intrinsic = "reverse_bits"]
+fn reverse_bits<T>(x: T) -> T;
+impl u32 {
+    pub fn reverse_bits(self) -> u32 { reverse_bits(self) }
+}
+`);
+    assert.equal(reverse(0x80000000), 1);
+    assert.equal(reverse(1), -2147483648);
+    assert.equal(reverse(0x8000), 0x10000);
+    assert.equal(reverse(0x01234567) >>> 0, 0xe6a2c480);
+});
+
+test("byte swaps retain the high bit of every byte", t => {
+    const swap = compareNative(t, `
+pub fn swap(x: u32) -> u32 { x.swap_bytes() }
+`, "swap(2147483648)", 128, "swap", `
+#[intrinsic = "swap_bytes"]
+fn swap_bytes<T>(x: T) -> T;
+impl u32 {
+    pub fn swap_bytes(self) -> u32 { swap_bytes(self) }
+}
+`);
+    assert.equal(swap(0x80000000), 128);
+    assert.equal(swap(0x1280feff) >>> 0, 0xfffe8012);
+    assert.equal(swap(0), 0);
+});
+
+test("saturating word arithmetic clamps before narrowing", t => {
+    const sat = compareNative(t, `
+pub fn sat(x: u32, y: u32, op: u32) -> u32 {
+    if op == 0 { x.saturating_add(y) }
+    else if op == 1 { x.saturating_sub(y) }
+    else { x.saturating_mul(y) }
+}
+`, "sat(4294967295, 2, 2) >> 24", 255, "sat", `
+#[intrinsic = "saturating_add"]
+fn saturating_add<T>(x: T, y: T) -> T;
+#[intrinsic = "saturating_sub"]
+fn saturating_sub<T>(x: T, y: T) -> T;
+#[intrinsic = "saturating_mul"]
+fn saturating_mul<T>(x: T, y: T) -> T;
+impl u32 {
+    pub fn saturating_add(self, y: u32) -> u32 { saturating_add(self, y) }
+    pub fn saturating_sub(self, y: u32) -> u32 { saturating_sub(self, y) }
+    pub fn saturating_mul(self, y: u32) -> u32 { saturating_mul(self, y) }
+}
+`);
+    assert.equal(sat(-1, 2, 2), -1);
+    assert.equal(sat(-1, -1, 2), -1);
+    assert.equal(sat(-1, 1, 0), -1);
+    assert.equal(sat(1, 2, 1), 0);
+    assert.equal(sat(7, 6, 2), 42);
+    assert.equal(sat(-1, 1, 1), -2);
+});
+
+test("signed min and max compare before taking a wrapping magnitude", t => {
+    const magnitude = compareNative(t, `
+pub fn magnitude(x: i32, low: i32, high: i32) -> i32 {
+    x.max(low).min(high).wrapping_abs()
+}
+`, "magnitude(-100, -42, 10)", 42, "magnitude", `
+#[intrinsic = "min"]
+fn min<T>(x: T, y: T) -> T;
+#[intrinsic = "max"]
+fn max<T>(x: T, y: T) -> T;
+#[intrinsic = "wrapping_abs"]
+fn wrapping_abs<T>(x: T) -> T;
+impl i32 {
+    pub fn min(self, y: i32) -> i32 { min(self, y) }
+    pub fn max(self, y: i32) -> i32 { max(self, y) }
+    pub fn wrapping_abs(self) -> i32 { wrapping_abs(self) }
+}
+`);
+    assert.equal(magnitude(-100, -42, 10), 42);
+    assert.equal(magnitude(30, -42, 10), 10);
+    assert.equal(magnitude(-2147483648, -2147483648, 10), -2147483648);
+});
+
+test("signed saturation follows the sign of the wide result", t => {
+    const sat = compareNative(t, `
+pub fn sat(x: i32, y: i32, op: u32) -> i32 {
+    if op == 0 { x.saturating_add(y) }
+    else if op == 1 { x.saturating_sub(y) }
+    else { x.saturating_mul(y) }
+}
+`, "sat(-2147483648, -1, 2) >> 24", 127, "sat", `
+#[intrinsic = "saturating_add"]
+fn saturating_add<T>(x: T, y: T) -> T;
+#[intrinsic = "saturating_sub"]
+fn saturating_sub<T>(x: T, y: T) -> T;
+#[intrinsic = "saturating_mul"]
+fn saturating_mul<T>(x: T, y: T) -> T;
+impl i32 {
+    pub fn saturating_add(self, y: i32) -> i32 { saturating_add(self, y) }
+    pub fn saturating_sub(self, y: i32) -> i32 { saturating_sub(self, y) }
+    pub fn saturating_mul(self, y: i32) -> i32 { saturating_mul(self, y) }
+}
+`);
+    assert.equal(sat(-2147483648, -1, 2), 2147483647);
+    assert.equal(sat(-2147483648, 2, 2), -2147483648);
+    assert.equal(sat(2147483647, 1, 0), 2147483647);
+    assert.equal(sat(-2147483648, 1, 1), -2147483648);
+    assert.equal(sat(-7, 6, 2), -42);
+});
+
+test("a borrowed array element updates only its own word", t => {
+    const update = compareNative(t, `
+fn change(x: &mut u32) { *x = *x + 1; }
+pub fn update(x: u32, i: u32) -> u32 {
+    let mut words = [x, 7u32];
+    change(&mut words[i as usize]);
+    words[0] * 10 + words[1]
+}
+`, "update(3, 0)", 47, "update");
+    assert.equal(update(3, 0), 47);
+    assert.equal(update(3, 1), 38);
+    assert.throws(() => update(3, 2), WebAssembly.RuntimeError);
+});
+
+test("an internal word slice indexes in elements and checks its length", t => {
+    const update = compareNative(t, `
+fn change(words: &mut [u32], i: usize) { words[i] = 11; }
+pub fn update(i: u32) -> u32 {
+    let mut words = [3u32, 7u32];
+    change(&mut words, i as usize);
+    words[0] * 10 + words[1]
+}
+`, "update(1)", 41, "update");
+    assert.equal(update(0), 117);
+    assert.equal(update(1), 41);
+    assert.throws(() => update(2), WebAssembly.RuntimeError);
+});
+
+test("repeated words fill a non-power-of-two array without aliasing", t => {
+    const repeat = compareNative(t, `
+pub fn repeat(x: u32) -> u32 {
+    let mut words = [x; 7];
+    words[1] = 2;
+    words[0] ^ words[1] ^ words[3] ^ words[6]
+}
+`, "repeat(40)", 42, "repeat");
+    assert.equal(repeat(40), 42);
+    assert.equal(repeat(0x12345678), 0x1234567a);
+});
+
+test("word arithmetic returns both halves and propagates carries and borrows", t => {
+    const limbs = compareNative(t, `
+pub fn limbs(x: u32, y: u32) -> u32 {
+    let (low, high) = x.carrying_mul_add(y, x, y);
+    let (sum, carry) = low.carrying_add(y, true);
+    let (diff, borrow) = high.borrowing_sub(x, carry);
+    sum ^ diff ^ (borrow as u32)
+}
+`, "limbs(4, 7) & 255", 210, "limbs", `
+#[intrinsic = "overflowing_add"]
+fn add<T, Pair>(x: T, y: T, carry: bool) -> Pair;
+#[intrinsic = "overflowing_sub"]
+fn sub<T, Pair>(x: T, y: T, borrow: bool) -> Pair;
+#[intrinsic = "widening_mul"]
+fn mul<T, Pair>(x: T, y: T, carry: T, term: T) -> Pair;
+impl u32 {
+    pub fn carrying_add(self, y: u32, carry: bool) -> (u32, bool) { add(self, y, carry) }
+    pub fn borrowing_sub(self, y: u32, borrow: bool) -> (u32, bool) { sub(self, y, borrow) }
+    pub fn carrying_mul_add(self, y: u32, carry: u32, term: u32) -> (u32, u32) {
+        mul(self, y, carry, term)
+    }
+}
+`);
+    assert.equal(limbs(4, 7), -46);
+    assert.equal(limbs(-1, -1), 1);
+    assert.equal(limbs(0, 0), 1);
+});
+
+test("word selection and transmutation preserve the sign bit", t => {
+    const choose = compareNative(t, `
+pub fn choose(x: u32, y: u32) -> i32 {
+    unsafe {
+        let picked = core::operations::select(x > y, x, y);
+        core::operations::transmute(picked)
+    }
+}
+`, "choose(42, 7)", 42, "choose", `
+pub mod operations {
+    #[intrinsic = "select"]
+    pub unsafe fn select<T>(condition: bool, if_true: T, if_false: T) -> T;
+    #[intrinsic = "transmute"]
+    pub unsafe fn transmute<From, To>(value: From) -> To;
+}
+`);
+    assert.equal(choose(42, 7), 42);
+    assert.equal(choose(0, 0x80000000), -2147483648);
+    assert.equal(choose(-1, 0), -1);
+});
+
+test("a MaybeUninit word can be written before its first read", t => {
+    const read = compareNative(t, `
+pub fn read(x: u32) -> u32 {
+    let mut room = core::mem::MaybeUninit::<u32>::uninit();
+    let p = room.as_mut_ptr();
+    unsafe { *p = x; *p }
+}
+`, "read(42)", 42, "read", `
+#[lang = "maybe_uninit"]
+pub struct Room<T>;
+#[intrinsic = "uninit"]
+unsafe fn uninit<T>() -> T;
+pub mod mem {
+    #[derive_where(Drop)]
+    #[repr(transparent)]
+    pub struct MaybeUninit<T>(crate::Room<T>);
+    impl<T> MaybeUninit<T> {
+        pub fn uninit() -> Self { MaybeUninit(unsafe { crate::uninit() }) }
+        pub fn as_mut_ptr(&mut self) -> *mut T { self as *mut Self as *mut T }
+    }
+}
+`);
+    assert.equal(read(42), 42);
+    assert.equal(read(-1), -1);
+});
+
+test("unaligned raw word accesses preserve adjacent bytes", t => {
+    const load = compareNative(t, `
+pub fn load(x: u32) -> u32 {
+    let mut bytes = [1u8; 6];
+    let p = (&raw mut bytes[1]) as *mut u32;
+    unsafe { core::operations::store_unaligned(p, x); }
+    let word = unsafe { core::operations::load_unaligned(p as *const u32) };
+    word ^ (bytes[0] as u32 + bytes[5] as u32)
+}
+`, "load(40)", 42, "load", `
+pub mod operations {
+    #[intrinsic = "load_unaligned"]
+    pub unsafe fn load_unaligned<T>(source: *const T) -> T;
+    #[intrinsic = "store_unaligned"]
+    pub unsafe fn store_unaligned<T>(target: *mut T, value: T);
+}
+`);
+    assert.equal(load(40), 42);
+    assert.equal(load(0x81234567), 0x81234567 ^ 2);
+});
+
+test("a nonoverlapping copy stays independent of subsequent writes", t => {
+    const copy = compareNative(t, `
+pub fn copy(x: u32) -> u32 {
+    let mut src = x;
+    let mut dst = 0u32;
+    unsafe { core::operations::copy_nonoverlapping(&mut dst, &src, 4); }
+    src = 1;
+    dst ^ src
+}
+`, "copy(43)", 42, "copy", `
+pub mod operations {
+    #[intrinsic = "copy_nonoverlapping"]
+    pub unsafe fn copy_nonoverlapping<T>(target: *mut T, source: *const T, bytes: usize);
+}
+`);
+    assert.equal(copy(43), 42);
+    assert.equal(copy(-1), -2);
+});
+
+test("a nonreturning allocation failure traps only on the failing branch", t => {
+    const probe = compareNative(t, `
+fn fail() -> ! { core::process::abort() }
+pub fn probe(n: u32) -> u32 {
+    if n == 0 { fail() } else { n }
+}
+`, "probe(42)", 42, "probe", `
+pub mod process {
+    pub fn abort() -> ! { super::abort() }
+}
+`);
+    assert.equal(probe(42), 42);
+    assert.throws(() => probe(0), WebAssembly.RuntimeError);
+});
+
+test("a generic allocation result carries a pointer or an empty error", t => {
+    const probe = compareNative(t, `
+struct Failed;
+enum Outcome<T, E> { Ok(T), Err(E) }
+fn resize(p: *mut u32, n: u32) -> Outcome<*mut u32, Failed> {
+    if n == 0 { Outcome::Err(Failed) } else { Outcome::Ok(p) }
+}
+pub fn probe(n: u32) -> u32 {
+    let mut x = 42u32;
+    match resize(&raw mut x, n) {
+        Outcome::Ok(p) => unsafe { *p },
+        Outcome::Err(Failed) => 7,
+    }
+}
+`, "probe(1)", 42, "probe");
+    assert.equal(probe(0), 7);
+    assert.equal(probe(1), 42);
+});
+
+test("nested enum payloads retain their discriminants across calls", t => {
+    const score = compareNative(t, `
+enum Value { Empty, Pair(u32, u32) }
+enum ResultValue { Error(u32), Ok(Value) }
+fn make(x: u32) -> ResultValue {
+    if x == 0 { ResultValue::Error(5) }
+    else if x == 1 { ResultValue::Ok(Value::Empty) }
+    else { ResultValue::Ok(Value::Pair(x, 2)) }
+}
+pub fn score(x: u32) -> u32 {
+    match make(x) {
+        ResultValue::Error(n) => n,
+        ResultValue::Ok(Value::Empty) => 7,
+        ResultValue::Ok(Value::Pair(a, b)) => a * 10 + b,
+    }
+}
+`, "score(4)", 42, "score");
+    assert.deepEqual([score(0), score(1), score(4)], [5, 7, 42]);
+});
+
+test("nested word records survive a call and a borrowed field write", t => {
+    const score = compareNative(t, `
+struct Pair { x: u32, y: u32 }
+struct Entry { pair: Pair, count: u32 }
+fn change(entry: &mut Entry) { entry.pair.y = entry.count; }
+fn make(x: u32) -> Entry { Entry { pair: Pair { x, y: 0 }, count: 2 } }
+pub fn score(x: u32) -> u32 {
+    let mut entry = make(x);
+    change(&mut entry);
+    let Entry { pair: Pair { x, y }, count: _ } = entry;
+    x * 10 + y
+}
+`, "score(4)", 42, "score");
+    assert.equal(score(4), 42);
+    assert.equal(score(0), 2);
+});
+
+test("a zero-sized allocator keeps a generic header at offset zero", t => {
+    const count = compareNative(t, `
+trait Allocator {}
+struct Global;
+impl Allocator for Global {}
+struct Header<T> { capacity: usize, value: T }
+#[repr(C)]
+struct Buffer<T, A: Allocator> { header: Header<T>, alloc: A }
+fn marker<A: Allocator>(_a: &A) -> u32 { 1 }
+fn read<A: Allocator>(b: &Buffer<u32, A>) -> u32 {
+    b.header.value + b.header.capacity as u32 * marker(&b.alloc)
+}
+pub fn count(x: u32) -> u32 {
+    let b = Buffer { header: Header { capacity: 5, value: x }, alloc: Global };
+    let result = read(&b);
+    let Buffer { header: Header { capacity: _, value: _ }, alloc: Global } = b;
+    result
+}
+`, "count(37)", 42, "count");
+    assert.equal(count(37), 42);
+});
+
+test("static trait calls select the method by its declared index", t => {
+    const score = compareNative(t, `
+trait Score {
+    fn base(&self) -> u32;
+    fn bonus(&self, n: u32) -> u32;
+}
+impl Score for u32 {
+    fn base(&self) -> u32 { *self }
+    fn bonus(&self, n: u32) -> u32 { *self * n }
+}
+fn compute<T: Score>(x: &T) -> u32 { x.base() + x.bonus(5) }
+pub fn score(x: u32) -> u32 { compute(&x) }
+`, "score(7)", 42, "score");
+    assert.equal(score(7), 42);
+    assert.equal(score(0), 0);
+});
+
+test("moving owners runs each destructor once on the borrowed counter", t => {
+    const trace = compareNative(t, `
+struct Owner<'a> { trace: &'a mut u32, value: u32 }
+impl Drop for Owner<'_> {
+    fn drop(&mut self) { *self.trace = *self.trace * 10 + self.value; }
+}
+fn consume(_owner: Owner<'_>) {}
+pub fn trace(x: u32, y: u32) -> u32 {
+    let mut n = 0;
+    let first = Owner { trace: &mut n, value: x };
+    consume(first);
+    consume(Owner { trace: &mut n, value: y });
+    n
+}
+`, "trace(4, 2)", 42, "trace");
+    assert.equal(trace(4, 2), 42);
+    assert.equal(trace(1, 9), 19);
+});
+
+test("the allocator can take the address of a read-only byte record", t => {
+    const read = compareNative(t, `
+struct Ledger(u8);
+unsafe impl core::marker::Sync for Ledger {}
+static LEDGER: Ledger = Ledger(42);
+pub fn read() -> u32 {
+    let ledger = &LEDGER;
+    unsafe { *((ledger as *const Ledger) as *const u8) as u32 }
+}
+`, "read()", 42, "read", `
+pub mod marker {
+    #[lang = "sync"]
+    pub unsafe trait Sync {}
+}
+`, ["--wasm-persistent"]);
+    assert.equal(read(), 42);
+});
+
+test("a writable static starts once and survives exported calls", t => {
+    const add = compareNative(t, `
+use core::cell::UnsafeCell;
+struct Counter(UnsafeCell<u32>);
+unsafe impl core::marker::Sync for Counter {}
+static STATE: Counter = Counter(UnsafeCell::new(37));
+pub fn add(x: u32) -> u32 {
+    let p = STATE.0.get();
+    unsafe { *p = *p + x; *p }
+}
+`, "add(5)", 42, "add", `
+pub mod marker {
+    #[lang = "sync"]
+    pub unsafe trait Sync {}
+}
+pub mod cell {
+    #[lang = "unsafe_cell"]
+    pub struct UnsafeCell<T>(T);
+    impl<T> UnsafeCell<T> {
+        pub const fn new(x: T) -> Self { UnsafeCell(x) }
+        pub fn get(&self) -> *mut T { (&raw const self.0) as *mut T }
+    }
+}
+`, ["--wasm-persistent"]);
+    assert.equal(add(5), 42);
+    assert.equal(add(7), 49);
+});
+
 test("source-only Wasm exports without main", (t) => {
     const cwd = mkdtempSync(join(tmpdir(), "rattle-wasm-"));
     t.after(() => rmSync(cwd, { recursive: true, force: true }));
@@ -84,6 +604,8 @@ pub fn reachable(n: u32) -> u32 { unsupported(n) }
 unsafe extern "Rattle" { pub safe fn platform() -> i32; }
 pub fn indirect_user() -> i32 { platform() }
 fn increment(x: i32) -> i32 { x + 1 }
+fn apply(f: fn(i32) -> i32, x: i32) -> i32 { f(x) }
+pub fn callback(x: i32) -> i32 { apply(increment, x) }
 pub fn choose(x: i32) -> i32 { if x < 0 { increment(x) } else { x } }
 pub fn order(x: u32, y: u32) -> u32 {
     if x > y { 2 } else if x == y { 1 } else { 0 }
@@ -419,6 +941,7 @@ pub fn repeated(mut a: u32, b: u32) -> u32 {
     build(["reachable"], /unsupported.*Rem/);
     build(["read_counter"], /memory access/);
     build(["indirect_user"], /foreign/);
+    build(["callback"], /indirect/);
     build(["add", "add"], /duplicate Wasm export/);
     build(["twice"], /no public root function/);
     build(["missing"], /no public root function/);

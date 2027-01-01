@@ -375,7 +375,7 @@ fn only_core_reports() {
 #[test]
 fn editions_and_targets() {
     assert_refused("#![edition = \"2015\"]", Error::UnknownEdition);
-    assert_refused("#![targets(\"wasm64\")]", Error::UnknownTarget);
+    assert_refused("#![targets(\"unknown-target\")]", Error::UnknownTarget);
     assert_refused("#![targets()] #![targets()]", Error::RepeatedAttribute);
     assert_refused("mod m { #![edition = \"2026\"] }", Error::OnlyOnCrate);
 
@@ -424,7 +424,7 @@ fn wasm_targets_survive_an_interface() {
     let read = Interface::from_bytes(made.to_bytes()).expect("it reads back");
     assert!(matches!(
         read.targets(),
-        [BuildTarget::X64Linux, BuildTarget::WasmJs]
+        [BuildTarget::X64Linux, BuildTarget::WasmJs, BuildTarget::Wasm64]
     ));
 
     let below = [read];
