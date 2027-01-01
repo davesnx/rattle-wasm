@@ -9,6 +9,7 @@
 
 mod body;
 mod bytes;
+mod floats;
 mod flow;
 mod lines;
 mod link;

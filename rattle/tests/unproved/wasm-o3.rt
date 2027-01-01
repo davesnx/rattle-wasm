@@ -178,9 +178,73 @@ fn tables(n: u32) {
     println!("{:?}", SWAP(1, n as u64));
 }
 
+static SPECIAL: [f64; 9] = [
+    0.0,
+    -0.0,
+    1.0,
+    -1.5,
+    f64::MAX,
+    f64::MIN_POSITIVE,
+    f64::INFINITY,
+    f64::NEG_INFINITY,
+    f64::NAN,
+];
+
+fn mix(hash: u64, a: f64, b: f64, c: f64) -> u64 {
+    let (x, y, z) = (a as f32, b as f32, c as f32);
+    let mut out = hash;
+    for it in [
+        a.mul_add(b, c),
+        a % b,
+        x.mul_add(y, z) as f64,
+        (x % y) as f64,
+    ] {
+        let bits = if it.is_nan() { 1 } else { it.to_bits() };
+        out = (out ^ bits).wrapping_mul(0x100000001b3).rotate_left(23);
+    }
+    out
+}
+
+/// Few digits make sums that are halfway between two floats, and small scales make subnormal ones.
+fn floats(n: u32) {
+    let (mut state, mut hash) = (n as u64, 0u64);
+    for a in SPECIAL {
+        for b in SPECIAL {
+            for c in SPECIAL {
+                hash = mix(hash, a, b, c);
+            }
+        }
+    }
+    for _ in 0..n {
+        let mut words = [0u64; 3];
+        for word in &mut words {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *word = state ^ (state >> 31);
+        }
+        hash = mix(
+            hash,
+            f64::from_bits(words[0]),
+            f64::from_bits(words[1]),
+            f64::from_bits(words[2]),
+        );
+        for digits in [!0u64, !0 << 24, !0 << 40] {
+            let near = |word: u64| f64::from_bits(
+                (word & digits & 0x83ffffffffffffff) | 0x3c00000000000000,
+            );
+            let (a, b, c) = (near(words[0]), near(words[1]), near(words[2]));
+            hash = mix(hash, a, b, -(a * b));
+            for scale in [1.0, 1e-30, 1e-300] {
+                hash = mix(hash, a * scale, b, c * scale);
+            }
+        }
+    }
+    println!("{hash:x}");
+}
+
 pub fn run(n: u32) {
     pointers(n);
     numbers(n);
+    floats(n);
     collections(n);
     tables(n);
 }
@@ -223,8 +287,26 @@ pub fn threads(n: u32) -> u32 {
     std::thread::spawn(move || n).join()
 }
 
-pub fn fused(n: u32) -> u32 {
-    (n as f64).mul_add(1.5, 2.5) as u32
+trait Maker {
+    type Made: Shape + Drop;
+
+    fn make(&self) -> Self::Made;
+}
+
+impl Maker for u32 {
+    type Made = u32;
+
+    fn make(&self) -> u32 {
+        *self
+    }
+}
+
+fn made(maker: &dyn Maker) -> u32 {
+    maker.make().area()
+}
+
+pub fn opened(n: u32) -> u32 {
+    made(&n)
 }
 
 fn main() {

@@ -4,6 +4,7 @@
 //! The routines that every program may call.
 
 use crate::bytes::{I32, MISC, i32_const, i64_const};
+use crate::floats;
 use crate::link::{HEAP_END, HEAP_START};
 use object::Runtime;
 
@@ -31,6 +32,10 @@ const SHIFT_RIGHT: u8 = 0x76;
 const WRAP: u8 = 0xa7;
 const EXTEND: u8 = 0xad;
 const NO_RESULT: u8 = 0x40;
+
+/// `a * b + c` with one rounding, for which x86 has instructions. No native routine has these numbers.
+pub const FUSED_SINGLE: Runtime = Runtime::Table(254);
+pub const FUSED_DOUBLE: Runtime = Runtime::Table(255);
 
 #[derive(Drop)]
 pub struct Routine {
@@ -60,6 +65,9 @@ pub fn has(routine: Runtime) -> bool {
             | Runtime::Wake
             | Runtime::Panic
             | Runtime::Overflow
+            | Runtime::Remainder
+            | FUSED_SINGLE
+            | FUSED_DOUBLE
     )
 }
 
@@ -71,6 +79,9 @@ pub fn body(routine: Runtime) -> Routine {
         Runtime::RemapPages => (3, 1, vec![0, 0x42, 0, END]),
         Runtime::Wait => (4, 1, wait()),
         Runtime::Wake => (2, 1, vec![0, 0x42, 0, END]),
+        Runtime::Remainder => (3, 1, floats::remainder()),
+        FUSED_SINGLE => (3, 1, floats::fused_single()),
+        FUSED_DOUBLE => (3, 1, floats::fused_double()),
         _ => (0, 0, vec![0, 0x00, END]),
     };
     Routine {
