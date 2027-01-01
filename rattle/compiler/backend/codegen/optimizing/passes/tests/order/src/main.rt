@@ -20,15 +20,6 @@ const MERGED: u32 = 16;
 /// With this many branches, SSA form has no room for its phis.
 const CROWDED: u32 = PHIS as u32 / MERGED + 1;
 
-const ALL: Options = Options {
-    simplifies: true,
-    unrolls: true,
-    vectorizes: true,
-    doubles: true,
-    splits_live_ranges: true,
-    shares_tails: true,
-};
-
 fn main() {
     let graphs = [
         doubles(1),
@@ -54,7 +45,7 @@ fn main() {
 
 /// Gives the code, and whether `simplify` skipped a step.
 fn compile(graph: &Graph, tables: &mut Tables) -> (Vec<u8>, bool) {
-    let Ok(code) = optimize(graph, ALL, tables) else {
+    let Ok(code) = optimize(graph, Options::usual(), tables) else {
         panic!("each graph compiles");
     };
     let bytes = code.bytes().to_vec();

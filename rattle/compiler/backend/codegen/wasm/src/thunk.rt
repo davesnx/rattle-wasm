@@ -1,0 +1,77 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a call through a pointer enters. It gets one word for each argument, then the result's address if
+//! the result has one, and then the descriptor.
+
+use crate::body::{Body, Fill, Hole};
+use crate::bytes::{i64_const, unsigned};
+use base::ItemId;
+use object::Symbol;
+
+/// How the function's own words come from the word that the thunk gets for an argument.
+#[derive(Clone, Copy)]
+pub enum Passed {
+    /// A scalar, or the address of something that the function also takes by its address.
+    Same,
+    /// The word is the address of this many bytes, at most 16, which the function takes in registers.
+    Loaded(u32),
+}
+
+pub fn thunk(id: ItemId, parameters: &[Passed], has_address: bool, results: u32) -> Body {
+    let mut bytes = vec![0];
+    let mut count = 0u32;
+    for passed in parameters {
+        match *passed {
+            Passed::Same => get(&mut bytes, count),
+            Passed::Loaded(size) => {
+                for start in [0u32, 8] {
+                    if start < size {
+                        load(&mut bytes, count, start, size.saturating_sub(start).min(8));
+                    }
+                }
+            }
+        }
+        count = count.saturating_add(1);
+    }
+    if has_address {
+        get(&mut bytes, count);
+        count = count.saturating_add(1);
+    }
+    bytes.push(0x10);
+    let at = bytes.len();
+    bytes.push(0x0b);
+    Body {
+        parameters: count.saturating_add(1),
+        results,
+        bytes,
+        holes: vec![Hole {
+            at,
+            fill: Fill::Call(Symbol::Function(id)),
+        }],
+        constants: Vec::new(),
+    }
+}
+
+fn get(out: &mut Vec<u8>, local: u32) {
+    out.push(0x20);
+    unsigned(out, local as u64);
+}
+
+/// Pushes a word of at most 8 bytes, and reads nothing past them.
+fn load(out: &mut Vec<u8>, address: u32, start: u32, size: u32) {
+    let mut done = 0u32;
+    for (step, code) in [(8u32, 0x29u8), (4, 0x35), (2, 0x33), (1, 0x31)] {
+        if size & step == 0 {
+            continue;
+        }
+        get(out, address);
+        out.extend_from_slice(&[0xa7, code, 0]);
+        unsigned(out, start.saturating_add(done) as u64);
+        if done > 0 {
+            i64_const(out, done as i64 * 8);
+            out.extend_from_slice(&[0x86, 0x84]);
+        }
+        done = done.saturating_add(step);
+    }
+}

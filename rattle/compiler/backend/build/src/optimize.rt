@@ -120,7 +120,7 @@ pub(crate) fn apply(
     }
 }
 
-fn hollow(crates: Vec<Unit>, main: ItemId, roots: &[ItemId], pool: &Pool) -> Vec<Unit>
+pub(crate) fn hollow(crates: Vec<Unit>, main: ItemId, roots: &[ItemId], pool: &Pool) -> Vec<Unit>
     ensures { IsHollowed crates main roots.now result }
 {
     match pruning::hollow(&crates, main, roots, pool) {

@@ -76,6 +76,8 @@ node -e 'WebAssembly.instantiate(require("node:fs").readFileSync("build/wasm/app
 
 The [reference](docs/REFERENCE.md) lists the supported integer types and operations. The [integration test](tests/unproved/wasm.test.mjs) checks the module's exports, results and overflow traps.
 
+A crate that also builds natively can go through the native optimizers instead, with `-O3 --whole-program` and no `--target`. The [zlib example](examples/zlib/README.md#build-the-proved-codec-for-speed) does that.
+
 ## Building from source
 
 Bootstrapping the compiler takes four to six hours on 12 cores with 32 GiB of memory. You will need [rustup](https://rustup.rs), network access, Bash 4.4 or later, the GNU command line tools (coreutils 8.31 or later), and the x86 model in `../x86-model`. Then run:

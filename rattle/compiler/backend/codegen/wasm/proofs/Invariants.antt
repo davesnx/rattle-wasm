@@ -1,0 +1,17 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+from Rattle.mid_func.specs.Filled use Room
+use Rattle.wasm_codegen.crate.given {𝓁} as goal
+
+abbrev pub body-settle : goal.body-settle-given {0}
+body-settle = record {
+  loop-nth = λ _. Unit {0};
+  loop-rank = λ now. Room now.list;
+  loop-nth-2 = λ now. Room now.list;
+}
+
+abbrev pub lines-joints : goal.lines-joints-given {0}
+lines-joints = record { loop-block = λ now. Room now.list; loop-nth = λ now. Room now.list }

@@ -1,0 +1,331 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A graph of blocks as nested constructs, after Ramsey, "Beyond Relooper" (ICFP 2022). A block that
+//! several branches reach follows the construct of the block that dominates it, and one that leaves a
+//! loop follows that loop.
+
+ghost { from Rattle.mid.specs.TheConstants use BLOCKS };
+ghost { from Rattle.mid_flow.specs.Flow use Linked };
+ghost { from Rattle.mid_flow.specs.Nest use Nest };
+ghost { from Rattle.mid_flow.specs.Tree use InOrder, Tree };
+
+use crate::body::Emitter;
+use crate::bytes::unsigned;
+use ids::{Case, Label, Run};
+use mid::{Func, Otherwise, Term};
+use mid_flow::dom::Dom;
+use mid_flow::graph::Graph;
+use mid_flow::loops::{Loops, Within};
+
+/// What is left to write, last first.
+#[derive(Clone, Copy)]
+enum Task {
+    /// A block, and what it dominates.
+    Tree(Label),
+    /// The block's own lines, and how it ends.
+    Own(Label),
+    Go { from: Label, to: Label },
+    Else,
+    End,
+}
+
+/// A construct that is open. A branch counts them from the innermost.
+#[derive(Clone, Copy)]
+enum Frame {
+    /// A branch starts the loop with this head again.
+    Again(Label),
+    /// A branch goes to this block, which follows the construct.
+    Before(Label),
+    Arm,
+}
+
+/// By block. Each list goes from the last block in reverse postorder to the first.
+#[derive(Drop)]
+pub struct Places {
+    /// The first block that follows a construct of this one.
+    first: Vec<Option<Label>>,
+    next: Vec<Option<Label>>,
+    /// Whether the block follows a construct, so that a branch reaches it.
+    follows: Vec<bool>,
+    /// Whether it follows the loop of the block that it is listed with.
+    is_outside: Vec<bool>,
+}
+
+fn flag(of: &[bool], block: Label) -> bool {
+    of.get(block.id as usize).copied().unwrap_or(false)
+}
+
+fn link(of: &[Option<Label>], block: Label) -> Option<Label> {
+    of.get(block.id as usize).copied().flatten()
+}
+
+fn rank(flow: &Graph, block: Label) -> u32 {
+    flow.rank.get(block.id as usize).copied().unwrap_or(0)
+}
+
+fn term(f: &Func, block: Label) -> Option<Term> {
+    Some(f.blocks.get(block.id as usize)?.term)
+}
+
+pub fn places(f: &Func, flow: &Graph, dom: &Dom, loops: &Loops) -> Places
+    requires { Linked flow.now × Tree dom.now flow.now × Nest loops.now flow.now }
+{
+    let count = f.nblocks;
+    let mut places = Places {
+        first: vec![None; count],
+        next: vec![None; count],
+        follows: vec![false; count],
+        is_outside: vec![false; count],
+    };
+    for rank in 1..flow.norder {
+        let Some(&block) = flow.order.get(rank) else {
+            return places;
+        };
+        let Some(&above) = dom.idom.get(block.id as usize) else {
+            return places;
+        };
+        let left = loop_left(flow, loops, above, block);
+        if left.is_none() && !has_ways_in(f, flow, block, rank) {
+            continue;
+        }
+        let owner = left.unwrap_or(above);
+        if let Some(follows) = places.follows.get_mut(block.id as usize) {
+            *follows = true;
+        }
+        if let Some(is_outside) = places.is_outside.get_mut(block.id as usize) {
+            *is_outside = left.is_some();
+        }
+        let later = link(&places.first, owner);
+        if let Some(next) = places.next.get_mut(block.id as usize) {
+            *next = later;
+        }
+        if let Some(first) = places.first.get_mut(owner.id as usize) {
+            *first = Some(block);
+        }
+    }
+    places
+}
+
+/// The head of the outermost loop with `above` and not `block`.
+fn loop_left(flow: &Graph, loops: &Loops, above: Label, block: Label) -> Option<Label>
+    requires {
+        Linked flow.now × Nest loops.now flow.now × (above.id < BLOCKS) × InOrder flow.now block.id
+    }
+{
+    let mut left = None;
+    let mut around = loops.innermost(above);
+    while let Within::Loop { head } = around {
+        if loops.contains(flow, head, block) {
+            return left;
+        }
+        left = Some(head);
+        around = loops
+            .parent_loop
+            .get(head.id as usize)
+            .copied()
+            .unwrap_or(Within::None);
+    }
+    left
+}
+
+/// Whether the block needs a branch: several edges lead forward to it, or a table's.
+fn has_ways_in(f: &Func, flow: &Graph, block: Label, at: usize) -> bool
+    requires { Linked flow.now × InOrder flow.now block.id }
+{
+    let mut count = 0u32;
+    for nth in 0..flow.npreds(block) {
+        let from = flow.pred(block, nth);
+        if rank(flow, from) as usize >= at {
+            continue;
+        }
+        if let Some(Term::Switch { .. }) = term(f, from) {
+            return true;
+        }
+        count = count.saturating_add(1);
+    }
+    count > 1
+}
+
+impl<'a> Emitter<'a> {
+    pub fn blocks(&mut self) {
+        let (mut tasks, mut frames) = (vec![Task::Tree(ids::ENTRY)], Vec::new());
+        while let Some(task) = tasks.pop() {
+            if self.refused.is_some() {
+                return;
+            }
+            match task {
+                Task::Tree(block) => self.open(block, &mut tasks, &mut frames),
+                Task::Own(block) => {
+                    self.lines(block);
+                    self.end(block, &mut tasks, &mut frames);
+                }
+                Task::Go { from, to } => self.go(from, to, &mut tasks, &frames),
+                Task::Else => self.out.push(0x05),
+                Task::End => {
+                    self.out.push(0x0b);
+                    frames.pop();
+                }
+            }
+        }
+    }
+
+    fn open(&mut self, block: Label, tasks: &mut Vec<Task>, frames: &mut Vec<Frame>) {
+        let (mut inside, mut outside) = (Vec::new(), Vec::new());
+        let mut next = link(&self.places.first, block);
+        while let Some(follower) = next {
+            if flag(&self.places.is_outside, follower) {
+                outside.push(follower);
+            } else {
+                inside.push(follower);
+            }
+            next = link(&self.places.next, follower);
+        }
+        for follower in outside {
+            self.wrap(0x02, Frame::Before(follower), frames);
+            tasks.push(Task::Tree(follower));
+            tasks.push(Task::End);
+        }
+        if flag(&self.loops.is_head, block) {
+            self.wrap(0x03, Frame::Again(block), frames);
+            tasks.push(Task::End);
+        }
+        for follower in inside {
+            self.wrap(0x02, Frame::Before(follower), frames);
+            tasks.push(Task::Tree(follower));
+            tasks.push(Task::End);
+        }
+        tasks.push(Task::Own(block));
+    }
+
+    fn wrap(&mut self, op: u8, frame: Frame, frames: &mut Vec<Frame>) {
+        self.out.extend_from_slice(&[op, 0x40]);
+        frames.push(frame);
+    }
+
+    fn end(&mut self, block: Label, tasks: &mut Vec<Task>, frames: &mut Vec<Frame>) {
+        let Some(term) = term(self.f, block) else {
+            return self.refuse("a block out of range");
+        };
+        match term {
+            Term::Jump { to } => tasks.push(Task::Go { from: block, to }),
+            Term::Branch { test, yes, no } => {
+                if yes.id == no.id {
+                    tasks.push(Task::Go {
+                        from: block,
+                        to: yes,
+                    });
+                } else if let Some(depth) = self.depth(block, yes, frames) {
+                    self.test(test, true);
+                    self.branch(0x0d, depth);
+                    tasks.push(Task::Go {
+                        from: block,
+                        to: no,
+                    });
+                } else if let Some(depth) = self.depth(block, no, frames) {
+                    self.test(test, false);
+                    self.branch(0x0d, depth);
+                    tasks.push(Task::Go {
+                        from: block,
+                        to: yes,
+                    });
+                } else {
+                    self.test(test, true);
+                    self.wrap(0x04, Frame::Arm, frames);
+                    tasks.push(Task::End);
+                    tasks.push(Task::Go {
+                        from: block,
+                        to: no,
+                    });
+                    tasks.push(Task::Else);
+                    tasks.push(Task::Go {
+                        from: block,
+                        to: yes,
+                    });
+                }
+            }
+            Term::Switch {
+                on,
+                cases,
+                otherwise,
+            } => {
+                if let Otherwise::Goto { .. } = otherwise {
+                    return self.refuse("a switch that isn't a table");
+                }
+                self.half(mid::Operand::Reg { reg: on });
+                self.table(block, cases, frames);
+            }
+            Term::Return { values } => {
+                self.leave();
+                for nth in 0..values.len {
+                    let row = values.first.saturating_add(nth) as usize;
+                    match self.f.operands.get(row).copied() {
+                        Some(value) => self.word(value),
+                        None => self.refuse("a result out of range"),
+                    }
+                }
+                self.out.push(0x0f);
+            }
+            Term::Stuck => self.out.push(0x00),
+        }
+    }
+
+    /// Any key that has no case is stuck, so the last one stands for them.
+    fn table(&mut self, block: Label, cases: Run, frames: &[Frame]) {
+        self.out.push(0x0e);
+        unsigned(&mut self.out, cases.len.saturating_sub(1) as u64);
+        for nth in 0..cases.len {
+            let case: Option<Case> = self
+                .f
+                .cases
+                .get(cases.first.saturating_add(nth) as usize)
+                .copied();
+            let Some(case) = case else {
+                return self.refuse("a case out of range");
+            };
+            if case.key != nth as u64 {
+                return self.refuse("a switch that isn't a table");
+            }
+            match self.depth(block, case.to, frames) {
+                Some(depth) => unsigned(&mut self.out, depth as u64),
+                None => self.refuse("a case with no construct"),
+            }
+        }
+        if cases.len == 0 {
+            self.refuse("a switch with no cases");
+        }
+    }
+
+    fn branch(&mut self, op: u8, depth: usize) {
+        self.out.push(op);
+        unsigned(&mut self.out, depth as u64);
+    }
+
+    /// How many constructs a branch to the block crosses, or `None` if its code comes here.
+    fn depth(&mut self, from: Label, to: Label, frames: &[Frame]) -> Option<usize> {
+        let is_back = rank(self.flow, to) <= rank(self.flow, from);
+        if !is_back && !flag(&self.places.follows, to) {
+            return None;
+        }
+        for (depth, frame) in frames.iter().rev().enumerate() {
+            match *frame {
+                Frame::Again(head) if is_back && head.id == to.id => return Some(depth),
+                Frame::Before(next) if !is_back && next.id == to.id => return Some(depth),
+                _ => {}
+            }
+        }
+        self.refuse("a loop with two ways in");
+        Some(0)
+    }
+
+    /// Writes nothing if the innermost construct ends here and the block follows it.
+    fn go(&mut self, from: Label, to: Label, tasks: &mut Vec<Task>, frames: &[Frame]) {
+        let is_next = rank(self.flow, to) > rank(self.flow, from)
+            && matches!(tasks.last(), Some(Task::End));
+        match self.depth(from, to, frames) {
+            None => tasks.push(Task::Tree(to)),
+            Some(0) if is_next => {}
+            Some(depth) => self.branch(0x0c, depth),
+        }
+    }
+}

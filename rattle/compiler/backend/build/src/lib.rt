@@ -20,6 +20,7 @@ mod rewrites;
 mod signature;
 mod steps;
 mod units;
+mod wasm;
 
 ghost { from Rattle.backend.specs.Build use Builds };
 ghost { from Rattle.backend.specs.Internal use BuildsFrom };
@@ -46,6 +47,7 @@ pub use steps::{
     compile_crate, compile_crate_noting, executable_from, rewrite_crate, rewrite_crate_by,
 };
 use units::Units;
+pub use wasm::{WasmError, build_wasm};
 
 #[derive(Clone, Copy)]
 pub struct Program<'a> {

@@ -1,0 +1,1047 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The lines of a block.
+
+ghost { from Rattle.mid.specs.Grown use Sized };
+ghost { from Rattle.mid.specs.Shape use Shaped };
+
+use crate::body::{Emitter, Fill, Home, LOWEST, line};
+use crate::bytes::{MISC, half_of, i32_const, i64_const, unsigned};
+use crate::link::CALL_WORDS;
+use base::ItemId;
+use ids::{Atomic, FnId, Label, Run};
+use machine::{Float, FloatUn, Scale, Size, Width};
+use mid::{
+    Addr, Base, BinOp, Cond, DivOp, FloatCond, FloatOp, Func, Index, Inst, Operand, Reg, Test,
+    ThreeOp, UnOp,
+};
+use mid_func::regs::{self, Regs};
+use mid_pairs::insts::{Output, output_of};
+use o3_graph::Target;
+use object::{Runtime, Symbol};
+use recipes::format::CODE;
+use select_base::joints::{Joint, joint_of};
+
+/// The longest copy that is written as loads and stores.
+const MOST_INLINE: u32 = 128;
+
+/// Fills a function's slots, which the linker has done.
+const FILL_SLOTS: Runtime = Runtime::Table(0);
+
+/// What Linux answers to a call that it doesn't have, which is `-ENOSYS`.
+const NO_SUCH_CALL: i64 = -38;
+
+/// By line: what it does with the next one, on the two halves of a vector.
+pub fn joints(f: &Func) -> Vec<Option<Joint>>
+    requires { Sized f.now × Shaped f.now }
+{
+    let mut joints = vec![None; f.ninsts];
+    let mut list = Regs::new();
+    for block in f.blocks.iter().take(f.nblocks) {
+        let mut nth = block.insts.len;
+        while nth > 1 {
+            nth = nth.saturating_sub(1);
+            let row = block.insts.first.saturating_add(nth);
+            let before = row.saturating_sub(1);
+            let (Some(first), Some(second)) = (line(f, before), line(f, row)) else {
+                continue;
+            };
+            let joint = joint_of(f, first, second);
+            if !is_on_halves(joint) {
+                continue;
+            }
+            if let Output::Written { reg } = output_of(&first) {
+                regs::reads(f, &second, &mut list);
+                if list.regs.iter().take(list.len).any(|it| it.id == reg.id) {
+                    continue;
+                }
+            }
+            nth = nth.saturating_sub(1);
+            if let Some(place) = joints.get_mut(before as usize) {
+                *place = Some(joint);
+            }
+        }
+    }
+    joints
+}
+
+impl<'a> Emitter<'a> {
+    pub fn lines(&mut self, block: Label) {
+        let Some(rows) = self.f.blocks.get(block.id as usize).map(|it| it.insts) else {
+            return self.refuse("a block out of range");
+        };
+        let mut nth = 0u32;
+        while nth < rows.len {
+            let row = rows.first.saturating_add(nth) as usize;
+            if let Some(joint) = self.joints.get(row).copied().flatten() {
+                self.pair(joint);
+                nth = nth.saturating_add(2);
+                continue;
+            }
+            match self.f.insts.get(row).copied() {
+                Some(inst) => self.one(inst),
+                None => self.refuse("a line out of range"),
+            }
+            nth = nth.saturating_add(1);
+        }
+    }
+
+    fn one(&mut self, inst: Inst) {
+        match inst {
+            Inst::Nop | Inst::Havoc { .. } => {}
+            Inst::Move { dst, src } => {
+                self.word(src);
+                self.set(dst);
+            }
+            Inst::AssumeFits { dst, src, .. } | Inst::AssumeIs { dst, src, .. } => {
+                self.word(Operand::Reg { reg: src });
+                self.set(dst);
+            }
+            Inst::Bin {
+                op,
+                s,
+                dst,
+                lhs,
+                rhs,
+            } => self.bin(op, s, dst, lhs, rhs),
+            Inst::Div {
+                op,
+                s,
+                dst,
+                lhs,
+                rhs,
+            } => {
+                match op {
+                    DivOp::SignedDiv => self.sized(s, 0x7f, 0x6d, lhs, rhs),
+                    DivOp::Div => self.sized(s, 0x80, 0x6e, lhs, rhs),
+                    DivOp::SignedRem => self.signed_rest(s, lhs, rhs),
+                    DivOp::Rem => self.sized(s, 0x82, 0x70, lhs, rhs),
+                }
+                self.set_sized(s, dst);
+            }
+            Inst::Un { op, s, dst, src } => self.un(op, s, dst, src),
+            Inst::Zext { from, dst, src } => self.zext(from, dst, src),
+            Inst::Sext { from, to, dst, src } => self.sext(from, to, dst, src),
+            Inst::Set { test, dst } => {
+                if let Test::Int {
+                    cond: Cond::Ne,
+                    rhs: Operand::Imm { .. },
+                    ..
+                } = test
+                {
+                    self.test(test, false);
+                    self.out.push(0x45);
+                } else {
+                    self.test(test, true);
+                }
+                self.set_half(dst);
+            }
+            Inst::Select { test, dst, yes, no } => {
+                self.word(yes);
+                self.word(no);
+                self.test(test, true);
+                self.out.push(0x1b);
+                self.set(dst);
+            }
+            Inst::Lea { dst, addr } => self.lea(dst, addr),
+            Inst::Load { w, dst, addr } => self.load(w, dst, addr),
+            Inst::Store { w, addr, src } => self.store(w, addr, src),
+            Inst::Copy { dst, src, len, .. } => self.copy(dst, src, len),
+            Inst::FloatBin {
+                op,
+                f,
+                dst,
+                lhs,
+                rhs,
+            } => self.float_bin(op, f, dst, lhs, rhs),
+            Inst::FloatNeg { f, dst, src } => {
+                self.float(f, src);
+                self.out.push(pick(f, 0x8c, 0x9a));
+                self.set_float(f, dst);
+            }
+            Inst::IntToFloat { f, s, dst, src } => {
+                self.sized_word(s, Operand::Reg { reg: src });
+                self.out.push(match (f, s) {
+                    (Float::F32, Size::S32) => 0xb2,
+                    (Float::F32, Size::S64) => 0xb4,
+                    (Float::F64, Size::S32) => 0xb7,
+                    (Float::F64, Size::S64) => 0xb9,
+                });
+                self.set_float(f, dst);
+            }
+            Inst::FloatToInt { f, s, dst, src } => {
+                self.float(f, src);
+                self.out.push(MISC);
+                self.out.push(match (s, f) {
+                    (Size::S32, Float::F32) => 0,
+                    (Size::S32, Float::F64) => 2,
+                    (Size::S64, Float::F32) => 4,
+                    (Size::S64, Float::F64) => 6,
+                });
+                self.set_sized(s, dst);
+            }
+            Inst::FloatToFloat { to, dst, src } => {
+                self.float(pick(to, Float::F64, Float::F32), src);
+                self.out.push(pick(to, 0xb6, 0xbb));
+                self.set_float(to, dst);
+            }
+            Inst::Call {
+                callee,
+                args,
+                results,
+            } => self.call(callee, args, results),
+            Inst::Lanes {
+                op,
+                w,
+                dst,
+                lhs,
+                rhs,
+            } => self.alone(op, w, dst, lhs, rhs),
+            Inst::Address { dst, at } => {
+                self.out.push(0x42);
+                if at == 0 {
+                    self.hole(Fill::Constants);
+                } else {
+                    match self
+                        .graph
+                        .symbols
+                        .get(at.saturating_sub(1) as usize)
+                        .copied()
+                    {
+                        Some(Symbol::Recipe(_)) => self.out.push(0),
+                        Some(symbol) => self.hole(Fill::Address(symbol)),
+                        None => self.refuse("an address with no symbol"),
+                    }
+                }
+                self.set(dst);
+            }
+            Inst::Three { op, dst, a, b, c } => self.three(op, dst, a, b, c),
+            Inst::Bulk { .. } => self.refuse("a copy that wasn't spelled"),
+            Inst::Block { .. } => self.refuse("a fused multiplication"),
+        }
+    }
+
+    fn sized_word(&mut self, s: Size, from: Operand) {
+        match s {
+            Size::S32 => self.half(from),
+            Size::S64 => self.word(from),
+        }
+    }
+
+    fn set_sized(&mut self, s: Size, to: Reg) {
+        match s {
+            Size::S32 => self.set_half(to),
+            Size::S64 => self.set(to),
+        }
+    }
+
+    /// Two operands and the opcode for their size.
+    fn sized(&mut self, s: Size, wide: u8, narrow: u8, lhs: Operand, rhs: Operand) {
+        self.sized_word(s, lhs);
+        self.sized_word(s, rhs);
+        self.out.push(match s {
+            Size::S32 => narrow,
+            Size::S64 => wide,
+        });
+    }
+
+    fn bin(&mut self, op: BinOp, s: Size, dst: Reg, lhs: Operand, rhs: Operand) {
+        let (wide, narrow) = match op {
+            BinOp::Add => (0x7c, 0x6a),
+            BinOp::Sub => (0x7d, 0x6b),
+            BinOp::Mul => (0x7e, 0x6c),
+            BinOp::And => (0x83, 0x71),
+            BinOp::Or => (0x84, 0x72),
+            BinOp::Xor => (0x85, 0x73),
+            BinOp::Shl => (0x86, 0x74),
+            BinOp::Sar => (0x87, 0x75),
+            BinOp::Shr => (0x88, 0x76),
+            BinOp::Rol => (0x89, 0x77),
+            BinOp::MulHigh | BinOp::MulHighSigned => return self.mul_high(op, s, dst, lhs, rhs),
+            BinOp::Deposit | BinOp::Extract => return self.refuse("a deposit of bits"),
+        };
+        self.sized(s, wide, narrow, lhs, rhs);
+        self.set_sized(s, dst);
+    }
+
+    /// Of 64 bits, from the products of their halves. With `h` and `l` for those of `a` and `b`, `mid` is
+    /// `ha * lb + (la * lb >> 32)`, and the result `ha * hb + (mid >> 32) + ((l(mid) + la * hb) >> 32)`.
+    fn mul_high(&mut self, op: BinOp, s: Size, dst: Reg, lhs: Operand, rhs: Operand) {
+        let is_signed = matches!(op, BinOp::MulHighSigned);
+        if let Size::S32 = s {
+            for side in [lhs, rhs] {
+                self.half(side);
+                self.out.push(if is_signed { 0xac } else { 0xad });
+            }
+            self.out.push(0x7e);
+            i64_const(&mut self.out, 32);
+            self.out.push(0x88);
+            return self.set(dst);
+        }
+        let (a, b, mid) = (self.spare_word(0), self.spare_word(1), self.spare_word(2));
+        self.word(lhs);
+        self.local(0x21, a);
+        self.word(rhs);
+        self.local(0x21, b);
+        self.upper(a);
+        self.lower(b);
+        self.out.push(0x7e);
+        self.lower(a);
+        self.lower(b);
+        self.out.push(0x7e);
+        self.shift_down();
+        self.out.push(0x7c);
+        self.local(0x21, mid);
+        self.upper(a);
+        self.upper(b);
+        self.out.push(0x7e);
+        self.upper(mid);
+        self.out.push(0x7c);
+        self.lower(mid);
+        self.lower(a);
+        self.upper(b);
+        self.out.push(0x7e);
+        self.out.push(0x7c);
+        self.shift_down();
+        self.out.push(0x7c);
+        if is_signed {
+            for (side, other) in [(a, b), (b, a)] {
+                self.local(0x20, side);
+                i64_const(&mut self.out, 63);
+                self.out.push(0x87);
+                self.local(0x20, other);
+                self.out.push(0x83);
+                self.out.push(0x7d);
+            }
+        }
+        self.set(dst);
+    }
+
+    fn lower(&mut self, local: u32) {
+        self.local(0x20, local);
+        i64_const(&mut self.out, 0xffff_ffff);
+        self.out.push(0x83);
+    }
+
+    fn upper(&mut self, local: u32) {
+        self.local(0x20, local);
+        self.shift_down();
+    }
+
+    fn shift_down(&mut self) {
+        i64_const(&mut self.out, 32);
+        self.out.push(0x88);
+    }
+
+    fn un(&mut self, op: UnOp, s: Size, dst: Reg, src: Reg) {
+        let from = Operand::Reg { reg: src };
+        let (wide, narrow) = match op {
+            UnOp::LeadingZeros => (0x79, 0x67),
+            UnOp::TrailingZeros => (0x7a, 0x68),
+            UnOp::CountOnes => (0x7b, 0x69),
+            UnOp::Not => {
+                let ones = Operand::Imm { bits: u64::MAX };
+                self.sized(s, 0x85, 0x73, from, ones);
+                return self.set_sized(s, dst);
+            }
+            UnOp::SwapBytes => {
+                self.word(from);
+                self.vector_op(0x12);
+                self.local(0x22, self.spare_vector(0));
+                self.local(0x20, self.spare_vector(0));
+                self.vector_op(0x0d);
+                match s {
+                    Size::S64 => self.out.extend_from_slice(&[7, 6, 5, 4, 3, 2, 1, 0]),
+                    Size::S32 => self.out.extend_from_slice(&[3, 2, 1, 0, 3, 2, 1, 0]),
+                }
+                self.out.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+                match s {
+                    Size::S64 => {
+                        self.vector_op(0x1d);
+                        self.out.push(0);
+                        return self.set(dst);
+                    }
+                    Size::S32 => {
+                        self.vector_op(0x1b);
+                        self.out.push(0);
+                        return self.set_half(dst);
+                    }
+                }
+            }
+            UnOp::Prefetch => {
+                self.word(from);
+                return self.set(dst);
+            }
+            UnOp::Reciprocal => return self.refuse("a reciprocal that wasn't spelled"),
+        };
+        self.sized_word(s, from);
+        self.out.push(match s {
+            Size::S32 => narrow,
+            Size::S64 => wide,
+        });
+        self.set_sized(s, dst);
+    }
+
+    fn zext(&mut self, from: Width, dst: Reg, src: Reg) {
+        let word = Operand::Reg { reg: src };
+        match from {
+            Width::W8 | Width::W16 => {
+                self.word(word);
+                i64_const(&mut self.out, mask(from).cast_signed());
+                self.out.push(0x83);
+                self.set(dst);
+            }
+            Width::W32 => {
+                self.half(word);
+                self.set_half(dst);
+            }
+            Width::W64 => {
+                self.word(word);
+                self.set(dst);
+            }
+        }
+    }
+
+    fn sext(&mut self, from: Width, to: Size, dst: Reg, src: Reg) {
+        let word = Operand::Reg { reg: src };
+        self.sized_word(to, word);
+        match (from, to) {
+            (Width::W8, Size::S32) => self.out.push(0xc0),
+            (Width::W16, Size::S32) => self.out.push(0xc1),
+            (Width::W8, Size::S64) => self.out.push(0xc2),
+            (Width::W16, Size::S64) => self.out.push(0xc3),
+            (Width::W32, Size::S64) => self.out.push(0xc4),
+            (Width::W32, Size::S32) | (Width::W64, _) => {}
+        }
+        self.set_sized(to, dst);
+    }
+
+    fn three(&mut self, op: ThreeOp, dst: Reg, a: Reg, b: Reg, c: Reg) {
+        let (a, b, c) = (
+            Operand::Reg { reg: a },
+            Operand::Reg { reg: b },
+            Operand::Reg { reg: c },
+        );
+        match op {
+            ThreeOp::Sum { less } => {
+                let step = if less { 0x7d } else { 0x7c };
+                self.word(a);
+                self.word(b);
+                self.out.push(step);
+                self.low_bit(c);
+                self.out.push(step);
+                self.set(dst);
+            }
+            ThreeOp::Carry { less } => {
+                let step = if less { 0x7d } else { 0x7c };
+                let (first, second) = (self.spare_word(1), self.spare_word(2));
+                self.word(a);
+                self.word(b);
+                self.out.push(step);
+                self.local(0x21, first);
+                self.local(0x20, first);
+                self.low_bit(c);
+                self.out.push(step);
+                self.local(0x21, second);
+                if less {
+                    self.word(a);
+                    self.word(b);
+                    self.out.push(0x54);
+                    self.local(0x20, first);
+                    self.local(0x20, second);
+                    self.out.push(0x54);
+                } else {
+                    self.local(0x20, first);
+                    self.word(a);
+                    self.out.push(0x54);
+                    self.local(0x20, second);
+                    self.local(0x20, first);
+                    self.out.push(0x54);
+                }
+                self.out.push(0x72);
+                self.set_half(dst);
+            }
+            ThreeOp::Fma { .. } => self.refuse("a fused multiplication"),
+            ThreeOp::Divide { rest } => self.divide_long(rest, dst, a, b, c),
+        }
+    }
+
+    /// Pushes `lhs - lhs / rhs * rhs`. WebAssembly's own remainder doesn't trap where the quotient overflows.
+    fn signed_rest(&mut self, s: Size, lhs: Operand, rhs: Operand) {
+        self.sized_word(s, lhs);
+        self.sized(s, 0x7f, 0x6d, lhs, rhs);
+        self.sized_word(s, rhs);
+        self.out.extend_from_slice(match s {
+            Size::S64 => &[0x7e, 0x7d],
+            Size::S32 => &[0x6c, 0x6b],
+        });
+    }
+
+    /// Divides `high * 2^64 + low` by `divisor`, which is over `high`, a bit at a time.
+    fn divide_long(&mut self, rest: bool, dst: Reg, high: Operand, low: Operand, divisor: Operand) {
+        let (left, quotient, count) = (self.spare_word(0), self.spare_word(1), self.spare_word(2));
+        self.word(high);
+        self.local(0x21, left);
+        self.word(low);
+        self.local(0x21, quotient);
+        i64_const(&mut self.out, 64);
+        self.local(0x21, count);
+        self.out.extend_from_slice(&[0x03, 0x40]);
+
+        self.local(0x20, left);
+        i64_const(&mut self.out, 0);
+        self.out.push(0x53);
+        self.shifted_by_one(left);
+        self.local(0x20, quotient);
+        i64_const(&mut self.out, 63);
+        self.out.extend_from_slice(&[0x88, 0x84]);
+        self.local(0x22, left);
+        self.word(divisor);
+        self.out.extend_from_slice(&[0x5a, 0x72]);
+        self.shifted_by_one(quotient);
+        self.local(0x21, quotient);
+
+        self.out.extend_from_slice(&[0x04, 0x40]);
+        self.local(0x20, left);
+        self.word(divisor);
+        self.out.push(0x7d);
+        self.local(0x21, left);
+        self.local(0x20, quotient);
+        i64_const(&mut self.out, 1);
+        self.out.push(0x84);
+        self.local(0x21, quotient);
+        self.out.push(0x0b);
+
+        self.local(0x20, count);
+        i64_const(&mut self.out, 1);
+        self.out.push(0x7d);
+        self.local(0x22, count);
+        i64_const(&mut self.out, 0);
+        self.out.extend_from_slice(&[0x52, 0x0d, 0x00, 0x0b]);
+        self.local(0x20, if rest { left } else { quotient });
+        self.set(dst);
+    }
+
+    fn shifted_by_one(&mut self, local: u32) {
+        self.local(0x20, local);
+        i64_const(&mut self.out, 1);
+        self.out.push(0x86);
+    }
+
+    fn low_bit(&mut self, word: Operand) {
+        self.word(word);
+        i64_const(&mut self.out, 1);
+        self.out.push(0x83);
+    }
+
+    /// Pushes an `i32`, which is 0 unless the test gives what is wanted.
+    pub fn test(&mut self, test: Test, wanted: bool) {
+        match test {
+            Test::Int { cond, w, lhs, rhs } => {
+                let cond = if wanted { cond } else { opposite(cond) };
+                self.compare(cond, w, lhs, rhs);
+            }
+            Test::Float { cond, f, lhs, rhs } => {
+                self.float(f, lhs);
+                self.float(f, rhs);
+                self.out.push(match cond {
+                    FloatCond::Eq => pick(f, 0x5b, 0x61),
+                    FloatCond::Ne => pick(f, 0x5c, 0x62),
+                    FloatCond::Lt => pick(f, 0x5d, 0x63),
+                    FloatCond::Le => pick(f, 0x5f, 0x65),
+                });
+                if !wanted {
+                    self.out.push(0x45);
+                }
+            }
+        }
+    }
+
+    fn compare(&mut self, cond: Cond, w: Width, lhs: Operand, rhs: Operand) {
+        let is_wide = w == Width::W64;
+        if let Operand::Imm { bits } = rhs
+            && bits & mask(w) == 0
+            && matches!(cond, Cond::Eq | Cond::Ne)
+        {
+            self.cut(w, false, lhs);
+            if is_wide {
+                self.out.push(0x50);
+                if let Cond::Ne = cond {
+                    self.out.push(0x45);
+                }
+            } else if let Cond::Eq = cond {
+                self.out.push(0x45);
+            }
+            return;
+        }
+        let is_signed = matches!(cond, Cond::Slt | Cond::Sle | Cond::Sgt | Cond::Sge);
+        self.cut(w, is_signed, lhs);
+        self.cut(w, is_signed, rhs);
+        let code: u8 = match cond {
+            Cond::Eq => 0,
+            Cond::Ne => 1,
+            Cond::Slt => 2,
+            Cond::Ult => 3,
+            Cond::Sgt => 4,
+            Cond::Ugt => 5,
+            Cond::Sle => 6,
+            Cond::Ule => 7,
+            Cond::Sge => 8,
+            Cond::Uge => 9,
+        };
+        self.out
+            .push(code.saturating_add(if is_wide { 0x51 } else { 0x46 }));
+    }
+
+    /// Pushes an operand of a test: an `i64` at 64 bits, and else an `i32` that has its low bits.
+    fn cut(&mut self, w: Width, is_signed: bool, from: Operand) {
+        if let Operand::Imm { bits } = from {
+            if w == Width::W64 {
+                return i64_const(&mut self.out, bits.cast_signed());
+            }
+            let sign = if is_signed { mask(w) / 2 + 1 } else { 0 };
+            let extended = (bits & mask(w) ^ sign).wrapping_sub(sign);
+            return i32_const(&mut self.out, half_of(extended));
+        }
+        match w {
+            Width::W64 => self.word(from),
+            Width::W32 => self.half(from),
+            Width::W16 | Width::W8 => {
+                self.half(from);
+                if is_signed {
+                    self.out.push(if w == Width::W8 { 0xc0 } else { 0xc1 });
+                } else {
+                    i32_const(&mut self.out, half_of(mask(w)));
+                    self.out.push(0x71);
+                }
+            }
+        }
+    }
+
+    fn lea(&mut self, dst: Reg, addr: Addr) {
+        match addr.base {
+            Base::Reg { reg } => self.word(Operand::Reg { reg }),
+            Base::Area => {
+                self.push_area();
+                self.out.push(0xad);
+            }
+        }
+        if let Index::Scaled { reg, scale } = addr.index {
+            self.word(Operand::Reg { reg });
+            if scale != Scale::X1 {
+                i64_const(&mut self.out, steps(scale) as i64);
+                self.out.push(0x86);
+            }
+            self.out.push(0x7c);
+        }
+        if addr.disp != 0 {
+            i64_const(&mut self.out, addr.disp as i64);
+            self.out.push(0x7c);
+        }
+        self.set(dst);
+    }
+
+    /// Pushes the start as an `i32`, and gives the offset that the access adds.
+    pub fn address(&mut self, addr: Addr) -> u64 {
+        match addr.base {
+            Base::Reg { reg } => self.half(Operand::Reg { reg }),
+            Base::Area => self.push_area(),
+        }
+        if let Index::Scaled { reg, scale } = addr.index {
+            self.half(Operand::Reg { reg });
+            if scale != Scale::X1 {
+                i32_const(&mut self.out, steps(scale).cast_signed());
+                self.out.push(0x74);
+            }
+            self.out.push(0x6a);
+        }
+        let offset = addr.disp.cast_unsigned() as u64;
+        if offset < LOWEST {
+            return offset;
+        }
+        i32_const(&mut self.out, addr.disp);
+        self.out.push(0x6a);
+        0
+    }
+
+    /// What follows the opcode of an access. No alignment is promised.
+    pub fn at(&mut self, offset: u64) {
+        self.out.push(0);
+        unsigned(&mut self.out, offset);
+    }
+
+    fn load(&mut self, w: Width, dst: Reg, addr: Addr) {
+        let offset = self.address(addr);
+        if let (Width::W64, home @ (Home::Low(nth) | Home::High(nth))) = (w, self.home(dst)) {
+            self.local(0x20, self.vector_local(nth));
+            self.vector_op(0x57);
+            self.at(offset);
+            self.out.push(matches!(home, Home::High(_)) as u8);
+            return self.local(0x21, self.vector_local(nth));
+        }
+        self.out.push(load_code(w));
+        self.at(offset);
+        self.set(dst);
+    }
+
+    fn store(&mut self, w: Width, addr: Addr, src: Operand) {
+        let offset = self.address(addr);
+        if let (Width::W64, Operand::Reg { reg }) = (w, src)
+            && let home @ (Home::Low(nth) | Home::High(nth)) = self.home(reg)
+        {
+            self.local(0x20, self.vector_local(nth));
+            self.vector_op(0x5b);
+            self.at(offset);
+            return self.out.push(matches!(home, Home::High(_)) as u8);
+        }
+        self.word(src);
+        self.out.push(store_code(w));
+        self.at(offset);
+    }
+
+    /// Every load comes before the first store.
+    fn copy(&mut self, dst: Addr, src: Addr, len: u32) {
+        if len == 0 {
+            return;
+        }
+        if len > MOST_INLINE {
+            for addr in [dst, src] {
+                let offset = self.address(addr);
+                if offset > 0 {
+                    i32_const(&mut self.out, half_of(offset));
+                    self.out.push(0x6a);
+                }
+            }
+            i32_const(&mut self.out, len.cast_signed());
+            return self.out.extend_from_slice(&[MISC, 10, 0, 0]);
+        }
+        let mut size = 16u32;
+        while size > len {
+            size /= 2;
+        }
+        let (mut pieces, mut at) = (Vec::new(), 0u32);
+        while at.saturating_add(size) <= len {
+            pieces.push((at, size));
+            at = at.saturating_add(size);
+        }
+        if at < len {
+            pieces.push((len.saturating_sub(size), size));
+        }
+        for (at, bytes) in pieces.as_slice() {
+            let to = self.address(past(dst, *at));
+            let from = self.address(past(src, *at));
+            match *bytes {
+                1 => self.out.push(0x31),
+                2 => self.out.push(0x33),
+                4 => self.out.push(0x35),
+                8 => self.out.push(0x29),
+                _ => self.vector_op(0),
+            }
+            self.at(from);
+            if to >= LOWEST {
+                self.refuse("a copy to a far offset");
+            }
+        }
+        for (at, bytes) in pieces.iter().rev() {
+            match *bytes {
+                1 => self.out.push(store_code(Width::W8)),
+                2 => self.out.push(store_code(Width::W16)),
+                4 => self.out.push(store_code(Width::W32)),
+                8 => self.out.push(store_code(Width::W64)),
+                _ => self.vector_op(0x0b),
+            }
+            let to = past(dst, *at).disp.cast_unsigned() as u64;
+            self.at(if to < LOWEST { to } else { 0 });
+        }
+    }
+
+    fn float(&mut self, f: Float, from: Reg) {
+        let from = Operand::Reg { reg: from };
+        match f {
+            Float::F32 => {
+                self.half(from);
+                self.out.push(0xbe);
+            }
+            Float::F64 => {
+                self.word(from);
+                self.out.push(0xbf);
+            }
+        }
+    }
+
+    fn set_float(&mut self, f: Float, to: Reg) {
+        match f {
+            Float::F32 => {
+                self.out.push(0xbc);
+                self.set_half(to);
+            }
+            Float::F64 => {
+                self.out.push(0xbd);
+                self.set(to);
+            }
+        }
+    }
+
+    fn float_bin(&mut self, op: FloatOp, f: Float, dst: Reg, lhs: Reg, rhs: Reg) {
+        let (narrow, wide) = match op {
+            FloatOp::Add => (0x92, 0xa0),
+            FloatOp::Sub => (0x93, 0xa1),
+            FloatOp::Mul => (0x94, 0xa2),
+            FloatOp::Div => (0x95, 0xa3),
+            FloatOp::Of { op } => {
+                self.float(f, rhs);
+                self.out.push(match op {
+                    FloatUn::Sqrt => pick(f, 0x91, 0x9f),
+                    FloatUn::Trunc => pick(f, 0x8f, 0x9d),
+                    FloatUn::Floor => pick(f, 0x8e, 0x9c),
+                    FloatUn::Ceil => pick(f, 0x8d, 0x9b),
+                    FloatUn::RoundEven => pick(f, 0x90, 0x9e),
+                    FloatUn::Round => return self.refuse("rounding ties away from zero"),
+                });
+                return self.set_float(f, dst);
+            }
+        };
+        self.float(f, lhs);
+        self.float(f, rhs);
+        self.out.push(pick(f, narrow, wide));
+        self.set_float(f, dst);
+    }
+
+    fn call(&mut self, callee: FnId, args: Run, results: Run) {
+        let Some(&callee) = self.graph.callees.get(callee.id as usize) else {
+            return self.refuse("a call with no signature");
+        };
+        match callee.target {
+            Target::Symbol(Symbol::Runtime(Runtime::Panic | Runtime::Overflow | FILL_SLOTS)) => {
+                self.out.push(0x00);
+            }
+            Target::Symbol(Symbol::Runtime(routine @ (Runtime::Copy | Runtime::Fill))) => {
+                for nth in 0..3u32 {
+                    let from = self.argument(args, nth);
+                    self.half(from);
+                }
+                match routine {
+                    Runtime::Copy => self.out.extend_from_slice(&[MISC, 10, 0, 0]),
+                    _ => self.out.extend_from_slice(&[MISC, 11, 0]),
+                }
+            }
+            Target::Symbol(symbol @ Symbol::Runtime(Runtime::SystemCall(id))) => {
+                if id == ItemId::root("report") {
+                    for (nth, offset) in [(0u32, 0u8), (1, 4)] {
+                        i32_const(&mut self.out, 0);
+                        let from = self.argument(args, nth);
+                        self.half(from);
+                        self.out.extend_from_slice(&[0x36, 2, offset]);
+                    }
+                    i64_const(&mut self.out, NO_SUCH_CALL);
+                } else {
+                    for nth in 0..CALL_WORDS {
+                        let from = self.argument(args, nth);
+                        self.word(from);
+                    }
+                    self.out.push(0x10);
+                    self.hole(Fill::Call(symbol));
+                }
+                match self.result(results, 0) {
+                    Some(to) => self.set(to),
+                    None => self.out.push(0x1a),
+                }
+            }
+            Target::Symbol(symbol) => {
+                self.arguments(args);
+                self.out.push(0x10);
+                self.hole(Fill::Call(symbol));
+                self.results(results);
+            }
+            Target::Descriptor => {
+                self.arguments(args);
+                let descriptor = self.argument(args, args.len.saturating_sub(1));
+                self.half(descriptor);
+                i32_const(&mut self.out, CODE);
+                self.out.extend_from_slice(&[0x6a, 0x28, 0, 0, 0x11]);
+                self.hole(Fill::Type(args.len, results.len));
+                self.out.push(0);
+                self.results(results);
+            }
+            Target::Atomic(step) => self.atomic(step, args, results),
+            Target::ReleaseStore(w) => {
+                let (at, value) = (self.argument(args, 0), self.argument(args, 1));
+                self.half(at);
+                self.word(value);
+                self.out.push(store_code(w));
+                self.at(0);
+            }
+            Target::ThreadOffset => {
+                i64_const(&mut self.out, 0);
+                match self.result(results, 0) {
+                    Some(to) => self.set(to),
+                    None => self.out.push(0x1a),
+                }
+            }
+            Target::Opaque | Target::Pause => {
+                if results.len > 0 {
+                    self.refuse("an opaque step with a result");
+                }
+            }
+            Target::Code => self.refuse("a call of a C function's pointer"),
+        }
+    }
+
+    fn arguments(&mut self, args: Run) {
+        for nth in 0..args.len {
+            let from = self.argument(args, nth);
+            self.word(from);
+        }
+    }
+
+    /// The last is on top.
+    fn results(&mut self, results: Run) {
+        for nth in 0..results.len {
+            let last = results.len.saturating_sub(nth).saturating_sub(1);
+            match self.result(results, last) {
+                Some(to) => self.set(to),
+                None => self.refuse("a result with no register"),
+            }
+        }
+    }
+
+    /// One past the last is 0.
+    fn argument(&self, args: Run, nth: u32) -> Operand {
+        match self.f.operands.get(args.first.saturating_add(nth) as usize) {
+            Some(word) if nth < args.len => *word,
+            _ => Operand::Imm { bits: 0 },
+        }
+    }
+
+    fn result(&self, results: Run, nth: u32) -> Option<Reg> {
+        if nth >= results.len {
+            return None;
+        }
+        self.f
+            .results
+            .get(results.first.saturating_add(nth) as usize)
+            .copied()
+    }
+
+    /// The module has one thread, so a step is a load and at most one store.
+    fn atomic(&mut self, step: Atomic, args: Run, results: Run) {
+        let w = match step {
+            Atomic::None => return self.refuse("an atomic step of no kind"),
+            Atomic::Load => Width::W64,
+            Atomic::LoadAt { w }
+            | Atomic::AddAt { w }
+            | Atomic::SwapAt { w }
+            | Atomic::CompareSwapAt { w } => w,
+        };
+        let Some(to) = self.result(results, 0) else {
+            return self.refuse("a result with no register");
+        };
+        let (at, given) = (self.argument(args, 0), self.argument(args, 1));
+        let old = self.spare_word(1);
+        self.half(at);
+        self.out.push(load_code(w));
+        self.at(0);
+        self.local(0x21, old);
+        if !matches!(step, Atomic::Load | Atomic::LoadAt { .. }) {
+            self.half(at);
+            if let Atomic::CompareSwapAt { .. } = step {
+                let new = self.argument(args, 2);
+                self.word(new);
+                self.local(0x20, old);
+                self.local(0x20, old);
+                self.word(given);
+                self.out.push(0x85);
+                i64_const(&mut self.out, mask(w).cast_signed());
+                self.out.extend_from_slice(&[0x83, 0x50, 0x1b]);
+            } else {
+                self.word(given);
+                if let Atomic::AddAt { .. } = step {
+                    self.local(0x20, old);
+                    self.out.push(0x7c);
+                }
+            }
+            self.out.push(store_code(w));
+            self.at(0);
+        }
+        self.local(0x20, old);
+        self.set(to);
+    }
+}
+
+fn is_on_halves(joint: Joint) -> bool {
+    matches!(
+        joint,
+        Joint::Load { .. }
+            | Joint::Store { .. }
+            | Joint::Move { .. }
+            | Joint::Lanes { .. }
+            | Joint::Picks { .. }
+    )
+}
+
+fn pick<T: Copy>(f: Float, narrow: T, wide: T) -> T {
+    match f {
+        Float::F32 => narrow,
+        Float::F64 => wide,
+    }
+}
+
+/// The largest number of the width.
+pub fn mask(w: Width) -> u64 {
+    match w {
+        Width::W8 => 0xff,
+        Width::W16 => 0xffff,
+        Width::W32 => 0xffff_ffff,
+        Width::W64 => u64::MAX,
+    }
+}
+
+fn steps(scale: Scale) -> u32 {
+    match scale {
+        Scale::X1 => 0,
+        Scale::X2 => 1,
+        Scale::X4 => 2,
+        Scale::X8 => 3,
+    }
+}
+
+fn load_code(w: Width) -> u8 {
+    match w {
+        Width::W8 => 0x31,
+        Width::W16 => 0x33,
+        Width::W32 => 0x35,
+        Width::W64 => 0x29,
+    }
+}
+
+fn store_code(w: Width) -> u8 {
+    match w {
+        Width::W8 => 0x3c,
+        Width::W16 => 0x3d,
+        Width::W32 => 0x3e,
+        Width::W64 => 0x37,
+    }
+}
+
+fn past(addr: Addr, bytes: u32) -> Addr {
+    Addr {
+        disp: addr.disp.wrapping_add(bytes.cast_signed()),
+        ..addr
+    }
+}
+
+fn opposite(cond: Cond) -> Cond {
+    match cond {
+        Cond::Eq => Cond::Ne,
+        Cond::Ne => Cond::Eq,
+        Cond::Ult => Cond::Uge,
+        Cond::Ule => Cond::Ugt,
+        Cond::Ugt => Cond::Ule,
+        Cond::Uge => Cond::Ult,
+        Cond::Slt => Cond::Sge,
+        Cond::Sle => Cond::Sgt,
+        Cond::Sgt => Cond::Sle,
+        Cond::Sge => Cond::Slt,
+    }
+}

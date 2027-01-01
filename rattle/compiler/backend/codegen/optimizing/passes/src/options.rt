@@ -3,6 +3,8 @@
 
 //! Which passes run.
 
+use mid::LaneSet;
+
 #[derive(Clone, Copy)]
 pub struct Options {
     pub simplifies: bool,
@@ -13,6 +15,8 @@ pub struct Options {
     pub splits_live_ranges: bool,
     /// Writes the common last lines of blocks once.
     pub shares_tails: bool,
+    /// The operations on lanes that the target has.
+    pub lanes: LaneSet,
 }
 
 impl Options {
@@ -24,6 +28,7 @@ impl Options {
             doubles: true,
             splits_live_ranges: true,
             shares_tails: true,
+            lanes: x64_select::lane_set(),
         }
     }
 }

@@ -55,6 +55,15 @@ For the [zlib browser module](../examples/zlib/browser/build.mjs), run from `rat
 
 Add `-O3` to optimize an unproved Wasm build. It simplifies control flow, inlines selected calls and uses the caller's argument ranges to remove redundant overflow checks. Inlining can increase module size. Omit `-O3` for `--wasm-check`, `--incremental` or `--watch`. The Wasm checker accepts only the default instruction sequences.
 
+**To use the native optimizers for WebAssembly**, give `--wasm-export` to a native build, with `-O3 --unproved --whole-program` and no `--target`. The [zlib example](../examples/zlib/README.md#build-the-proved-codec-for-speed) has a whole command. The same command without `--wasm-export` makes an executable, and both start from the same `x86_64-linux` crates, so `usize` has 64 bits. No theorem covers the module. As in that executable, nothing checks at run time what a proof would have shown, such as that an index is in bounds.
+
+- **Engine**: It needs 128-bit SIMD, bulk memory and functions with several results, but no 64-bit memory.
+- **Exports**: Each is a public function at the crate's root that takes integers of up to 64 bits, `bool`s and raw pointers, and returns one of those or nothing. JavaScript passes a `usize` or a pointer as a number, and a `u64` or an `i64` as a `BigInt`. A crate with no `main` needs `std::default_allocator!();` to use the heap.
+- **Memory**: It is exported as `memory`. The host's own buffers go from 16 MiB up to 80 MiB. The stack and statics are below that, and the heap is above it, and can grow until the memory has 4 GiB.
+- **System calls**: Each that the program can make is an import from `linux`, such as `linux.write` for `println!`. It takes six `BigInt`s and returns one, as [the test](../tests/unproved/wasm-o3.test.mjs) does. A module sees no arguments and no environment variables.
+- **Panics**: A panic traps. If it has a message, the first two `u32`s of the memory are then its address and its size. Discard the instance after any trap.
+- **What it refuses**: The error names the function. Threads, `mul_add`, `%` on floats, and `std`'s `exp`, `ln`, `sin` and others that use `mul_add` have no lowering yet, nor do generic functions called on a `dyn`.
+
 With `--incremental` or `--watch`, the compiler reuses unchanged crates and writes a complete Wasm module on each successful build. It resolves the requested exports again and follows their calls after each edit. A failed build removes the previous module. Fix the source and rebuild in the same session. Start a new session to change the target, export list, features or limits. Wasm builds reject prebuilt `.rti` inputs.
 
 Exported functions accept and return `i32`, `u32`, `isize` and `usize` as WebAssembly `i32` values. JavaScript sees signed results. Use `result >>> 0` to read an unsigned result. Constants and static initializers use 32-bit pointers and a 32-bit `usize`.

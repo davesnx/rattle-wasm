@@ -3,8 +3,9 @@
 
 //! Builds an executable from all its crates' MIR, as a verdict does, but with no proofs.
 
+use super::wasm;
 use crate::{config, proved};
-use backend::Program;
+use backend::{Program, WasmError};
 use base::ItemId;
 use cli::arguments::Arguments;
 use cli::{disk, messages, steps};
@@ -41,6 +42,9 @@ pub fn write_executable(
         limits: arguments.limits,
         runtime: arguments.runtime(),
     };
+    if !arguments.wasm_exports.is_empty() {
+        return write_module(arguments, program, pool);
+    }
     let message = match proved::build(arguments, program, config::of(arguments), pool) {
         Ok(built) => return disk::write_executable(arguments.output, &built.bytes),
         Err(message) => message,
@@ -72,4 +76,30 @@ fn unit_of(bodies: &Bodies) -> Result<Unit, String> {
         declarations.push(Named::new(it.id, it.name.clone(), it.declaration.clone()));
     }
     Ok(Unit::new(functions, declarations))
+}
+
+#[never_panics]
+#[unconfined]
+fn write_module(
+    arguments: &Arguments<'_>,
+    program: Program<'_>,
+    pool: &Pool,
+) -> Result<(), String> {
+    let (names, _) = wasm::exports(arguments)?;
+    if names.contains(&"memory") {
+        return Err(String::from(wasm::TAKEN));
+    }
+    let root = ItemId::root(arguments.crate_name);
+    let mut exports = Vec::new();
+    for name in names {
+        exports.push((String::from(name), root.child(name)));
+    }
+    let mut workers = config::workers(arguments, config::of(arguments), pool)?;
+    match backend::build_wasm(program, &exports, &mut workers, pool) {
+        Ok(bytes) => disk::write(arguments.output, &bytes),
+        Err(WasmError::Build(error)) => {
+            Err(format!("error: {}", messages::build_error(&error, "main")))
+        }
+        Err(WasmError::Refused(why)) => Err(format!("error: {why}")),
+    }
 }

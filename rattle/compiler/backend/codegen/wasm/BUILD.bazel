@@ -1,0 +1,37 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_library")
+load("//tests:defs.bzl", "theorem_test")
+
+rattle_library(
+    name = "wasm_codegen",
+    proves_on_build = False,
+    const_eval = True,
+    logic = "//compiler:backend_logic",
+    threads = 4,
+    deps = [
+        "//compiler/backend/abi/tables/recipes",
+        "//compiler/backend/codegen/common/graph:o3_graph",
+        "//compiler/backend/codegen/optimizing/ir/ids",
+        "//compiler/backend/codegen/optimizing/ir/mid",
+        "//compiler/backend/codegen/optimizing/ir/mid_flow",
+        "//compiler/backend/codegen/optimizing/ir/mid_func",
+        "//compiler/backend/codegen/optimizing/ir/mid_pairs",
+        "//compiler/backend/codegen/optimizing/passes/select_base",
+        "//compiler/backend/codegen/optimizing/passes/simplify",
+        "//compiler/backend/object",
+        "//compiler/backend/runtime",
+        "//compiler/backend/x86/machine",
+        "//compiler/base",
+        "//compiler/lemmas/goals:goal_lemmas",
+        "//library/std",
+    ],
+)
+
+theorem_test(
+    name = "wasm_codegen_test",
+    tags = ["manual"],
+    size = "small",
+    crate = ":wasm_codegen",
+)
