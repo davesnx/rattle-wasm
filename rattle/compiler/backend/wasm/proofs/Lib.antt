@@ -24,7 +24,7 @@ from Rattle.wasm_output.crate.needs use
     arithmetic_line-returns-in-Some-goal, arithmetic_line-returns-in-U64-2-goal,
     arithmetic_line-returns-in-U64-goal, arm_result-returns-else-target-goal,
     arm_result-returns-goal, array_index-returns-goal, bit_reader-returns-goal,
-    block_start-returns-2-goal, branches-returns-else-next-goal, branches-returns-goal,
+    block_start-returns-2-goal, branches-arms-preserved-goal, branches-returns-goal,
     check_bound-returns-goal, check_dispatch-returns-goal, composition-returns-in-Copy-goal,
     composition-returns-in-Function-goal, composition-returns-then-first-eq0-goal,
     continuation-returns-in-Block-goal, continuation-returns-in-Load-goal,
@@ -43,11 +43,11 @@ from Rattle.wasm_output.crate.needs use
     receive-returns-then-width-eq4-goal, record_store-returns-goal, same-returns-then-eq-goal,
     scatter-returns-goal, scatter-returns-then-count-eq0-goal, scatter-returns-then-count-le2-goal,
     scatter-returns-then-op-eq54-goal, scatter-returns-then-op-eq58-goal,
-    scoped-returns-in-Term-goal, segment-returns-in-Cond-goal, segment-returns-in-Exit-goal,
-    segment-returns-in-Return-goal, segment-returns-then-debt-ne0-goal,
-    segment-returns-then-is_empty-goal, segment-returns-then-is_same-goal,
+    scoped-returns-in-Term-goal, step-returns-in-Cond-goal, step-returns-in-Exit-goal,
+    step-returns-in-Return-goal, step-returns-then-debt-ne0-goal,
+    step-returns-then-is_empty-goal, step-returns-then-is_same-goal,
     selection-returns-in-Switch-goal, shift_guard-returns-goal, slice_load-returns-goal,
-    slice_load-returns-then-len-eq0-goal, stride-returns-goal, unpack-returns-else-statement-goal,
+    slice_load-returns-then-len-eq0-goal, stride-returns-goal, unpack-returns-else-checked_sub-goal, unpack-returns-else-statement-goal,
     unpack-returns-goal, unpack-returns-then-dst-src-goal, widened-returns-goal, word-returns-goal,
     word-returns-then-len-eq0-goal, word-returns-then-mid-eq11-goal, zeros-returns-goal
 from Rattle.wasm_output.specs use
@@ -215,6 +215,9 @@ aggregate-returns known =
 pub unpack-returns-else-statement {𝓁} : unpack-returns-else-statement-goal {𝓁}
 unpack-returns-else-statement w _ _ = stop-fields
 
+pub unpack-returns-else-checked_sub {𝓁} : unpack-returns-else-checked_sub-goal {𝓁}
+unpack-returns-else-checked_sub w _ _ = stop-fields
+
 pub unpack-returns-then-dst-src {𝓁} : unpack-returns-then-dst-src-goal {𝓁}
 unpack-returns-then-dst-src w _ _ = stop-fields
 
@@ -227,9 +230,8 @@ receive-returns-then-width-eq4 w ctx layouts =
     rw w.if-width-eq4.is (split-result (result ctx layouts))
 
 pub composition-returns-in-Function {𝓁} : composition-returns-in-Function-goal {𝓁}
-composition-returns-in-Function w d ctx m platform st p n q k built ready =
+composition-returns-in-Function w onto next d ctx m platform st p n q k built ready =
     let take = rw w.in_ok-rest.is at w.receive-rest.ensures.value in
-    let next = rw w.in_ok-segment-3.is at w.segment-in-Function.ensures.value in
     let target = w.in_ok-target.field-0.now in
     let index = w.in_ok-index.field-0.0 in
     let id : w.in-Function.field-0 ≡ target.id = grind_qf in
@@ -258,7 +260,7 @@ pub unpack-returns {𝓁} : unpack-returns-goal {𝓁}
 unpack-returns w ctx layouts =
     let next = rw w.in_ok-unpack-2.is at w.unpack-2.ensures.value in
     let split : body_of w.args.body
-        ≡ statement_of w.in-Some-statement.field-0 ⨾ body_of w.borrow-next.new =
+        ≡ statement_of w.in-Some-statement-2.field-0 ⨾ body_of w.borrow-next.new =
       grind_qf in
     rw (split, w.in-Assign.is, w.in-Extract.is, w.in-Copy.is, w.if-from-src.is,
         w.if-statement-eq0.is)
@@ -266,9 +268,8 @@ unpack-returns w ctx layouts =
         grind_qf grind_qf grind_qf grind_qf grind_qf (next ctx layouts))
 
 pub composition-returns-then-first-eq0 {𝓁} : composition-returns-then-first-eq0-goal {𝓁}
-composition-returns-then-first-eq0 w d ctx m platform st p n q k built ready =
+composition-returns-then-first-eq0 w onto next d ctx m platform st p n q k built ready =
     let take = rw w.in_ok-left-2.is at w.unpack-left.ensures.value in
-    let next = rw w.in_ok-segment-2.is at w.segment-then-first-eq0.ensures.value in
     let fields = rw w.in_ok-sizes.is at w.aggregate-sizes.ensures.value in
     rw (w.in-Assign.is, w.in-Construct.is, w.if-first-eq0.is)
       (unpacking {after = w.in_ok-after.field-0.now} {tail = w.in_ok-left-2.field-0.1.now} fields.0
@@ -884,7 +885,7 @@ order_array-returns w rest scopes debt onward d ctx m platform st p n q k built 
         grind_qf bytes.1 (onward d ctx m platform st p n q k built ready))
 
 pub scoped-returns-in-Term {𝓁} : scoped-returns-in-Term-goal {𝓁}
-scoped-returns-in-Term w d ctx m platform st p n q k built ready =
+scoped-returns-in-Term w onto next d ctx m platform st p n q k built ready =
     let size = w.in_ok-size.field-0 in
     let change = reserved-for size in
     let small : change < 64 = grind_qf in
@@ -899,7 +900,6 @@ scoped-returns-in-Term w d ctx m platform st p n q k built ready =
     let debt : w.in_ok-checked_add.field-0 ≡ change + w.args.debt = grind_qf in
     let typed = rw w.in_ok-after.is at w.check_arm-after.ensures.value in
     let body = rw (w.in_ok-segment.is, suffix, debt) at w.segment.ensures.value in
-    let next = rw w.in_ok-segment-2.is at w.segment-in-Term.ensures.value in
     rw (entry, w.in-WithStorage.is, w.in-Term.is)
       (framed {c = checker-context w.args.module.now w.args.locals.now w.args.results.now}
         {ls' = labels-of (outer-labels 0) w.args.results.now} {size = size}
@@ -913,12 +913,11 @@ scoped-returns-in-Term w d ctx m platform st p n q k built ready =
         (next d ctx m platform st p n q k built ready))
 
 pub continuation-returns-in-Load {𝓁} : continuation-returns-in-Load-goal {𝓁}
-continuation-returns-in-Load w d ctx m platform st p n q k built ready =
+continuation-returns-in-Load w onto rest d ctx m platform st p n q k built ready =
     let ops = w.in_ok-get.field-0 in
     let target : Access w.args.item w.in-Load.field-0 false w.args.code.now ops.2.now ops.0 ops.1 =
       grind_qf in
     let bytes = w.middle-bytes.result.now in
-    let rest = rw w.in_ok-segment-3.is at w.segment-in-Load.ensures.value in
     let shape : ops.2.now ≡ ops.0 ∷ 0 ∷ 0 ∷ 33 ∷ bytes = grind_qf in
     rw (w.in-Assign.is, w.in-Load.is)
       (load-at {off = target.3} {arg = 0} {ab = 0 ∷ 0 ∷ 33 ∷ bytes} {tb = bytes} tt target.4
@@ -927,12 +926,11 @@ continuation-returns-in-Load w d ctx m platform st p n q k built ready =
         grind_qf grind_qf grind_qf (rest d ctx m platform st p n q k built ready))
 
 pub continuation-returns-in-Store {𝓁} : continuation-returns-in-Store-goal {𝓁}
-continuation-returns-in-Store w d ctx m platform st p n q k built ready =
+continuation-returns-in-Store w onto rest d ctx m platform st p n q k built ready =
     let ops = w.in_ok-put.field-0 in
     let target : Access w.args.item w.in-Store.field-0 true w.args.code.now ops.2.now ops.0 ops.1 =
       grind_qf in
     let tail = w.middle-rest.result.now in
-    let rest = rw w.in_ok-segment-4.is at w.segment-in-Store.ensures.value in
     rw w.in-Store.is (
       store-at {off = target.3} {arg = 0} {mid = ops.2.now} {ab = 0 ∷ 0 ∷ tail} {after = tail} tt
         target.4 (target.8 refl) (target.9 ctx ready.1) target.5 grind_qf
@@ -957,18 +955,18 @@ destination-returns w _ =
     let index : w.args.index ≡ suc w.in_ok-checked_sub-2.field-0 = grind_qf in
     rw (scopes, index) (through (w.destination-2.ensures.value grind_qf))
 
-pub segment-returns-then-is_empty {𝓁} : segment-returns-then-is_empty-goal {𝓁}
-segment-returns-then-is_empty w d ctx m platform st p n q k built ready =
+pub step-returns-then-is_empty {𝓁} : step-returns-then-is_empty-goal {𝓁}
+step-returns-then-is_empty w d ctx m platform st p n q k built ready =
     let empty : body_of w.args.body ≡ skip = grind_qf in rw empty done
 
-pub segment-returns-then-is_same {𝓁} : segment-returns-then-is_same-goal {𝓁}
-segment-returns-then-is_same w d ctx m platform st p n q k built ready =
+pub step-returns-then-is_same {𝓁} : step-returns-then-is_same-goal {𝓁}
+step-returns-then-is_same w d ctx m platform st p n q k built ready =
     let failure : body_of w.args.body ≡ Failure = grind_qf in
     let start : w.args.code.now ≡ 0 ∷ 0 ∷ w.middle-tail.result.now = grind_qf in
     rw (failure, start) aborts
 
-pub segment-returns-in-Return {𝓁} : segment-returns-in-Return-goal {𝓁}
-segment-returns-in-Return w d ctx m platform st p n q k built ready =
+pub step-returns-in-Return {𝓁} : step-returns-in-Return-goal {𝓁}
+step-returns-in-Return w d ctx m platform st p n q k built ready =
     let first : body_of w.args.body
         ≡ (statement_of w.in_ok-first.field-0 ⨾ body_of w.borrow-next.new) =
       grind_qf in
@@ -976,8 +974,8 @@ segment-returns-in-Return w d ctx m platform st p n q k built ready =
     rw (zero-debt, first, w.in-Return.is)
       (returns {junk = w.middle-junk.result.now} grind_qf grind_qf)
 
-pub segment-returns-then-debt-ne0 {𝓁} : segment-returns-then-debt-ne0-goal {𝓁}
-segment-returns-then-debt-ne0 w d ctx m platform st p n q k built ready =
+pub step-returns-then-debt-ne0 {𝓁} : step-returns-then-debt-ne0-goal {𝓁}
+step-returns-then-debt-ne0 w d ctx m platform st p n q k built ready =
     let first : body_of w.args.body
         ≡ (statement_of w.in_ok-first.field-0 ⨾ body_of w.borrow-next.new) =
       grind_qf in
@@ -1005,33 +1003,18 @@ after_selection-returns w ctx layouts =
     let result = rw w.in_ok-unpack.is at w.unpack.ensures.value in
     rw w.in-Some.is (project-result grind_qf (result ctx layouts))
 
-pub branches-returns-else-next {𝓁} : branches-returns-else-next-goal {𝓁}
-branches-returns-else-next w =
-    let empty : w.args.arms ≡ [] = grind_qf in
-    let ending : w.in_ok-nested.field-0.0.now ≡ 11 ∷ w.args.after.now = grind_qf in
-    let body = rw (w.in_ok-nested.is, ending) at w.nested.ensures.value in
-    rw empty (_, default-arm,
-      add-branch
-        {p = λ (x : Case).
-          Fragment w.args.table.now w.args.item (length w.args.locals.now) x.1 x.2 x.3 x.0
-            w.args.debt}
-        body λ _ e. elim e [ ],
-      add-branch {p = λ (x : Case). Builds w.args.item.locals.now (goal-of w.args.target) x.1}
-        grind_qf λ _ e. elim e [ ])
-
-pub branches-returns {𝓁} : branches-returns-goal {𝓁}
-branches-returns w =
-    let arms : w.args.arms ≡ w.in-Some.field-0 ∷ w.borrow-next.new = grind_qf in
+pub branches-arms-preserved {𝓁} : branches-arms-preserved-goal {𝓁}
+branches-arms-preserved w more =
+    let arms : w.arms.arms ≡ w.in-Some.field-0 ∷ w.borrow-next.new = grind_qf in
     let keys : w.in-Some.field-0.keys ≡ [ w.in_ok-key.field-0 ] = grind_qf in
-    let start : w.args.code.now ≡ 32 ∷ w.middle-index.result.now = grind_qf in
-    let ending : w.in_ok-nested-2.field-0.0.now ≡ 12 ∷ 1 ∷ 11 ∷ w.in_ok-next.field-0.now =
+    let start : w.arms.left.now ≡ 32 ∷ w.middle-index.result.now = grind_qf in
+    let ending : w.in_ok-nested.field-0.0.now ≡ 12 ∷ 1 ∷ 11 ∷ w.in_ok-next.field-0.now =
       grind_qf in
-    let body = rw (w.in_ok-nested-2.is, ending) at w.nested-2.ensures.value in
-    let more = rw w.in_ok-branches.is at w.branches.ensures.value in
+    let body = rw (w.in_ok-nested.is, ending) at w.nested.ensures.value in
     let number = w.signed32.ensures.value _ w.in_ok-signed32.is in
     let copied = equal_clones _ _ w.extend_from_slice.ensures.value.1 in
     let scopes : w.deref.result.now ≡ false ∷ w.args.scopes.now = grind_qf copied in
-    rw (arms, keys, start) (_,
+    w.arms.invariant (rw (arms, keys, start) (_,
         test-arm {c = checker-context w.args.module.now w.args.locals.now w.args.results.now}
           {ls' = labels-of (outer-labels w.in_ok-checked_add.field-0) w.args.results.now}
           {first = w.middle-first.result.now} {next = w.in_ok-next.field-0.now}
@@ -1043,14 +1026,27 @@ branches-returns w =
               w.args.debt}
           (rw scopes at body) more.2,
         add-branch {p = λ (x : Case). Builds w.args.item.locals.now (goal-of w.args.target) x.1}
-          grind_qf more.3)
+          grind_qf more.3))
+
+pub branches-returns {𝓁} : branches-returns-goal {𝓁}
+branches-returns w =
+    let empty : w.arms.arms ≡ [] = grind_qf in
+    let ending : w.in_ok-nested-2.field-0.0.now ≡ 11 ∷ w.args.after.now = grind_qf in
+    let body = rw (w.in_ok-nested-2.is, ending) at w.nested-2.ensures.value in
+    w.arms.invariant (rw empty (_, default-arm,
+      add-branch
+        {p = λ (x : Case).
+          Fragment w.args.table.now w.args.item (length w.args.locals.now) x.1 x.2 x.3 x.0
+            w.args.debt}
+        body λ _ e. elim e [ ],
+      add-branch {p = λ (x : Case). Builds w.args.item.locals.now (goal-of w.args.target) x.1}
+        grind_qf λ _ e. elim e [ ]))
 
 pub selection-returns-in-Switch {𝓁} : selection-returns-in-Switch-goal {𝓁}
-selection-returns-in-Switch w d ctx m platform st p n q k built ready =
+selection-returns-in-Switch w onto rest d ctx m platform st p n q k built ready =
     let choices = rw w.in_ok-more.is at w.branches-more.ensures.value in
     let len : w.len-in-Switch-2.result ≡ length w.args.locals.now = grind_qf in
     let follow = rw (w.in_ok-left.is, len) at w.after_selection-left.ensures.value in
-    let rest = rw w.in_ok-segment.is at w.segment.ensures.value in
     rw w.in-Switch.is (
       switches {c = checker-context w.args.module.now w.args.locals.now w.args.results.now}
         {ls' = labels-of (outer-labels (length w.args.scopes.now)) w.args.results.now}
@@ -1060,8 +1056,8 @@ selection-returns-in-Switch w d ctx m platform st p n q k built ready =
         (λ x h. choices.2 x h d ctx m platform st p n q k built ready) choices.3
         (follow ctx ready.1) (rest d ctx m platform st p n q k built ready))
 
-pub segment-returns-in-Cond {𝓁} : segment-returns-in-Cond-goal {𝓁}
-segment-returns-in-Cond w d ctx m platform st p n q k built ready =
+pub step-returns-in-Cond {𝓁} : step-returns-in-Cond-goal {𝓁}
+step-returns-in-Cond w onto rest d ctx m platform st p n q k built ready =
     let first : body_of w.args.body
         ≡ (statement_of w.in_ok-first.field-0 ⨾ body_of w.borrow-next.new) =
       grind_qf in
@@ -1071,7 +1067,6 @@ segment-returns-in-Cond w d ctx m platform st p n q k built ready =
     let finish : w.in_ok-nested-2.field-0.0.now ≡ 11 ∷ after = grind_qf in
     let yes = rw (w.in_ok-nested.is, middle) at w.nested.ensures.value in
     let no = rw (w.in_ok-nested-2.is, finish) at w.nested-in-Cond.ensures.value in
-    let rest = rw w.in_ok-segment.is at w.segment.ensures.value in
     rw (first, w.in-Cond.is)
       (conds {c = checker-context w.args.module.now w.args.locals.now w.args.results.now}
         {ls' = labels-of (outer-labels (length w.args.scopes.now)) w.args.results.now}
@@ -1079,8 +1074,8 @@ segment-returns-in-Cond w d ctx m platform st p n q k built ready =
         grind_qf (yes d ctx m platform st p n q k built ready)
         (no d ctx m platform st p n q k built ready) (rest d ctx m platform st p n q k built ready))
 
-pub segment-returns-in-Exit {𝓁} : segment-returns-in-Exit-goal {𝓁}
-segment-returns-in-Exit w d ctx m platform st p n q k built ready =
+pub step-returns-in-Exit {𝓁} : step-returns-in-Exit-goal {𝓁}
+step-returns-in-Exit w d ctx m platform st p n q k built ready =
     let first : body_of w.args.body
         ≡ (statement_of w.in_ok-first.field-0 ⨾ body_of w.borrow-next.new) =
       grind_qf in
@@ -1089,12 +1084,11 @@ segment-returns-in-Exit w d ctx m platform st p n q k built ready =
     rw (first, w.in-Exit.is, start) (exits (byte grind_qf) (w.destination.ensures.value grind_qf))
 
 pub continuation-returns-in-Block {𝓁} : continuation-returns-in-Block-goal {𝓁}
-continuation-returns-in-Block w d ctx m platform st p n q k built ready =
+continuation-returns-in-Block w onto rest d ctx m platform st p n q k built ready =
     let start : w.args.code.now ≡ 2 ∷ 64 ∷ w.middle-start.result.now = grind_qf in
     let after = w.in_ok-after.field-0.now in
     let finish : w.in_ok-nested.field-0.0.now ≡ 11 ∷ after = grind_qf in
     let child = rw (w.in_ok-nested.is, finish) at w.nested.ensures.value in
-    let rest = rw w.in_ok-segment.is at w.segment.ensures.value in
     rw (w.in-Block.is, start)
       (blocks {c = checker-context w.args.module.now w.args.locals.now w.args.results.now}
         {ls' = labels-of (outer-labels (length w.args.scopes.now)) w.args.results.now}

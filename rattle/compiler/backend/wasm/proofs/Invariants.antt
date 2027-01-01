@@ -1,0 +1,55 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ
+from Rattle.mir.specs.Bodies use arms_with, body_of
+from Rattle.mir.specs.Left use all_left
+from Rattle.wasm.specs use Typed
+from Rattle.wasm_output.crate.given use
+    branches-given, edges-given, graph-given, next_call-given, segment-given
+from Rattle.wasm_output.specs use
+    Branches, Checked, Edges, Fragment, calls, environment, targets
+from native.List use length
+from std.List use List
+from std.Path use ◌≡◌
+
+abbrev pub next_call {𝓁} : next_call-given {𝓁, _}
+next_call = record { calls = λ now. targets now.code.now ≡ targets now.left.now; }
+
+abbrev pub edges {𝓁} : edges-given {𝓁, _}
+edges = record {
+  edges = λ now.
+    Edges now.table.now (environment now.caller) (calls (all_left now.statements))
+      (targets now.left.now)
+    → Edges now.table.now (environment now.caller) (calls (all_left now.args.statements))
+      (targets now.code.now);
+}
+
+abbrev pub branches {𝓁} : branches-given {𝓁, _}
+branches = record {
+  arms = λ now.
+    Branches now.table.now now.item (length now.locals.now) now.scopes.now now.debt now.selector
+      now.target (arms_with body_of now.arms now.otherwise) now.left.now now.after.now
+    → Branches now.table.now now.item (length now.locals.now) now.scopes.now now.debt now.selector
+      now.target (arms_with body_of now.args.arms now.otherwise) now.code.now now.after.now;
+}
+
+abbrev pub segment {𝓁} : segment-given {𝓁, _}
+segment = record {
+  steps = λ now.
+    (tail : List ℕ)
+    → Fragment now.table.now now.item (length now.locals.now) (body_of now.left) now.rest.now tail
+      now.scopes.now now.debt
+    → Fragment now.table.now now.item (length now.locals.now) (body_of now.args.body) now.code.now tail
+      now.scopes.now now.debt;
+}
+
+abbrev pub graph {𝓁} : graph-given {𝓁, _}
+graph = record {
+  items = λ now.
+    Typed now.module.now
+    → Checked now.module.now now.table.now now.index now.left.now
+    → Checked now.module.now now.table.now now.args.index now.items.now;
+}

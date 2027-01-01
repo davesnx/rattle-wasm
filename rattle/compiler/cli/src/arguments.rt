@@ -37,8 +37,11 @@ steps:
 options:
   --unproved                allow an executable with no verdict; build and link require this
   --target wasm-js          build an unproved WebAssembly module from source crates
+  --target wasm64           build an unproved module with 64-bit pointers
   --target wasm-gc          use managed Wasm storage for wasm-js source crates
-  --wasm-export NAME        export a public root function by name; repeat for each export
+  --wasm-persistent         retain and reuse wasm-js heap pages between calls
+  --wasm-export NAME[=ALIAS] export a public root function; repeat for each export
+  --wasm-import NAME=MOD.FN link a public foreign function on wasm-js
   --wasm-check NAME         check compress_bound or the full codec (codec)
   --wasm-tree-candidate FILE
                             write an AnTT check for FILE and the wasm-gc tree fixture's MIR
@@ -190,8 +193,10 @@ pub struct Arguments<'a> {
     pub step: Step,
     pub target: BuildTarget,
     pub wasm_exports: Vec<&'a str>,
+    pub wasm_imports: Vec<&'a str>,
     pub wasm_check: Option<&'a str>,
     pub wasm_gc: bool,
+    pub wasm_persistent: bool,
     pub wasm_tree_candidate: Option<&'a str>,
     pub crate_name: &'a str,
     pub library_crates: Vec<&'a str>,
@@ -253,8 +258,10 @@ impl<'a> Arguments<'a> {
             step: parse_step(words.next().map_or("", |word| word.as_str()))?,
             target: BuildTarget::X64Linux,
             wasm_exports: Vec::new(),
+            wasm_imports: Vec::new(),
             wasm_check: None,
             wasm_gc: false,
+            wasm_persistent: false,
             wasm_tree_candidate: None,
             crate_name: "",
             library_crates: Vec::new(),
@@ -316,6 +323,8 @@ impl<'a> Arguments<'a> {
                 arguments.inputs.push(word.as_str());
             } else if word.as_str() == "--help" {
                 return Err(String::from(USAGE));
+            } else if word.as_str() == "--wasm-persistent" {
+                arguments.wasm_persistent = true;
             } else if word.as_str() == "--unproved" {
                 allows_unproved = true;
             } else if word.as_str() == "--incremental" {
@@ -373,11 +382,21 @@ impl<'a> Arguments<'a> {
                 ));
             }
         }
-        if arguments.target == BuildTarget::WasmJs {
+        if arguments.wasm_persistent && (!arguments.target.is_wasm()
+            || arguments.wasm_gc || arguments.wasm_check.is_some()) {
+            return Err(String::from("error: --wasm-persistent requires --target wasm-js or wasm64 without --wasm-check"));
+        }
+        if (!arguments.wasm_imports.is_empty()
+            || arguments.wasm_exports.iter().any(|name| name.split_once('=').is_some()))
+            && (!arguments.target.is_wasm() || arguments.wasm_gc || arguments.wasm_check.is_some())
+        {
+            return Err(String::from("error: Wasm imports and aliases require wasm-js or wasm64 without --wasm-check"));
+        }
+        if arguments.target.is_wasm() {
             let target = if arguments.wasm_gc {
                 "wasm-gc"
             } else {
-                "wasm-js"
+                arguments.target.name()
             };
             if !matches!(arguments.step, Step::Build) {
                 return Err(format!("error: only `build --unproved` takes `--target {target}`"));
@@ -396,7 +415,7 @@ impl<'a> Arguments<'a> {
             {
                 return Err(format!("error: {target} doesn't support native build options"));
             }
-            if arguments.wasm_gc && arguments.wasm_check.is_some() {
+            if (arguments.wasm_gc || arguments.target == BuildTarget::Wasm64) && arguments.wasm_check.is_some() {
                 return Err(String::from("error: `--wasm-check` needs `--target wasm-js`"));
             }
             if let Some(name) = arguments.wasm_check {
@@ -665,16 +684,18 @@ impl<'a> Arguments<'a> {
 
     fn set(&mut self, option: &str, value: &'a str) -> Result<(), String> {
         match option {
-            "--target" if self.target == BuildTarget::WasmJs => return Err(String::from(
+            "--target" if self.target.is_wasm() => return Err(String::from(
                 "error: repeated `--target`",
             )),
             "--target" if value == "wasm-js" => self.target = BuildTarget::WasmJs,
+            "--target" if value == "wasm64" => self.target = BuildTarget::Wasm64,
             "--target" if value == "wasm-gc" => {
                 self.target = BuildTarget::WasmJs;
                 self.wasm_gc = true;
             }
             "--target" => return Err(format!("error: unknown build target `{value}`")),
             "--wasm-export" => self.wasm_exports.push(value),
+            "--wasm-import" => self.wasm_imports.push(value),
             "--wasm-check" if self.wasm_check.is_some() => return Err(String::from(
                 "error: repeated `--wasm-check`",
             )),

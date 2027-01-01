@@ -43,7 +43,7 @@ refuses 'only a crate in `--library-crates`' interface prelude.rt
 
 echo '#![targets("x86_64-linux", "wasm-js")] fn main() -> u8 { 7 }' > portable.rt
 [[ -x app.build ]]
-refuses 'dependency path: app -> core' build --unproved "core=$core" app=portable.rt,core
+refuses 'dependency path: app -> core' build --unproved core=prelude.rt app=portable.rt,core
 grep -qF 'wasm-js' errors
 
 for name in core os access heap global alloc std; do

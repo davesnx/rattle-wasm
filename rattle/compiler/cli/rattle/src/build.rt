@@ -52,11 +52,11 @@ pub fn build(
     panics_only_if { AnttMayPanic }
 {
     let listed = crates::parse(&arguments.inputs, arguments)?;
-    if arguments.target == resolve::BuildTarget::WasmJs {
+    if arguments.target.is_wasm() {
         let target = if arguments.wasm_gc {
             "wasm-gc"
         } else {
-            "wasm-js"
+            arguments.target.name()
         };
         if listed.iter().any(
             |it|
@@ -108,7 +108,7 @@ fn build_listed<'a>(
     }
     steps::check_versions(&build.versions)?;
 
-    if arguments.target == resolve::BuildTarget::WasmJs {
+    if arguments.target.is_wasm() {
         let sources: Vec<_> = build.wasm.iter().collect();
         return wasm::write(&sources, arguments);
     }

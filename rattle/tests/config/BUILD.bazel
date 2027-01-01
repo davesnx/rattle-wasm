@@ -17,7 +17,7 @@ _STACKS = [
     ("in_main", "has_no_limit", _MIB // 2, ["-s unlimited"], 0),
     ("in_main", "has_a_huge_limit", _MIB // 2, ["-s %d" % (1 << 36)], 0),
     ("in_main", "overflows_the_default", _MIB // 2, ["-s unlimited", "-v 1000000"], OVERFLOWED),
-    ("in_thread", "overflows_the_default", _MIB // 2, ["-s unlimited"], OVERFLOWED),
+    ("in_thread", "overflows_the_default", _MIB // 2, ["-s unlimited", "-c 0"], OVERFLOWED),
     ("in_thread", "ignores_a_limit_above_memory", 0, ["-s %d" % (1 << 33)], 0),
     ("in_thread", "fits_the_default", 0, ["-s unlimited"], 0),
     ("in_main", "retries_with_the_default", 0, ["-s 4000000", "-v 1000000"], 0),

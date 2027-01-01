@@ -240,7 +240,7 @@ impl Kept {
     #[unconfined]
     fn compile(&mut self, listed: &Crate<'_>, pool: &Pool) -> Result<(), String> {
         let (mut versions, object) = match (&mut self.origin, &mut self.specialized) {
-            (Origin::Source(session), _) if listed.target == BuildTarget::WasmJs => {
+            (Origin::Source(session), _) if listed.target.is_wasm() => {
                 let outcome = session.check(pool);
                 let units = jobs::worded(session, outcome)?;
                 self.output = Some(Output::Wasm(wasm::source(session, listed.name, units)));

@@ -42,6 +42,7 @@ pub fn source(session: &Session, name: &str, units: Vec<Arc<Unit>>) -> Source {
     for item in session.items().added() {
         if let Some(
             kind @ (LangItem::RefSlice
+            | LangItem::UnsafeCell
             | LangItem::Drop
             | LangItem::DropForCopy
             | LangItem::DropForMut
@@ -89,12 +90,16 @@ type Instance = (ItemId, Vec<Argument>, bool);
 
 #[derive(Drop)]
 struct Reachable {
+    memory64: bool,
     numbers: HashMap<Instance, usize>,
     order: Vec<Instance>,
     entries: Vec<(usize, Vec<(usize, bool)>)>,
     layouts: Option<Vec<(Vec<usize>, usize, usize, Vec<(u32, u32, FieldPart, u32)>)>>,
     memory: bool,
     heap: bool,
+    persistent: bool,
+    statics: Vec<(ItemId, u64)>,
+    imports: Vec<(ItemId, Option<usize>)>,
 }
 
 impl Reachable {
@@ -147,7 +152,16 @@ fn emit(
     sources: &[&Source],
     args: &Arguments<'_>,
 ) -> Result<(Vec<u8>, Option<antt::Module>), String> {
-    let names = &args.wasm_exports;
+    let mut names = Vec::new();
+    let mut aliases = Vec::new();
+    for &binding in &args.wasm_exports {
+        let (name, alias) = binding.split_once('=').unwrap_or((binding, binding));
+        if alias.is_empty() || aliases.contains(&alias) {
+            return Err(format!("error: duplicate Wasm export or empty alias `{alias}`"));
+        }
+        names.push(name);
+        aliases.push(alias);
+    }
     let check = args.wasm_check;
     if check.is_some() && matches!(args.level(), Level::O3) {
         return Err(String::from(
@@ -155,7 +169,7 @@ fn emit(
         ));
     }
     let managed = args.wasm_gc;
-    let target = if managed { "wasm-gc" } else { "wasm-js" };
+    let target = if managed { "wasm-gc" } else { args.target.name() };
     let mut structures = Vec::new();
     let mut functions: HashMap<ItemId, &Named<PackedFunction>> = HashMap::new();
     let mut declarations = HashMap::new();
@@ -191,7 +205,7 @@ fn emit(
             }
         }
     }
-    let optimize = matches!(args.level(), Level::O3);
+    let optimize = matches!(args.level(), Level::O3) && args.target != resolve::BuildTarget::Wasm64;
     if optimize {
         for (&id, named) in &functions {
             if !forbidden.contains(&id) {
@@ -202,16 +216,43 @@ fn emit(
         }
     }
     let mut next = Reachable {
+        memory64: args.target == resolve::BuildTarget::Wasm64,
         numbers: HashMap::new(),
         order: Vec::new(),
         entries: Vec::new(),
         layouts: check.map(|_| Vec::new()),
         memory: false,
         heap: false,
+        persistent: args.wasm_persistent,
+        statics: Vec::new(),
+        imports: Vec::new(),
     };
+    let mut imports = Vec::new();
+    let mut symbols = Vec::new();
+    for &binding in &args.wasm_imports {
+        let Some((name, path)) = binding.split_once('=') else {
+            return Err(String::from("error: expected --wasm-import NAME=MODULE.SYMBOL"));
+        };
+        let Some((module, symbol)) = path.split_once('.') else {
+            return Err(String::from("error: expected MODULE.SYMBOL"));
+        };
+        let id = exported(sources, name)?;
+        if !forbidden.contains(&id) || names.contains(&name)
+            || module.is_empty() || symbol.is_empty() || symbols.contains(&path)
+            || next.imports.iter().any(|&(other, _)| other == id)
+        {
+            return Err(format!("error: invalid or duplicate foreign binding `{binding}`"));
+        }
+        symbols.push(path);
+        bytes(&mut imports, module.as_bytes())?;
+        bytes(&mut imports, symbol.as_bytes())?;
+        imports.push(0);
+        unsigned(&mut imports, next.imports.len())?;
+        next.imports.push((id, None));
+    }
     let (mut decode, mut level, mut encode_index) = (None, None, None);
     let mut bindings = Vec::new();
-    for &name in names {
+    for &name in &names {
         let root = exported(sources, name)?;
         let mut use_gc = managed;
         if managed
@@ -219,6 +260,8 @@ fn emit(
         {
             let mut function = function.item().get();
             let types = Types {
+                memory64: next.memory64,
+                managed: true,
                 terms: function.generics.terms.collect(),
                 lang: &lang,
                 declarations: &declarations,
@@ -295,7 +338,8 @@ fn emit(
         index = index.saturating_add(1);
     }
     let mut module = vec![0, 97, 115, 109, 1, 0, 0, 0];
-    let offset = structures.len();
+    let imported = next.imports.len();
+    let offset = structures.len().saturating_add(imported);
     for body in 0..index {
         unsigned(&mut indices, offset.saturating_add(body))?;
     }
@@ -303,33 +347,52 @@ fn emit(
     for mut structure in structures {
         definitions.append(&mut structure);
     }
+    for (_, arity) in &next.imports {
+        let n = arity.ok_or_else(|| String::from("error: unused Wasm import"))?;
+        definitions.push(0x60);
+        bytes(&mut definitions, &vec![0x7f; n])?;
+        definitions.extend_from_slice(&[1, 0x7f]);
+        let mut binding = Vec::new();
+        bytes(&mut binding, b"rattle.import.v1")?;
+        let count = u32::try_from(n).map_err(|_| String::from("too many host parameters"))?;
+        binding.extend_from_slice(&count.to_le_bytes());
+        bindings.push(0);
+        bytes(&mut bindings, &binding)?;
+    }
     definitions.append(&mut signatures);
     section(&mut module, 1, offset.saturating_add(index), definitions)?;
+    if imported != 0 {
+        section(&mut module, 2, imported, imports)?;
+    }
     let mut exports = Vec::new();
-    for (body, name) in names.iter().enumerate() {
+    for (body, name) in aliases.iter().enumerate() {
         bytes(&mut exports, name.as_bytes())?;
         exports.push(0);
         let Some((parameters, buffers)) = next.entries.get(body) else {
             return Err(String::from("missing Wasm entry"));
         };
-        if next.heap || !buffers.is_empty() {
-            let entry = memory::entry(body, *parameters, buffers, next.heap)?;
-            unsigned(&mut exports, index)?;
+        let reset = next.heap && !next.persistent;
+        if reset || !buffers.is_empty() {
+            let entry = memory::entry(imported.saturating_add(body), *parameters, buffers, next.heap, reset, next.memory64)?;
+            unsigned(&mut exports, imported.saturating_add(index))?;
             unsigned(&mut indices, offset.saturating_add(body))?;
             bytes(&mut code, &entry)?;
             index = index.saturating_add(1);
         } else {
-            unsigned(&mut exports, body)?;
+            unsigned(&mut exports, imported.saturating_add(body))?;
         }
     }
     section(&mut module, 3, index, indices)?;
     if next.memory {
-        if names.contains(&"memory") {
+        if next.memory64 && next.heap && !next.persistent {
+            return Err(String::from("error: Memory64 mappings require --wasm-persistent"));
+        }
+        if aliases.contains(&"memory") {
             return Err(String::from(
                 "error: Wasm function export `memory` conflicts with linear memory",
             ));
         }
-        memory::declare(&mut module, &mut exports, next.heap)?;
+        memory::declare(&mut module, &mut exports, next.heap, next.persistent, next.memory64)?;
     }
     section(
         &mut module,
@@ -338,6 +401,21 @@ fn emit(
         exports,
     )?;
     section(&mut module, 10, index, code)?;
+    if !next.statics.is_empty() {
+        let mut data = vec![0u8];
+        memory::address_constant(&mut data, memory::STATIC_BASE, next.memory64);
+        data.push(0x0b);
+        unsigned(&mut data, next.statics.len().saturating_mul(if next.memory64 { 8 } else { 4 }))?;
+        for (_, value) in &next.statics {
+            if next.memory64 {
+                data.extend_from_slice(&value.to_le_bytes());
+            } else {
+                let word = u32::try_from(*value).map_err(|_| String::from("static exceeds word size"))?;
+                data.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        section(&mut module, 11, 1, data)?;
+    }
     module.append(&mut bindings);
     let mut evidence = None;
     if let Some(name) = check {
@@ -399,6 +477,16 @@ fn check_bound(
             let source = functions.get(id)?.item();
             let (locals, parameters, width, members) = layouts.get(index)?;
             let (sizes, _) = locals.split_at_checked(*parameters)?;
+            if locals.len() > 512
+                || locals.iter().any(|&words| words > 64)
+                || *width > 64
+                || sizes.len() > 64
+                || members.len() > 128
+                || args.len() > 16
+                || source.get().generics.terms.len() > 64
+            {
+                return None;
+            }
             let mut coverage = wasm_output::Coverage::Body;
             if let Some(
                 Statement::Assign(2 | 3, Rvalue::Binary(_, _, Operand::Copy(0), Operand::Copy(1))),
@@ -515,10 +603,12 @@ fn scalar(ty: Ty) -> bool {
 }
 
 #[never_panics]
-fn wasm_type(ty: Ty, managed: bool) -> u8 {
+fn wasm_type(ty: Ty, managed: bool, memory64: bool) -> u8 {
     if managed && ty == Ty::NonNull {
         0x6d
-    } else if ty == Ty::Int(IntTy::U64) {
+    } else if ty == Ty::Int(IntTy::U64)
+        || memory64 && matches!(ty, Ty::Usize | Ty::Isize | Ty::RawPointer | Ty::NonNull)
+    {
         0x7e
     } else {
         0x7f
@@ -527,6 +617,8 @@ fn wasm_type(ty: Ty, managed: bool) -> u8 {
 
 #[derive(Drop)]
 struct Types<'a> {
+    memory64: bool,
+    managed: bool,
     terms: Vec<Term<'a>>,
     lang: &'a HashMap<ItemId, LangItem>,
     declarations: &'a HashMap<ItemId, &'a PackedDeclaration>,
@@ -534,10 +626,37 @@ struct Types<'a> {
 
 impl<'a> Types<'a> {
     #[never_panics]
+    fn method(&self, id: ItemId, trait_id: ItemId, index: u32) -> Option<ItemId> {
+        let mir::Declaration::Impl(implementation) = self.declarations.get(&id)?.get() else {
+            return None;
+        };
+        if implementation.trait_id != trait_id || implementation.generics.parameter_count != 0 {
+            return None;
+        }
+        for (i, method) in implementation.methods.enumerate() {
+            if i == index as usize && method.arguments.len() == 0 {
+                return Some(method.function);
+            }
+        }
+        None
+    }
+
+    #[never_panics]
     fn resolve(&self, ty: Ty) -> Ty {
         if let Ty::Term(index) = ty {
             if let Some(Term::Type(concrete)) = self.terms.get(index as usize) {
                 return *concrete;
+            }
+            if let Some(Term::MaybeUninit(inner)) = self.terms.get(index as usize) {
+                match *inner {
+                    Ty::Term(i) => {
+                        if let Some(Term::Type(word)) = self.terms.get(i as usize) && integer(*word) {
+                            return *word;
+                        }
+                    }
+                    word if integer(word) => return word,
+                    _ => {}
+                }
             }
         }
         ty
@@ -550,12 +669,13 @@ impl<'a> Types<'a> {
         };
         match self.terms.get(index as usize)? {
             Term::Type(ty) if scalar(*ty) => Some(Argument::Type(*ty)),
-            Term::Named(id, args) if managed && args.len() == 0 => Some(Argument::Named(*id)),
+            Term::Named(id, args) if args.len() == 0
+                && (managed || memory::record(self, Ty::Term(index)).is_some()) =>
+                Some(Argument::Named(*id)),
             Term::Const(value) => Some(Argument::Const(*value)),
             Term::Impl(id, args)
                 if args.len() == 0
-                    || managed
-                        && matches!(self.lang.get(id), Some(LangItem::DropForCopy | LangItem::DropForMut)) =>
+                    || matches!(self.lang.get(id), Some(LangItem::DropForCopy | LangItem::DropForMut)) =>
                 Some(Argument::Impl(*id)),
             _ => None,
         }
@@ -570,15 +690,23 @@ impl<'a> Types<'a> {
     }
 
     #[never_panics]
-    fn byte_array(&self, ty: Ty) -> Option<u32> {
+    fn array(&self, ty: Ty) -> Option<(u32, u32)> {
         let Ty::Term(index) = ty else {
             return None;
         };
-        match self.terms.get(index as usize)? {
-            Term::FixedArray(Ty::Int(IntTy::U8), n) if *n <= u32::MAX as u64 => Some(*n as u32),
-            Term::Array(element, count)
-                if matches!(self.terms.get(*element as usize), Some(Term::Type(Ty::Int(IntTy::U8)))) =>
-                self.number(*count),
+        let (element, n) = match self.terms.get(index as usize)? {
+            Term::FixedArray(element, n) if *n <= u32::MAX as u64 => (*element, *n as u32),
+            Term::Array(element, count) => {
+                let Term::Type(ty) = self.terms.get(*element as usize)? else {
+                    return None;
+                };
+                (*ty, self.number(*count)?)
+            }
+            _ => return None,
+        };
+        match element {
+            Ty::Int(IntTy::U8) => Some((n, 1)),
+            Ty::Int(IntTy::U32) if n <= u32::MAX / 4 => Some((n, 4)),
             _ => None,
         }
     }
@@ -632,6 +760,9 @@ impl<'a> Types<'a> {
         let Term::Named(id, args) = self.terms.get(index as usize)? else {
             return None;
         };
+        if *id == ItemId::root("{never}") {
+            return Some(Vec::new());
+        }
         if matches!(self.lang.get(id), Some(LangItem::Range)) {
             let index = args.clone().next()?;
             if args.len() == 1
@@ -677,6 +808,7 @@ fn merge(join: &mut Initialized, path: &Initialized) {
 
 #[derive(Drop)]
 struct Locals {
+    memory64: bool,
     indices: Vec<Option<(usize, usize)>>,
     types: Vec<Ty>,
     initialized: Initialized,
@@ -1023,6 +1155,8 @@ fn encode<'a>(
         terms.push(term);
     }
     let types = Types {
+        memory64: next.memory64,
+        managed,
         terms,
         lang,
         declarations,
@@ -1066,7 +1200,7 @@ fn encode<'a>(
         };
         for field in fields {
             for word in field {
-                parameters.push(wasm_type(word, managed));
+                parameters.push(wasm_type(word, managed, next.memory64));
             }
         }
         indices.push(Some((
@@ -1088,7 +1222,7 @@ fn encode<'a>(
     let mut returns = Vec::new();
     for field in results {
         for word in field {
-            returns.push(wasm_type(word, managed));
+            returns.push(wasm_type(word, managed, next.memory64));
         }
     }
     if inline.is_none() {
@@ -1106,7 +1240,7 @@ fn encode<'a>(
                 .saturating_add(variables.len());
             for field in fields {
                 for word in field {
-                    variables.push(wasm_type(word, managed));
+                    variables.push(wasm_type(word, managed, next.memory64));
                 }
             }
             indices.push(Some((
@@ -1129,7 +1263,7 @@ fn encode<'a>(
         let mut members = Vec::new();
         for statement in mir::AllStatements::new(function.body.clone()) {
             if let Statement::WithStorage(_, Ty::Term(root), _) = statement {
-                if types.byte_array(Ty::Term(root)) == Some(19) {
+                if matches!(types.array(Ty::Term(root)), Some((19, 1))) {
                     members.push((root, 0, FieldPart::Order, 19));
                     continue;
                 }
@@ -1197,11 +1331,15 @@ fn encode<'a>(
         .saturating_add(variables.len());
     let scratch = selector.saturating_add(1);
     let mut locals = Locals {
+        memory64: next.memory64,
         indices,
         types: local_types,
         initialized: Some(initialized),
     };
     variables.extend_from_slice(&[0x7f, 0x7e]);
+    if next.persistent {
+        variables.extend_from_slice(&[0x7f, 0x7f]);
+    }
     let mut out = Vec::new();
     let nested = inline.is_some();
     let mut inputs: &[ranges::Range] = &[];
@@ -1218,7 +1356,7 @@ fn encode<'a>(
     if exported {
         next.entries.push((parameters.len(), buffers));
     }
-    let word = if nested {
+    let word = if nested || next.memory64 {
         None
     } else {
         memory::word(
@@ -1294,7 +1432,7 @@ fn encode<'a>(
                     None => return Err(String::from("missing MIR destination")),
                 },
                 Frame::Storage(previous) => {
-                    memory::release(&mut out, storage, previous);
+                    memory::release(&mut out, storage, previous, next.memory64);
                     storage = previous;
                     continue;
                 }
@@ -1448,7 +1586,7 @@ fn encode<'a>(
                 next.memory = true;
                 memory::store(&mut out, &types, &locals, place, value)?;
             }
-            Statement::Bulk(local, BulkOp::CopyBytes, args) => {
+            Statement::Bulk(local, BulkOp::CopyBytes | BulkOp::CopyNonoverlapping, args) => {
                 next.memory = true;
                 for arg in args {
                     operand(&mut out, &locals, arg)?;
@@ -1489,6 +1627,18 @@ fn encode<'a>(
                 }
                 locals.assign(&mut out, local)?;
             }
+            Statement::Assign(local, Rvalue::VariantAt(place))
+                if gc::word_enum(&types, place.ty).is_some() => {
+                next.memory = true;
+                gc::enum_load(&mut out, &types, &locals, place, true)?;
+                locals.assign(&mut out, local)?;
+            }
+            Statement::Assign(local, Rvalue::Load(place))
+                if gc::word_enum(&types, place.ty).is_some() => {
+                next.memory = true;
+                gc::enum_load(&mut out, &types, &locals, place, false)?;
+                locals.assign(&mut out, local)?;
+            }
             Statement::Assign(local, Rvalue::Load(place)) => {
                 next.memory = true;
                 memory::load(&mut out, &types, &locals, place)?;
@@ -1499,13 +1649,51 @@ fn encode<'a>(
                 memory::address(&mut out, &types, &locals, place)?;
                 locals.assign(&mut out, local)?;
             }
+            Statement::Assign(local, Rvalue::StaticPointer(id)) if next.persistent => {
+                next.memory = true;
+                let address = memory::static_address(&types, &mut next.statics, id)?;
+                memory::address_constant(&mut out, address, next.memory64);
+                locals.assign(&mut out, local)?;
+            }
+            Statement::Assign(local, Rvalue::Intrinsic(
+                Intrinsic::ExposeProvenance | Intrinsic::WithExposedProvenance, mut args,
+            )) if next.persistent => {
+                let Some(address) = args.next() else {
+                    return Err(String::from("missing exposed address"));
+                };
+                operand(&mut out, &locals, address)?;
+                locals.assign(&mut out, local)?;
+            }
             Statement::Assign(local, Rvalue::Intrinsic(Intrinsic::MapPages, mut args)) => {
                 next.memory = true;
                 next.heap = true;
                 let Some(size) = args.next() else {
                     return Err(String::from("missing allocation size"));
                 };
-                memory::allocate(&mut out, &locals, size, selector)?;
+                if next.persistent {
+                    memory::map(&mut out, &locals, size, scratch.saturating_add(1))?;
+                } else {
+                    memory::allocate(&mut out, &locals, size, selector)?;
+                }
+                locals.assign(&mut out, local)?;
+            }
+            Statement::Assign(local, Rvalue::Intrinsic(Intrinsic::UnmapPages, mut args)) if next.persistent => {
+                next.memory = true;
+                next.heap = true;
+                let (Some(start), Some(size)) = (args.next(), args.next()) else {
+                    return Err(String::from("missing unmap operands"));
+                };
+                memory::unmap(&mut out, &locals, start, size)?;
+                constant(&mut out, 0);
+                locals.assign(&mut out, local)?;
+            }
+            Statement::Assign(local, Rvalue::Intrinsic(Intrinsic::RemapPages, _)) if next.persistent => {
+                memory::address_constant(&mut out, 0, next.memory64);
+                locals.assign(&mut out, local)?;
+            }
+            Statement::Assign(local, Rvalue::Binary(op, ty, left, right))
+                if next.memory64 && matches!(ty, Ty::Usize | Ty::Isize) => {
+                wide(&mut out, &locals, scratch, op, left, right, ty == Ty::Isize)?;
                 locals.assign(&mut out, local)?;
             }
             Statement::Assign(local, _) if calculation.is_some() => {
@@ -1616,7 +1804,8 @@ fn encode<'a>(
                 out.push(0x6c);
                 locals.assign(&mut out, local)?;
             }
-            Statement::Assign(local, Rvalue::Construct(ty, variant, fields)) if managed => {
+            Statement::Assign(local, Rvalue::Construct(ty, variant, fields))
+                if managed || gc::word_enum(&types, ty).is_some() => {
                 gc::construct(&mut out, &types, &locals, ty, variant, fields, structures)?;
                 locals.assign(&mut out, local)?;
             }
@@ -1634,6 +1823,30 @@ fn encode<'a>(
                     .ok_or_else(|| String::from("missing owner borrow"))?;
                 operand(&mut out, &locals, arg)?;
                 gc::cast_owner(&mut out, &types, ty, structures)?;
+                locals.assign(&mut out, local)?;
+            }
+            Statement::Call(local, FunctionRef::Function(id, terms), arguments)
+                if next.imports.iter().any(|&(other, _)| other == id) => {
+                let (index, (_, arity)) = next.imports.iter_mut().enumerate()
+                    .find(|(_, pair)| pair.0 == id)
+                    .ok_or_else(|| String::from("missing host binding"))?;
+                let count = arguments.len();
+                let result = locals.ty(Operand::Copy(local))?;
+                if terms.len() != 0 || !integer(result) || wasm_type(result, false, next.memory64) != 0x7f
+                    || arity.is_some() && *arity != Some(count)
+                {
+                    return Err(String::from("expected a fixed i32 host signature"));
+                }
+                *arity = Some(count);
+                for argument in arguments {
+                    let ty = locals.ty(argument)?;
+                    if !integer(ty) || wasm_type(ty, false, next.memory64) != 0x7f {
+                        return Err(String::from("expected an i32 host argument"));
+                    }
+                    operand(&mut out, &locals, argument)?;
+                }
+                out.push(0x10);
+                unsigned(&mut out, index)?;
                 locals.assign(&mut out, local)?;
             }
             Statement::Call(local, FunctionRef::Function(id, terms), arguments) => {
@@ -1683,7 +1896,8 @@ fn encode<'a>(
                     }
                     _ => {
                         out.push(0x10);
-                        unsigned(&mut out, next.include((id, specialization, managed)))?;
+                        let body = next.include((id, specialization, managed));
+                        unsigned(&mut out, next.imports.len().saturating_add(body))?;
                     }
                 }
                 locals.assign(&mut out, local)?;
@@ -1725,7 +1939,9 @@ fn encode<'a>(
                 walk.enter(yes, Frame::Then(no, locals.initialized.clone()));
             }
             Statement::Switch(value, arms, otherwise) => {
-                if !matches!(locals.ty(value)?, Ty::Int(IntTy::I32 | IntTy::U32 | IntTy::U8) | Ty::Isize | Ty::Usize | Ty::Bool)
+                let ty = locals.ty(value)?;
+                if wasm_type(ty, false, next.memory64) == 0x7e
+                    || !matches!(ty, Ty::Int(IntTy::I32 | IntTy::U32 | IntTy::U8) | Ty::Isize | Ty::Usize | Ty::Bool)
                 {
                     return Err(String::from("unsupported switch selector"));
                 }
@@ -1783,14 +1999,14 @@ fn encode<'a>(
                 let Some(distance) = depth.checked_sub(label) else {
                     return Err(String::from("missing Wasm branch label"));
                 };
-                memory::release(&mut out, storage, keep);
+                memory::release(&mut out, storage, keep, next.memory64);
                 out.push(0x0c);
                 unsigned(&mut out, distance)?;
                 locals.initialized = None;
             }
             Statement::Return(value) => {
                 operand(&mut out, &locals, value)?;
-                memory::release(&mut out, storage, 0);
+                memory::release(&mut out, storage, 0, next.memory64);
                 if nested {
                     out.push(0x0c);
                     unsigned(&mut out, depth)?;
@@ -1804,24 +2020,23 @@ fn encode<'a>(
                 out.push(0);
                 locals.initialized = None;
             }
-            Statement::Call(local, FunctionRef::Method(witness, trait_id, 0, terms), mut arguments)
-                if managed
-                    && matches!(lang.get(&trait_id), Some(LangItem::Drop))
-                    && terms.len() == 0
-                    && arguments.len() == 1 => {
+            Statement::Call(local, FunctionRef::Method(witness, trait_id, index, terms), arguments)
+                if terms.len() == 0 && (!managed || matches!(lang.get(&trait_id), Some(LangItem::Drop))) => {
                 let Some(Argument::Impl(id)) = types.argument(witness, managed) else {
-                    return Err(String::from("unsupported managed Drop witness"));
+                    return Err(String::from("unsupported trait witness"));
                 };
-                if matches!(lang.get(&id), Some(LangItem::DropForCopy | LangItem::DropForMut)) {
+                if matches!(lang.get(&trait_id), Some(LangItem::Drop))
+                    && matches!(lang.get(&id), Some(LangItem::DropForCopy | LangItem::DropForMut)) {
                     constant(&mut out, 0);
                 } else {
-                    let target = gc::destructor(&types, id, trait_id)?;
-                    let value = arguments
-                        .next()
-                        .ok_or_else(|| String::from("missing Drop receiver"))?;
-                    operand(&mut out, &locals, value)?;
+                    let target = types.method(id, trait_id, index)
+                        .ok_or_else(|| String::from("unsupported static trait method"))?;
+                    for value in arguments {
+                        operand(&mut out, &locals, value)?;
+                    }
                     out.push(0x10);
-                    unsigned(&mut out, next.include((target, Vec::new(), managed)))?;
+                    let body = next.include((target, Vec::new(), managed));
+                    unsigned(&mut out, next.imports.len().saturating_add(body))?;
                 }
                 locals.assign(&mut out, local)?;
             }
@@ -1951,7 +2166,7 @@ fn operand(out: &mut Vec<u8>, locals: &Locals, value: Operand) -> Result<(), Str
                 get(out, index)?;
             }
         }
-        Operand::Constant(Ty::Int(IntTy::U64), bits) => {
+        Operand::Constant(ty, bits) if wasm_type(ty, false, locals.memory64) == 0x7e => {
             out.push(0x42);
             signed_leb(out, i64::from_le_bytes(bits.to_le_bytes()));
         }
@@ -1982,21 +2197,46 @@ fn wide(
     op: BinaryOp,
     left: Operand,
     right: Operand,
+    signed: bool,
 ) -> Result<(), String> {
     operand(out, locals, left)?;
-    if matches!(op, BinaryOp::Shl(Mode::Strict)) {
+    if matches!(op, BinaryOp::Shl(Mode::Strict) | BinaryOp::Shr(Mode::Strict)) {
         let Operand::Constant(_, amount) = right else {
             return Err(String::from("unsupported variable shift"));
         };
         if amount >= 64 {
             out.push(0);
         } else {
-            out.extend_from_slice(&[0x42, amount as u8, 0x86]);
+            let shift = if matches!(op, BinaryOp::Shl(_)) { 0x86 } else if signed { 0x87 } else { 0x88 };
+            out.extend_from_slice(&[0x42, amount as u8, shift]);
         }
         return Ok(());
     }
     operand(out, locals, right)?;
     match op {
+        BinaryOp::Add(Mode::Strict) | BinaryOp::Sub(Mode::Strict) if signed => {
+            let add = matches!(op, BinaryOp::Add(_));
+            out.extend_from_slice(&[if add { 0x7c } else { 0x7d }, 0x22]);
+            unsigned(out, scratch)?;
+            operand(out, locals, left)?;
+            out.push(0x85);
+            if add {
+                get(out, scratch)?;
+            } else {
+                operand(out, locals, left)?;
+            }
+            operand(out, locals, right)?;
+            out.extend_from_slice(&[0x85, 0x83, 0x42, 0, 0x53]);
+            trap_if(out);
+            get(out, scratch)?;
+        }
+        BinaryOp::Sub(Mode::Strict) => {
+            out.push(0x54);
+            trap_if(out);
+            operand(out, locals, left)?;
+            operand(out, locals, right)?;
+            out.push(0x7d);
+        }
         BinaryOp::Add(Mode::Strict) => {
             out.extend_from_slice(&[0x7c, 0x22]);
             unsigned(out, scratch)?;
@@ -2005,7 +2245,7 @@ fn wide(
             trap_if(out);
             get(out, scratch)?;
         }
-        BinaryOp::Mul(Mode::Strict) => {
+        BinaryOp::Mul(Mode::Strict) if !signed => {
             out.extend_from_slice(&[0x7e, 0x21]);
             unsigned(out, scratch)?;
             operand(out, locals, right)?;
@@ -2019,11 +2259,36 @@ fn wide(
             out.push(0x0b);
             get(out, scratch)?;
         }
-        BinaryOp::Div(Mode::Strict) => out.push(0x80),
-        BinaryOp::Rem(Mode::Strict) => out.push(0x82),
+        BinaryOp::Div(Mode::Strict) => out.push(if signed { 0x7f } else { 0x80 }),
+        BinaryOp::Rem(Mode::Strict) if !signed => out.push(0x82),
+        BinaryOp::Add(Mode::Saturating) if !signed => {
+            out.extend_from_slice(&[0x7c, 0x22]);
+            unsigned(out, scratch)?;
+            out.extend_from_slice(&[0x42, 0x7f]);
+            get(out, scratch)?;
+            operand(out, locals, left)?;
+            out.extend_from_slice(&[0x5a, 0x1b]);
+        }
         BinaryOp::Add(Mode::Wrapping) => out.push(0x7c),
+        BinaryOp::Sub(Mode::Wrapping) => out.push(0x7d),
         BinaryOp::Mul(Mode::Wrapping) => out.push(0x7e),
-        BinaryOp::Gt => out.push(0x56),
+        BinaryOp::Min(Mode::Strict) | BinaryOp::Max(Mode::Strict) => {
+            operand(out, locals, left)?;
+            operand(out, locals, right)?;
+            let min = matches!(op, BinaryOp::Min(_));
+            out.push(if min { if signed { 0x53 } else { 0x54 } }
+                else if signed { 0x55 } else { 0x56 });
+            out.push(0x1b);
+        }
+        BinaryOp::Eq => out.push(0x51),
+        BinaryOp::Ne => out.push(0x52),
+        BinaryOp::Lt => out.push(if signed { 0x53 } else { 0x54 }),
+        BinaryOp::Gt => out.push(if signed { 0x55 } else { 0x56 }),
+        BinaryOp::Le => out.push(if signed { 0x57 } else { 0x58 }),
+        BinaryOp::Ge => out.push(if signed { 0x59 } else { 0x5a }),
+        BinaryOp::BitAnd => out.push(0x83),
+        BinaryOp::BitOr => out.push(0x84),
+        BinaryOp::BitXor => out.push(0x85),
         _ => return Err(format!("unsupported u64 operation {op:?}")),
     }
     Ok(())
@@ -2040,16 +2305,103 @@ fn expression(
     structures: &mut Vec<Vec<u8>>,
 ) -> Result<(), String> {
     match value {
+        Rvalue::Operand(Operand::Constant(Ty::Term(index), 0))
+            if matches!(types.terms.get(index as usize), Some(Term::MaybeUninit(_)))
+                && integer(types.resolve(Ty::Term(index))) =>
+            memory::address_constant(out, 0, wasm_type(types.resolve(Ty::Term(index)), false, types.memory64) == 0x7e),
         Rvalue::Operand(it) => operand(out, locals, it)?,
-        Rvalue::SizeOf(ty) => {
+        Rvalue::SizeOf(ty) | Rvalue::AlignOf(ty) => {
             let size = match types.resolve(ty) {
                 Ty::Int(IntTy::U8) | Ty::Bool => 1,
                 Ty::Int(IntTy::U16) => 2,
                 Ty::Int(IntTy::U64) => 8,
+                Ty::Usize | Ty::Isize | Ty::NonNull | Ty::RawPointer if types.memory64 => 8,
                 ty if integer(ty) => 4,
-                _ => return Err(format!("unsupported size of {ty:?}")),
+                _ => return Err(format!("unsupported scalar layout of {ty:?}")),
             };
-            constant(out, size);
+            memory::address_constant(out, size, types.memory64);
+        }
+        Rvalue::Intrinsic(Intrinsic::Wide(op, _), mut args) => {
+            let (Some(left), Some(right)) = (args.next(), args.next()) else {
+                return Err(String::from("missing wide operands"));
+            };
+            if !matches!(locals.ty(left)?, Ty::Int(IntTy::U32) | Ty::Usize) {
+                return Err(String::from("expected unsigned word operands"));
+            }
+            if types.memory64 && locals.ty(left)? == Ty::Usize {
+                if args.len() != 0 {
+                    return Err(String::from("unsupported 64-bit carry input"));
+                }
+                operand(out, locals, left)?;
+                operand(out, locals, right)?;
+                match op {
+                    mir::WideOp::OverflowingAdd | mir::WideOp::OverflowingSub => {
+                        let add = matches!(op, mir::WideOp::OverflowingAdd);
+                        out.extend_from_slice(&[if add { 0x7c } else { 0x7d }, 0x22]);
+                        unsigned(out, scratch)?;
+                        get(out, scratch)?;
+                        operand(out, locals, left)?;
+                        out.push(if add { 0x54 } else { 0x56 });
+                    }
+                    mir::WideOp::OverflowingMul => {
+                        out.extend_from_slice(&[0x7e, 0x22]);
+                        unsigned(out, scratch)?;
+                        operand(out, locals, right)?;
+                        out.extend_from_slice(&[0x50, 0x04, 0x7f, 0x41, 0, 0x05]);
+                        get(out, scratch)?;
+                        operand(out, locals, right)?;
+                        out.push(0x80);
+                        operand(out, locals, left)?;
+                        out.extend_from_slice(&[0x52, 0x0b]);
+                    }
+                    _ => return Err(String::from("unsupported 64-bit wide operation")),
+                }
+                return Ok(());
+            }
+            let (opcode, extra, count) = match op {
+                mir::WideOp::OverflowingAdd => (0x7c, 0x7c, 1),
+                mir::WideOp::OverflowingSub => (0x7d, 0x7d, 1),
+                mir::WideOp::OverflowingMul => (0x7e, 0x7c, 0),
+                mir::WideOp::WideningMul => (0x7e, 0x7c, 2),
+                _ => return Err(String::from("unsupported wide operation")),
+            };
+            if args.len() != count && (args.len() != 0 || count == 2) {
+                return Err(String::from("unexpected wide operands"));
+            }
+            operand(out, locals, left)?;
+            out.push(0xad);
+            operand(out, locals, right)?;
+            out.extend_from_slice(&[0xad, opcode]);
+            for arg in args {
+                operand(out, locals, arg)?;
+                out.extend_from_slice(&[0xad, extra]);
+            }
+            out.push(0x22);
+            unsigned(out, scratch)?;
+            out.push(0xa7);
+            get(out, scratch)?;
+            out.extend_from_slice(&[0x42, 32, 0x88, 0xa7]);
+            if !matches!(op, mir::WideOp::WideningMul) {
+                out.extend_from_slice(&[0x45, 0x45]);
+            }
+        }
+        Rvalue::Intrinsic(Intrinsic::Select(ty), mut args) if integer(types.resolve(ty)) => {
+            let (Some(condition), Some(yes), Some(no), None) =
+                (args.next(), args.next(), args.next(), args.next())
+            else {
+                return Err(String::from("expected three select operands"));
+            };
+            operand(out, locals, yes)?;
+            operand(out, locals, no)?;
+            operand(out, locals, condition)?;
+            out.push(0x1b);
+        }
+        Rvalue::Intrinsic(Intrinsic::Transmute(from, to), mut args)
+            if integer(types.resolve(from)) && integer(types.resolve(to)) => {
+            let Some(value) = args.next() else {
+                return Err(String::from("missing transmute operand"));
+            };
+            operand(out, locals, value)?;
         }
         Rvalue::Intrinsic(Intrinsic::Addr, mut args) => {
             let Some(pointer) = args.next() else {
@@ -2063,7 +2415,8 @@ fn expression(
             };
             operand(out, locals, address)?;
         }
-        Rvalue::VariantOf(Operand::Copy(local)) if managed => {
+        Rvalue::VariantOf(Operand::Copy(local))
+            if managed || gc::word_enum(types, locals.ty(Operand::Copy(local))?).is_some() => {
             let (start, _) = locals.read(local)?;
             get(out, start)?;
         }
@@ -2072,10 +2425,10 @@ fn expression(
                 operand(out, locals, field)?;
             }
         }
-        Rvalue::Extract(Operand::Copy(local), variant, field) if managed || variant == 0 => {
+        Rvalue::Extract(Operand::Copy(local), variant, field) => {
             let (mut start, end) = locals.read(local)?;
             let ty = locals.ty(Operand::Copy(local))?;
-            let fields = if managed {
+            let fields = if managed || gc::word_enum(types, ty).is_some() {
                 let Some(fields) = gc::payload(
                     out, types, locals, ty, variant, field, &mut start, structures,
                 )?
@@ -2083,6 +2436,8 @@ fn expression(
                     return Ok(());
                 };
                 fields
+            } else if variant != 0 {
+                return Err(String::from("unsupported record variant"));
             } else {
                 types
                     .fields(ty, false)
@@ -2106,8 +2461,29 @@ fn expression(
         Rvalue::Cast(from, to, it) => {
             operand(out, locals, it)?;
             match (from, to) {
+                (Ty::Usize, Ty::Int(IntTy::U64)) | (Ty::Int(IntTy::U64), Ty::Usize)
+                    if types.memory64 => {}
+                (Ty::Bool | Ty::Int(IntTy::U8 | IntTy::U16 | IntTy::U32), Ty::Usize | Ty::Isize)
+                    if types.memory64 => out.push(0xad),
+                (Ty::Usize, Ty::Int(IntTy::U8 | IntTy::U16 | IntTy::U32 | IntTy::I32) | Ty::Isize)
+                    if types.memory64 => {
+                    out.push(0x42);
+                    signed_leb(out, match to {
+                        Ty::Int(IntTy::U8) => 255,
+                        Ty::Int(IntTy::U16) => 65535,
+                        Ty::Int(IntTy::U32) => u32::MAX as i64,
+                        Ty::Int(IntTy::I32) => i32::MAX as i64,
+                        _ => i64::MAX,
+                    });
+                    out.push(0x56);
+                    trap_if(out);
+                    operand(out, locals, it)?;
+                    if to != Ty::Isize {
+                        out.push(0xa7);
+                    }
+                }
                 (
-                    Ty::Int(IntTy::U8 | IntTy::U16 | IntTy::U32) | Ty::Usize,
+                    Ty::Bool | Ty::Int(IntTy::U8 | IntTy::U16 | IntTy::U32) | Ty::Usize,
                     Ty::Usize | Ty::Int(IntTy::U32),
                 ) => {}
                 (Ty::Bool | Ty::Int(IntTy::U8 | IntTy::U32) | Ty::Usize, Ty::Int(IntTy::U64)) =>
@@ -2140,19 +2516,72 @@ fn expression(
             }
         }
         Rvalue::Binary(op, Ty::Int(IntTy::U64), left, right) => wide(
-            out, locals, scratch, op, left, right,
+            out, locals, scratch, op, left, right, false,
         )?,
+        Rvalue::Unary(op, ty, _)
+            if !matches!(op, UnaryOp::Not) && wasm_type(ty, false, types.memory64) == 0x7e =>
+            return Err(format!("unsupported 64-bit operation {op:?}")),
+        Rvalue::Unary(UnaryOp::Abs(Mode::Wrapping), Ty::Int(IntTy::I32) | Ty::Isize, it) => {
+            constant(out, 0);
+            operand(out, locals, it)?;
+            out.push(0x6b);
+            operand(out, locals, it)?;
+            operand(out, locals, it)?;
+            constant(out, 0);
+            out.extend_from_slice(&[0x48, 0x1b]);
+        }
         Rvalue::Unary(UnaryOp::Not, Ty::Bool, it) => {
             operand(out, locals, it)?;
             out.push(0x45);
         }
         Rvalue::Unary(UnaryOp::Not, ty, it) if integer(ty) => {
             operand(out, locals, it)?;
-            out.extend_from_slice(&[0x41, 0x7f, 0x73]);
+            if wasm_type(ty, false, types.memory64) == 0x7e {
+                out.extend_from_slice(&[0x42, 0x7f, 0x85]);
+            } else {
+                out.extend_from_slice(&[0x41, 0x7f, 0x73]);
+            }
         }
         Rvalue::Unary(UnaryOp::LeadingZeros, ty, it) if integer(ty) => {
             operand(out, locals, it)?;
             out.push(0x67);
+        }
+        Rvalue::Unary(UnaryOp::TrailingZeros, ty, it) if integer(ty) => {
+            operand(out, locals, it)?;
+            out.push(0x68);
+        }
+        Rvalue::Unary(UnaryOp::CountOnes, ty, it) if integer(ty) => {
+            operand(out, locals, it)?;
+            out.push(0x69);
+        }
+        Rvalue::Unary(op @ (UnaryOp::SwapBytes | UnaryOp::ReverseBits), ty, it) if integer(ty) => {
+            operand(out, locals, it)?;
+            constant(out, 8);
+            out.push(0x77);
+            constant(out, 0x00ff00ff);
+            out.push(0x71);
+            operand(out, locals, it)?;
+            constant(out, 8);
+            out.push(0x78);
+            constant(out, 0xff00ff00);
+            out.extend_from_slice(&[0x71, 0x72]);
+            if matches!(op, UnaryOp::ReverseBits) {
+                for (shift, mask) in [(4, 0x0f0f0f0f), (2, 0x33333333), (1, 0x55555555)] {
+                    out.extend_from_slice(&[0xad, 0x22]);
+                    unsigned(out, scratch)?;
+                    out.push(0xa7);
+                    constant(out, mask);
+                    out.push(0x71);
+                    constant(out, shift);
+                    out.push(0x74);
+                    get(out, scratch)?;
+                    out.push(0xa7);
+                    constant(out, shift);
+                    out.push(0x76);
+                    constant(out, mask);
+                    out.extend_from_slice(&[0x71, 0x72]);
+                }
+            }
         }
         Rvalue::Binary(
             op @ (BinaryOp::Shr(Mode::Strict) | BinaryOp::Shl(Mode::Strict)),
@@ -2177,6 +2606,18 @@ fn expression(
                 0x76
             });
         }
+        Rvalue::Binary(op @ (BinaryOp::Min(Mode::Strict) | BinaryOp::Max(Mode::Strict)), ty, left, right)
+            if integer(ty) => {
+            let signed = matches!(ty, Ty::Int(IntTy::I32) | Ty::Isize);
+            operand(out, locals, left)?;
+            operand(out, locals, right)?;
+            operand(out, locals, left)?;
+            operand(out, locals, right)?;
+            out.push(if matches!(op, BinaryOp::Min(_)) {
+                if signed { 0x48 } else { 0x49 }
+            } else if signed { 0x4a } else { 0x4b });
+            out.push(0x1b);
+        }
         Rvalue::Binary(op, ty, left, right)
             if integer(ty)
                 || matches!(ty, Ty::Bool)
@@ -2186,15 +2627,17 @@ fn expression(
             let extend = if signed { 0xac } else { 0xad };
             let checked =
                 matches!(op, BinaryOp::Add(Mode::Strict) | BinaryOp::Sub(Mode::Strict) | BinaryOp::Mul(Mode::Strict));
+            let saturating = integer(ty)
+                && matches!(op, BinaryOp::Add(Mode::Saturating) | BinaryOp::Sub(Mode::Saturating) | BinaryOp::Mul(Mode::Saturating));
             operand(out, locals, left)?;
-            if checked {
+            if checked || saturating {
                 out.push(extend);
             }
             operand(out, locals, right)?;
             let opcode = match op {
-                BinaryOp::Add(Mode::Strict) => 0x7c,
-                BinaryOp::Sub(Mode::Strict) => 0x7d,
-                BinaryOp::Mul(Mode::Strict) => 0x7e,
+                BinaryOp::Add(_) if checked || saturating => 0x7c,
+                BinaryOp::Sub(_) if checked || saturating => 0x7d,
+                BinaryOp::Mul(_) if checked || saturating => 0x7e,
                 BinaryOp::Add(Mode::Wrapping) => 0x6a,
                 BinaryOp::Sub(Mode::Wrapping) => 0x6b,
                 BinaryOp::Mul(Mode::Wrapping) => 0x6c,
@@ -2203,6 +2646,8 @@ fn expression(
                 BinaryOp::BitAnd => 0x71,
                 BinaryOp::BitOr => 0x72,
                 BinaryOp::BitXor => 0x73,
+                BinaryOp::RotateLeft => 0x77,
+                BinaryOp::RotateRight => 0x78,
                 BinaryOp::Eq => 0x46,
                 BinaryOp::Ne => 0x47,
                 BinaryOp::Lt => if signed { 0x48 } else { 0x49 },
@@ -2211,19 +2656,40 @@ fn expression(
                 BinaryOp::Ge => if signed { 0x4e } else { 0x4f },
                 _ => return Err(format!("unsupported operation {op:?}")),
             };
-            if checked {
-                out.extend_from_slice(&[extend, opcode, 0x22]);
+            if checked || saturating {
+                out.extend_from_slice(&[extend, opcode, if saturating { 0x21 } else { 0x22 }]);
                 unsigned(out, scratch)?;
-                out.extend_from_slice(&[0xa7, extend, 0x20]);
-                unsigned(out, scratch)?;
-                out.extend_from_slice(&[0x52, 0x04, 0x40, 0, 0x0b, 0x20]);
-                unsigned(out, scratch)?;
-                out.push(0xa7);
+                if saturating {
+                    if signed {
+                        constant(out, 0x80000000);
+                        constant(out, 0x7fffffff);
+                        get(out, scratch)?;
+                        out.extend_from_slice(&[0x42, 0, 0x53, 0x1b]);
+                    } else {
+                        constant(out, if matches!(op, BinaryOp::Sub(_)) { 0 } else { u32::MAX });
+                    }
+                    get(out, scratch)?;
+                    out.push(0xa7);
+                    get(out, scratch)?;
+                }
+                out.extend_from_slice(&[0xa7, extend]);
+                get(out, scratch)?;
+                out.push(0x52);
+                if saturating {
+                    out.push(0x1b);
+                } else {
+                    trap_if(out);
+                    get(out, scratch)?;
+                    out.push(0xa7);
+                }
             } else {
                 out.push(opcode);
             }
         }
         Rvalue::StaticPointer(_) => return Err(String::from("static memory access")),
+        Rvalue::FunctionPointer(_) => {
+            return Err(String::from("function pointers and indirect calls are unsupported"));
+        }
         _ => return Err(String::from("unsupported expression")),
     }
     Ok(())

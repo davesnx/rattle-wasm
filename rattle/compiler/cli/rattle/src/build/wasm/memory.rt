@@ -12,6 +12,66 @@ const GUARD: u32 = 64;
 const SLOT: u32 = 8;
 const HEAP_PAGE: u32 = (STACK_TOP + 2 * 32 * 1024 * 1024) / 65536;
 const MAX_PAGES: u32 = 8192;
+const PAGE_TABLE: u32 = STACK_TOP - 65536;
+pub(super) const STATIC_BASE: u32 = PAGE_TABLE + MAX_PAGES * 4;
+
+#[never_panics]
+fn word_cell(types: &Types<'_>, ty: Ty) -> Option<Ty> {
+    let Ty::Term(index) = ty else { return None };
+    let Term::Named(id, args) = types.terms.get(index as usize)? else { return None };
+    let element = args.clone().next()?;
+    let Term::Type(word) = types.terms.get(element as usize)? else { return None };
+    if matches!(types.lang.get(id), Some(super::LangItem::UnsafeCell))
+        && args.len() == 1 && integer(*word) {
+        return Some(*word);
+    }
+    None
+}
+
+#[never_panics]
+pub(super) fn static_address(
+    types: &Types<'_>,
+    statics: &mut Vec<(super::ItemId, u64)>,
+    id: super::ItemId,
+) -> Result<u32, String> {
+    let mut address = STATIC_BASE;
+    for &(other, _) in statics.iter() {
+        if other == id {
+            return Ok(address);
+        }
+        address = address.saturating_add(width(types, Ty::Usize));
+    }
+    if address >= STACK_TOP {
+        return Err(String::from("static storage exhausted"));
+    }
+    let Some(Declaration::Static(item)) = types.declarations.get(&id).map(|decl| decl.get()) else {
+        return Err(String::from("missing static declaration"));
+    };
+    let context = Types {
+        memory64: types.memory64,
+        managed: types.managed,
+        terms: item.terms.collect(),
+        lang: types.lang,
+        declarations: types.declarations,
+    };
+    if !matches!(record(&context, item.ty), Some(layout) if layout.size == 1 || (item.writable && layout.size <= width(types, Ty::Usize))) {
+        return Err(String::from("expected a writable word or byte static"));
+    }
+    let mut value = item.initial;
+    loop {
+        match value {
+            mir::Constant::Aggregate(_, 0, mut fields) if fields.len() == 1 => {
+                value = fields.next().ok_or_else(|| String::from("missing static field"))?;
+            }
+            mir::Constant::Scalar(Ty::Int(IntTy::U8 | IntTy::U32) | Ty::Usize, bits) => {
+                let word = u64::try_from(bits).map_err(|_| String::from("static exceeds word size"))?;
+                statics.push((id, word));
+                return Ok(address);
+            }
+            _ => return Err(String::from("unsupported static initializer")),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum WordAccess {
@@ -250,10 +310,42 @@ pub(super) struct Record {
 
 #[never_panics]
 pub(super) fn record(types: &Types<'_>, ty: Ty) -> Option<Record> {
+    layout(types, ty, true)
+}
+
+#[never_panics]
+pub(super) fn width(types: &Types<'_>, ty: Ty) -> u32 {
+    if matches!(ty, Ty::Bool | Ty::Int(IntTy::U8)) {
+        1
+    } else if super::wasm_type(ty, false, types.memory64) == 0x7e {
+        8
+    } else {
+        4
+    }
+}
+
+#[never_panics]
+fn layout(types: &Types<'_>, ty: Ty, nested: bool) -> Option<Record> {
+    let pointer = width(types, Ty::Usize);
+    if nested && let Some(payloads) = super::gc::word_enum(types, ty) {
+        let mut fields = Vec::new();
+        let mut size = 0u32;
+        for words in payloads {
+            let offset = size;
+            for &word in &words {
+                size = size.checked_add(width(types, word))?;
+            }
+            fields.push((offset, words));
+        }
+        return Some(Record { size, fields });
+    }
+    if let Some(word) = word_cell(types, ty) {
+        return Some(Record { size: width(types, word), fields: vec![(0, vec![word])] });
+    }
     if types.slice(ty).is_some() {
         return Some(Record {
-            size: 8,
-            fields: vec![(0, vec![Ty::NonNull]), (4, vec![Ty::Usize])],
+            size: pointer.saturating_mul(2),
+            fields: vec![(0, vec![Ty::NonNull]), (pointer, vec![Ty::Usize])],
         });
     }
     let Ty::Term(index) = ty else {
@@ -268,33 +360,67 @@ pub(super) fn record(types: &Types<'_>, ty: Ty) -> Option<Record> {
         }
         let slice = vec![Ty::NonNull, Ty::Usize];
         return Some(Record {
-            size: 16,
-            fields: vec![(0, slice.clone()), (8, slice)],
+            size: pointer.saturating_mul(4),
+            fields: vec![(0, slice.clone()), (pointer.saturating_mul(2), slice)],
         });
     }
     let Declaration::Type(mut definition) = types.declarations.get(id)?.get() else {
         return None;
     };
-    if args.len() != 0
-        || definition.generics.parameter_count != 0
+    if args.len() != definition.generics.parameter_count as usize
         || definition.variants.len() != 1
         || definition.repr.orders.len() > 1
-        || definition.repr.align > 4
+        || definition.repr.align > pointer as u64
         || definition.repr.tag.is_some()
     {
         return None;
     }
+    let mut terms = Vec::new();
+    for index in args.clone() {
+        terms.push(match types.terms.get(index as usize)? {
+            Term::Type(word) if integer(*word) => Term::Type(*word),
+            Term::Named(id, args) if args.len() == 0 => Term::Named(*id, mir::List::empty()),
+            Term::Impl(id, args) if args.len() == 0 => Term::Impl(*id, mir::List::empty()),
+            _ => return None,
+        });
+    }
+    for term in definition.generics.terms {
+        terms.push(term);
+    }
     let members = Types {
-        terms: definition.generics.terms.collect(),
+        memory64: types.memory64,
+        managed: types.managed,
+        terms,
         lang: types.lang,
         declarations: types.declarations,
     };
     let mut fields = Vec::new();
     for ty in definition.variants.next()? {
-        let words = if integer(ty) || ty == Ty::Bool {
+        let ty = members.resolve(ty);
+        let words = if integer(ty) || matches!(ty, Ty::Bool | Ty::NonNull | Ty::Int(IntTy::U8)) {
             vec![ty]
+        } else if let Some(word) = word_cell(&members, ty) {
+            vec![word]
         } else if members.slice(ty).is_some() {
             vec![Ty::NonNull, Ty::Usize]
+        } else if nested {
+            let mut words = Vec::new();
+            for (offset, field) in layout(&members, ty, false)?.fields {
+                let [word] = field.as_slice() else {
+                    return None;
+                };
+                if !(integer(*word) || *word == Ty::NonNull)
+                    || offset as usize != words.len().checked_mul(width(types, *word) as usize)?
+                    || matches!(words.first(), Some(first) if width(types, *first) != width(types, *word))
+                {
+                    return None;
+                }
+                words.push(*word);
+            }
+            if words.len() == 1 {
+                return None;
+            }
+            words
         } else {
             return None;
         };
@@ -318,12 +444,10 @@ pub(super) fn record(types: &Types<'_>, ty: Ty) -> Option<Record> {
         if *offset != u32::MAX {
             return None;
         }
-        let bytes = if words.first() == Some(&Ty::Bool) {
-            1
-        } else {
-            size = size.checked_add(3)? & !3;
-            if words.len() == 1 { 4 } else { 8 }
-        };
+        let stride = words.first().map_or(1, |word| width(types, *word));
+        let mask = stride.checked_sub(1)?;
+        size = size.checked_add(mask)? & !mask;
+        let bytes = u32::try_from(words.len()).ok()?.checked_mul(stride)?;
         *offset = size;
         size = size.checked_add(bytes)?;
     }
@@ -335,20 +459,28 @@ pub(super) fn declare(
     module: &mut Vec<u8>,
     exports: &mut Vec<u8>,
     heap: bool,
+    persistent: bool,
+    memory64: bool,
 ) -> Result<(), String> {
-    let mut limits = vec![1u8];
+    let mut limits = vec![if memory64 { 5u8 } else { 1u8 }];
     unsigned(&mut limits, STACK_TOP as usize / 65536 + 1)?;
     unsigned(&mut limits, MAX_PAGES as usize)?;
     section(module, 5, 1, limits)?;
-    let mut global = vec![0x7f, 1];
-    constant(&mut global, STACK_TOP);
+    let mut global = vec![if memory64 { 0x7e } else { 0x7f }, 1];
+    let top = if persistent { PAGE_TABLE } else { STACK_TOP };
+    if memory64 {
+        global.push(0x42);
+        super::signed_leb(&mut global, top as i64);
+    } else {
+        constant(&mut global, top);
+    }
     global.push(0x0b);
-    if heap {
+    if heap && !persistent {
         global.extend_from_slice(&[0x7f, 1]);
         constant(&mut global, HEAP_PAGE);
         global.push(0x0b);
     }
-    section(module, 6, if heap { 2 } else { 1 }, global)?;
+    section(module, 6, if heap && !persistent { 2 } else { 1 }, global)?;
     super::bytes(exports, b"memory")?;
     exports.extend_from_slice(&[2, 0]);
     Ok(())
@@ -360,33 +492,40 @@ pub(super) fn entry(
     parameters: usize,
     buffers: &[(usize, bool)],
     heap: bool,
+    reset: bool,
+    wide: bool,
 ) -> Result<Vec<u8>, String> {
     let mut code = vec![0u8];
     let out = &mut code;
-    if heap {
+    if reset {
         constant(out, HEAP_PAGE);
         out.extend_from_slice(&[0x24, 1]);
     }
+    let add = if wide { 0x7c } else { 0x6a };
+    let lt = if wide { 0x54 } else { 0x49 };
+    let gt = if wide { 0x56 } else { 0x4b };
+    let limit = if wide { [0x3f, 0, 0x42, 16, 0x86] } else { [0x3f, 0, 0x41, 16, 0x74] };
     for &(start, mutable) in buffers {
         let length = start.saturating_add(1);
         get(out, start)?;
-        constant(out, STACK_TOP);
-        out.push(0x49);
+        address_constant(out, STACK_TOP, wide);
+        out.push(lt);
         trap_if(out);
         get(out, start)?;
-        out.extend_from_slice(&[0x3f, 0, 0x41, 16, 0x74, 0x4b]);
+        out.extend_from_slice(&limit);
+        out.push(gt);
         trap_if(out);
         get(out, length)?;
-        out.extend_from_slice(&[0x3f, 0, 0x41, 16, 0x74]);
+        out.extend_from_slice(&limit);
         get(out, start)?;
-        out.extend_from_slice(&[0x6b, 0x4b]);
+        out.extend_from_slice(&[if wide { 0x7d } else { 0x6b }, gt]);
         trap_if(out);
         if heap {
             get(out, start)?;
             get(out, length)?;
-            out.push(0x6a);
-            constant(out, HEAP_PAGE * 65536);
-            out.push(0x4b);
+            out.push(add);
+            address_constant(out, HEAP_PAGE * 65536, wide);
+            out.push(gt);
             trap_if(out);
         }
         for &(other, unique) in buffers {
@@ -398,17 +537,19 @@ pub(super) fn entry(
             }
             let size = other.saturating_add(1);
             get(out, length)?;
+            if wide { out.extend_from_slice(&[0x50, 0x45]); }
             out.extend_from_slice(&[0x04, 0x40]);
             get(out, size)?;
+            if wide { out.extend_from_slice(&[0x50, 0x45]); }
             out.extend_from_slice(&[0x04, 0x40]);
             get(out, start)?;
             get(out, other)?;
             get(out, size)?;
-            out.extend_from_slice(&[0x6a, 0x49]);
+            out.extend_from_slice(&[add, lt]);
             get(out, other)?;
             get(out, start)?;
             get(out, length)?;
-            out.extend_from_slice(&[0x6a, 0x49, 0x71]);
+            out.extend_from_slice(&[add, lt, 0x71]);
             trap_if(out);
             out.extend_from_slice(&[0x0b, 0x0b]);
         }
@@ -420,6 +561,137 @@ pub(super) fn entry(
     unsigned(out, body)?;
     out.push(0x0b);
     Ok(code)
+}
+
+#[never_panics]
+fn extend_address(out: &mut Vec<u8>, wide: bool) {
+    if wide {
+        out.push(0xad);
+    }
+}
+
+#[never_panics]
+fn table_address(out: &mut Vec<u8>, page: usize, wide: bool) -> Result<(), String> {
+    get(out, page)?;
+    out.extend_from_slice(&[0x41, 2, 0x74]);
+    constant(out, PAGE_TABLE);
+    out.push(0x6a);
+    extend_address(out, wide);
+    Ok(())
+}
+
+#[never_panics]
+pub(super) fn map(out: &mut Vec<u8>, locals: &Locals, size: Operand, start: usize) -> Result<(), String> {
+    let end = start.saturating_add(1);
+    let wide = locals.memory64;
+    out.extend_from_slice(&[0x02, 0x7f, 0x41, 0]);
+    operand(out, locals, size)?;
+    out.extend_from_slice(&[if wide { 0x50 } else { 0x45 }, 0x0d, 0]);
+    operand(out, locals, size)?;
+    address_constant(out, (MAX_PAGES - HEAP_PAGE) * 65536, wide);
+    out.extend_from_slice(&[if wide { 0x56 } else { 0x4b }, 0x0d, 0]);
+    constant(out, HEAP_PAGE);
+    out.push(0x22);
+    unsigned(out, start)?;
+    out.push(0x21);
+    unsigned(out, end)?;
+    out.extend_from_slice(&[0x03, 0x40]);
+    table_address(out, end, wide)?;
+    out.extend_from_slice(&[0x28, 2, 0, 0x04, 0x40]);
+    get(out, end)?;
+    out.extend_from_slice(&[0x41, 1, 0x6a, 0x21]);
+    unsigned(out, start)?;
+    out.push(0x0b);
+    get(out, end)?;
+    out.extend_from_slice(&[0x41, 1, 0x6a, 0x22]);
+    unsigned(out, end)?;
+    get(out, start)?;
+    out.extend_from_slice(&[0x6b, 0x41, 16, 0x74]);
+    operand(out, locals, size)?;
+    if wide { out.push(0xa7); }
+    out.extend_from_slice(&[0x49, 0x04, 0x40]);
+    get(out, end)?;
+    constant(out, MAX_PAGES);
+    out.extend_from_slice(&[0x49, 0x0d, 1, 0x41, 0, 0x0c, 2, 0x0b, 0x0b]);
+    get(out, end)?;
+    extend_address(out, wide);
+    out.extend_from_slice(&[0x3f, 0, if wide { 0x56 } else { 0x4b }, 0x04, 0x40]);
+    get(out, end)?;
+    extend_address(out, wide);
+    if wide {
+        out.extend_from_slice(&[0x3f, 0, 0x7d, 0x40, 0, 0x42, 0x7f, 0x51]);
+    } else {
+        out.extend_from_slice(&[0x3f, 0, 0x6b, 0x40, 0, 0x41, 0x7f, 0x46]);
+    }
+    out.extend_from_slice(&[0x04, 0x40, 0x41, 0, 0x0c, 2, 0x0b, 0x0b, 0x1a]);
+    table_address(out, start, wide)?;
+    out.extend_from_slice(&[0x41, 0x7f]);
+    get(out, end)?;
+    get(out, start)?;
+    out.extend_from_slice(&[0x6b, 0x41, 2, 0x74]);
+    extend_address(out, wide);
+    out.extend_from_slice(&[0xfc, 11, 0]);
+    table_address(out, start, wide)?;
+    operand(out, locals, size)?;
+    if wide { out.push(0xa7); }
+    out.extend_from_slice(&[0x36, 2, 0]);
+    get(out, start)?;
+    out.extend_from_slice(&[0x41, 16, 0x74]);
+    extend_address(out, wide);
+    out.extend_from_slice(&[0x41, 0]);
+    get(out, end)?;
+    get(out, start)?;
+    out.extend_from_slice(&[0x6b, 0x41, 16, 0x74]);
+    extend_address(out, wide);
+    out.extend_from_slice(&[0xfc, 11, 0]);
+    get(out, start)?;
+    out.extend_from_slice(&[0x41, 16, 0x74, 0x0b]);
+    extend_address(out, wide);
+    Ok(())
+}
+
+#[never_panics]
+pub(super) fn unmap(out: &mut Vec<u8>, locals: &Locals, start: Operand, size: Operand) -> Result<(), String> {
+    let wide = locals.memory64;
+    operand(out, locals, start)?;
+    address_constant(out, 65535, wide);
+    if wide { out.extend_from_slice(&[0x83, 0x50, 0x45]); } else { out.push(0x71); }
+    trap_if(out);
+    operand(out, locals, start)?;
+    address_constant(out, HEAP_PAGE * 65536, wide);
+    out.push(if wide { 0x54 } else { 0x49 });
+    trap_if(out);
+    operand(out, locals, start)?;
+    address_constant(out, MAX_PAGES * 65536, wide);
+    out.push(if wide { 0x5a } else { 0x4f });
+    trap_if(out);
+    operand(out, locals, size)?;
+    out.push(if wide { 0x50 } else { 0x45 });
+    trap_if(out);
+    operand(out, locals, size)?;
+    address_constant(out, (MAX_PAGES - HEAP_PAGE) * 65536, wide);
+    out.push(if wide { 0x56 } else { 0x4b });
+    trap_if(out);
+    operand(out, locals, start)?;
+    address_constant(out, 14, wide);
+    out.extend_from_slice(&[if wide { 0x88 } else { 0x76 }, 0x28, 2]);
+    unsigned(out, PAGE_TABLE as usize)?;
+    extend_address(out, wide);
+    operand(out, locals, size)?;
+    out.push(if wide { 0x52 } else { 0x47 });
+    trap_if(out);
+    operand(out, locals, start)?;
+    address_constant(out, 14, wide);
+    out.push(if wide { 0x88 } else { 0x76 });
+    address_constant(out, PAGE_TABLE, wide);
+    out.extend_from_slice(&[if wide { 0x7c } else { 0x6a }, 0x41, 0]);
+    operand(out, locals, size)?;
+    if wide { out.push(0xa7); }
+    constant(out, 65535);
+    out.extend_from_slice(&[0x6a, 0x41, 16, 0x76, 0x41, 2, 0x74]);
+    extend_address(out, wide);
+    out.extend_from_slice(&[0xfc, 11, 0]);
+    Ok(())
 }
 
 #[never_panics]
@@ -456,6 +728,16 @@ pub(super) fn allocate(
 }
 
 #[never_panics]
+pub(super) fn address_constant(out: &mut Vec<u8>, value: u32, wide: bool) {
+    if wide {
+        out.push(0x42);
+        super::signed_leb(out, value as i64);
+    } else {
+        constant(out, value);
+    }
+}
+
+#[never_panics]
 pub(super) fn reserve(
     out: &mut Vec<u8>,
     types: &Types<'_>,
@@ -463,8 +745,8 @@ pub(super) fn reserve(
     previous: u32,
 ) -> Result<u32, String> {
     let ty = types.resolve(ty);
-    let bytes = if let Some(n) = types.byte_array(ty) {
-        n
+    let bytes = if let Some((n, stride)) = types.array(ty) {
+        n.saturating_mul(stride)
     } else if integer(ty)
         || matches!(ty, Ty::Int(IntTy::U8 | IntTy::U16 | IntTy::U64) | Ty::Bool | Ty::NonNull | Ty::RawPointer)
     {
@@ -482,21 +764,21 @@ pub(super) fn reserve(
         return Err(String::from("stack frame too large"));
     };
     out.extend_from_slice(&[0x23, 0]);
-    constant(out, GUARD.saturating_add(size));
-    out.push(0x49);
+    address_constant(out, GUARD.saturating_add(size), types.memory64);
+    out.push(if types.memory64 { 0x54 } else { 0x49 });
     trap_if(out);
     out.extend_from_slice(&[0x23, 0]);
-    constant(out, size);
-    out.extend_from_slice(&[0x6b, 0x24, 0, 0x23, 0]);
+    address_constant(out, size, types.memory64);
+    out.extend_from_slice(&[if types.memory64 { 0x7d } else { 0x6b }, 0x24, 0, 0x23, 0]);
     Ok(total)
 }
 
 #[never_panics]
-pub(super) fn release(out: &mut Vec<u8>, storage: u32, keep: u32) {
+pub(super) fn release(out: &mut Vec<u8>, storage: u32, keep: u32, wide: bool) {
     if storage > keep {
         out.extend_from_slice(&[0x23, 0]);
-        constant(out, storage.saturating_sub(keep));
-        out.extend_from_slice(&[0x6a, 0x24, 0]);
+        address_constant(out, storage.saturating_sub(keep), wide);
+        out.extend_from_slice(&[if wide { 0x7c } else { 0x6a }, 0x24, 0]);
     }
 }
 
@@ -510,8 +792,12 @@ pub(super) fn address(
     operand(out, locals, place.pointer)?;
     let mut ty = types.resolve(place.ty);
     let mut projections = place.projections;
+    if projections.len() != 0 && super::gc::word_enum(types, ty).is_some() {
+        return Err(String::from("unsupported address of enum payload"));
+    }
     while let Some(projection) = projections.next() {
         match projection {
+            Projection::Unaligned if integer(ty) => {}
             Projection::Field(0, field) => {
                 let Some(layout) = record(types, ty) else {
                     return Err(format!("unsupported record {ty:?}"));
@@ -519,40 +805,49 @@ pub(super) fn address(
                 let Some((offset, words)) = layout.fields.get(field as usize) else {
                     return Err(String::from("missing record field"));
                 };
+                if words.is_empty() && projections.len() == 0 {
+                    address_constant(out, *offset, types.memory64);
+                    out.push(if types.memory64 { 0x7c } else { 0x6a });
+                    return Ok(Ty::Unit);
+                }
                 let word = if words.len() == 1 {
                     0
                 } else if let Some(Projection::Field(0, index)) = projections.next() {
                     index
                 } else {
-                    return Err(String::from("expected a slice field"));
+                    return Err(String::from("expected a nested field"));
                 };
                 let Some(&member) = words.get(word as usize) else {
-                    return Err(String::from("missing slice field"));
+                    return Err(String::from("missing nested field"));
                 };
-                constant(out, offset.saturating_add(word.saturating_mul(4)));
-                out.push(0x6a);
+                address_constant(out, offset.saturating_add(word.saturating_mul(width(types, member))), types.memory64);
+                out.push(if types.memory64 { 0x7c } else { 0x6a });
                 ty = member;
             }
             Projection::Element(index) => {
-                let Some(n) = types.byte_array(ty) else {
+                let Some((n, stride)) = types.array(ty) else {
                     return Err(format!("unsupported array {ty:?}"));
                 };
                 operand(out, locals, index)?;
-                constant(out, n);
-                out.push(0x4f);
+                address_constant(out, n, types.memory64);
+                out.push(if types.memory64 { 0x5a } else { 0x4f });
                 trap_if(out);
                 operand(out, locals, index)?;
-                out.push(0x6a);
-                ty = Ty::Int(IntTy::U8);
+                if stride == 4 {
+                    address_constant(out, 2, types.memory64);
+                    out.push(if types.memory64 { 0x86 } else { 0x74 });
+                }
+                out.push(if types.memory64 { 0x7c } else { 0x6a });
+                ty = Ty::Int(if stride == 4 { IntTy::U32 } else { IntTy::U8 });
             }
             Projection::Further(index)
                 if matches!(ty, Ty::Int(IntTy::U8 | IntTy::U16 | IntTy::U32)) => {
                 operand(out, locals, index)?;
                 if ty != Ty::Int(IntTy::U8) {
-                    constant(out, if ty == Ty::Int(IntTy::U16) { 1 } else { 2 });
-                    out.push(0x74);
+                    address_constant(out, if ty == Ty::Int(IntTy::U16) { 1 } else { 2 }, types.memory64);
+                    out.push(if types.memory64 { 0x86 } else { 0x74 });
                 }
-                out.push(0x6a);
+                out.push(if types.memory64 { 0x7c } else { 0x6a });
             }
             _ => return Err(format!("unsupported memory projection {projection:?}")),
         }
@@ -571,7 +866,7 @@ pub(super) fn initialize(
     if place.projections.len() != 0 {
         return Err(String::from("unsupported aggregate projection"));
     }
-    let Some(n) = types.byte_array(place.ty) else {
+    let Some((n, stride)) = types.array(place.ty) else {
         return Err(String::from("unsupported aggregate value"));
     };
     match value {
@@ -579,26 +874,44 @@ pub(super) fn initialize(
             for (offset, field) in fields.enumerate() {
                 operand(out, locals, place.pointer)?;
                 operand(out, locals, field)?;
-                out.extend_from_slice(&[0x3a, 0]);
-                unsigned(out, offset)?;
+                out.extend_from_slice(&[if stride == 4 { 0x36 } else { 0x3a }, 0]);
+                unsigned(out, offset.saturating_mul(stride as usize))?;
             }
         }
         Rvalue::Intrinsic(Intrinsic::Repeat(_), mut args) => {
-            let Some(byte) = args.next() else {
-                return Err(String::from("missing repeated byte"));
+            let Some(element) = args.next() else {
+                return Err(String::from("missing repeated element"));
             };
+            if n == 0 {
+                return Ok(());
+            }
             operand(out, locals, place.pointer)?;
-            operand(out, locals, byte)?;
-            constant(out, n);
-            out.extend_from_slice(&[0xfc, 11, 0]);
+            operand(out, locals, element)?;
+            if stride == 1 {
+                address_constant(out, n, types.memory64);
+                out.extend_from_slice(&[0xfc, 11, 0]);
+            } else {
+                out.extend_from_slice(&[0x36, 0, 0]);
+                let mut filled = 1u32;
+                while filled < n {
+                    let count = filled.min(n.saturating_sub(filled));
+                    operand(out, locals, place.pointer)?;
+                    address_constant(out, filled.saturating_mul(stride), types.memory64);
+                    out.push(if types.memory64 { 0x7c } else { 0x6a });
+                    operand(out, locals, place.pointer)?;
+                    address_constant(out, count.saturating_mul(stride), types.memory64);
+                    out.extend_from_slice(&[0xfc, 10, 0, 0]);
+                    filled = filled.saturating_add(count);
+                }
+            }
         }
-        Rvalue::Load(from) if types.byte_array(from.ty) == Some(n) => {
+        Rvalue::Load(from) if matches!(types.array(from.ty), Some((m, s)) if m == n && s == stride) => {
             operand(out, locals, place.pointer)?;
             address(out, types, locals, from)?;
-            constant(out, n);
+            address_constant(out, n.saturating_mul(stride), types.memory64);
             out.extend_from_slice(&[0xfc, 10, 0, 0]);
         }
-        _ => return Err(String::from("unsupported byte array value")),
+        _ => return Err(String::from("unsupported array value")),
     }
     Ok(())
 }
@@ -614,7 +927,7 @@ fn aggregate_fields(types: &Types<'_>, place: &Place<'_>) -> Option<Vec<(u32, Ve
         return None;
     };
     let field = layout.fields.get(index as usize)?;
-    if field.1.len() == 2 && projections.len() == 0 {
+    if field.1.len() != 1 && projections.len() == 0 {
         return Some(vec![field.clone()]);
     }
     None
@@ -628,14 +941,13 @@ pub(super) fn load(
     place: Place<'_>,
 ) -> Result<(), String> {
     if let Some(fields) = aggregate_fields(types, &place) {
-        for (offset, words) in fields {
-            for (index, word) in words.iter().enumerate() {
+        for (mut offset, words) in fields {
+            for word in &words {
                 operand(out, locals, place.pointer)?;
-                out.extend_from_slice(&[if *word == Ty::Bool { 0x2d } else { 0x28 }, 0]);
-                unsigned(
-                    out,
-                    (offset as usize).saturating_add(index.saturating_mul(4)),
-                )?;
+                let stride = width(types, *word);
+                out.extend_from_slice(&[match stride { 1 => 0x2d, 8 => 0x29, _ => 0x28 }, 0]);
+                unsigned(out, offset as usize)?;
+                offset = offset.saturating_add(stride);
             }
         }
         return Ok(());
@@ -644,6 +956,7 @@ pub(super) fn load(
         Ty::Int(IntTy::U8) | Ty::Bool => 0x2d,
         Ty::Int(IntTy::U16) => 0x2f,
         Ty::Int(IntTy::U64) => 0x29,
+        Ty::NonNull | Ty::RawPointer | Ty::Usize | Ty::Isize if locals.memory64 => 0x29,
         Ty::NonNull | Ty::RawPointer => 0x28,
         ty if integer(ty) => 0x28,
         ty => return Err(format!("unsupported load {ty:?}")),
@@ -660,18 +973,20 @@ pub(super) fn store(
     place: Place<'_>,
     value: Operand,
 ) -> Result<(), String> {
+    if place.projections.len() != 0 && super::gc::word_enum(types, place.ty).is_some() {
+        return Err(String::from("unsupported store to enum payload"));
+    }
     if let (Some(fields), Operand::Copy(local)) = (aggregate_fields(types, &place), value) {
         let (mut slot, end) = locals.read(local)?;
-        for (offset, words) in fields {
-            for (index, word) in words.iter().enumerate() {
+        for (mut offset, words) in fields {
+            for word in &words {
                 operand(out, locals, place.pointer)?;
                 get(out, slot)?;
                 slot = slot.saturating_add(1);
-                out.extend_from_slice(&[if *word == Ty::Bool { 0x3a } else { 0x36 }, 0]);
-                unsigned(
-                    out,
-                    (offset as usize).saturating_add(index.saturating_mul(4)),
-                )?;
+                let stride = width(types, *word);
+                out.extend_from_slice(&[match stride { 1 => 0x3a, 8 => 0x37, _ => 0x36 }, 0]);
+                unsigned(out, offset as usize)?;
+                offset = offset.saturating_add(stride);
             }
         }
         if slot != end {
@@ -683,6 +998,7 @@ pub(super) fn store(
         Ty::Int(IntTy::U8) | Ty::Bool => 0x3a,
         Ty::Int(IntTy::U16) => 0x3b,
         Ty::Int(IntTy::U64) => 0x37,
+        Ty::NonNull | Ty::RawPointer | Ty::Usize | Ty::Isize if locals.memory64 => 0x37,
         Ty::NonNull | Ty::RawPointer => 0x36,
         ty if integer(ty) => 0x36,
         ty => return Err(format!("unsupported store {ty:?}")),

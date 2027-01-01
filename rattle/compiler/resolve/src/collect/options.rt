@@ -171,13 +171,20 @@ impl CrateSettings {
 pub enum BuildTarget {
     X64Linux,
     WasmJs,
+    Wasm64,
 }
 
 impl BuildTarget {
+    #[never_panics]
+    pub fn is_wasm(self) -> bool {
+        matches!(self, BuildTarget::WasmJs | BuildTarget::Wasm64)
+    }
+
     fn named(name: &str) -> Option<BuildTarget> {
         match name {
             "x86_64-linux" => Some(BuildTarget::X64Linux),
             "wasm-js" => Some(BuildTarget::WasmJs),
+            "wasm64" => Some(BuildTarget::Wasm64),
             _ => None,
         }
     }
@@ -186,12 +193,13 @@ impl BuildTarget {
         match self {
             BuildTarget::X64Linux => "x86_64-linux",
             BuildTarget::WasmJs => "wasm-js",
+            BuildTarget::Wasm64 => "wasm64",
         }
     }
 
     pub fn data_layout(self) -> DataLayout {
         match self {
-            BuildTarget::X64Linux => DataLayout::X86_64,
+            BuildTarget::X64Linux | BuildTarget::Wasm64 => DataLayout::X86_64,
             BuildTarget::WasmJs => DataLayout::Wasm32,
         }
     }
@@ -432,6 +440,12 @@ fn written_targets(attribute: Attribute<'_>) -> Outcome<Vec<BuildTarget>> {
             targets.push(target);
         }
     }
+    if targets.contains(&BuildTarget::X64Linux)
+        && targets.contains(&BuildTarget::WasmJs)
+        && !targets.contains(&BuildTarget::Wasm64)
+    {
+        targets.push(BuildTarget::Wasm64);
+    }
     targets.sort();
     Ok(targets)
 }
@@ -444,6 +458,7 @@ impl Encode for BuildTarget {
         match self {
             BuildTarget::X64Linux => 0u8.encode(out),
             BuildTarget::WasmJs => 1u8.encode(out),
+            BuildTarget::Wasm64 => 2u8.encode(out),
         }
     }
 
@@ -452,6 +467,7 @@ impl Encode for BuildTarget {
         match u8::decode(input)? {
             0 => Ok(BuildTarget::X64Linux),
             1 => Ok(BuildTarget::WasmJs),
+            2 => Ok(BuildTarget::Wasm64),
             _ => Err(input.error(DecodeErrorKind::InvalidValue)),
         }
     }

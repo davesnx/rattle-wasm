@@ -41,11 +41,13 @@ Such a library can't share a name with one that our logic uses, which [`bazel/BU
 
 A build proves a crate afresh after any edit. While you work on a large one, `bazel run //PACKAGE:NAME.dev` rechecks only what changed. It gives no verdict. Add `-- --only PREFIX` to check just some functions, and run `NAME.tests.dev` for its tests.
 
-A crate's root may list the targets it supports, as in `#![targets("x86_64-linux", "wasm-js")]`. Each dependency must support every listed target. In edition 2026, omitting the list selects `x86_64-linux`. An empty list selects no targets.
+A crate's root may list the targets it supports, as in `#![targets("x86_64-linux", "wasm-js")]`. Each dependency must support every listed target. In edition 2026, omitting the list selects `x86_64-linux`. An empty list selects no targets. Listing both `x86_64-linux` and `wasm-js` also selects `wasm64`, since the crate already allows pointers of either width.
 
 Only an explicit `#![targets("x86_64-linux")]` lets the whole crate assume a 64-bit `usize`. Otherwise a function's goals must allow a 32-bit `usize` unless the function itself [requires 64 bits](../compiler/proving/derivation/README.md).
 
-`rattle build --unproved --target wasm-js` builds an experimental WebAssembly module without a proof verdict. List source crates in dependency order and give `--wasm-export NAME` once per public function to export. Each name must identify exactly one public function at a crate root. The build needs no `main`. Every crate must declare `wasm-js`, including any `core` it uses. The standard `core` still targets Linux.
+`rattle build --unproved --target wasm-js` builds an experimental WebAssembly module without a proof verdict. List source crates in dependency order and give `--wasm-export NAME` once per public function to export. Each name must identify exactly one public function at a crate root. The build needs no `main`. Every crate must declare `wasm-js`, including any `core` it uses.
+
+For experimental Memory64, declare `wasm64`, or both `x86_64-linux` and `wasm-js`, in each crate and select `--target wasm64 --unproved`. Use `--wasm-persistent` for page allocation. Pass `usize`, `isize`, byte offsets and slice lengths as JavaScript `BigInt` values. `u32` and `i32` still take numbers. The 512 MiB limit remains in force. Check engine support before instantiation as in the [Memory64 test](../tests/unproved/wasm-memory64.test.mjs). This profile excludes `--wasm-check`. It refuses `match` on `usize` or `isize`, and byte swaps, bit reversal and bit counts on them.
 
 For the [zlib browser module](../examples/zlib/browser/build.mjs), run from `rattle/` with `--wasm-check codec` and export `compress_bound`, `decompress`, `compress_level` and `compress`. The compiler [checks the bytes against MIR](../logic/wasm-output/README.md) for every reachable body before writing the file. AnTT checks the proposed memory layouts against the compiler's quoted declarations, using `antt/lib` and `logic` in the current directory. Its cache is `<output>.layouts`. The build still requires `--unproved` for the codec source.
 
@@ -126,17 +128,40 @@ The optional `u32` argument can be a synchronous callback returning a number. Th
 
 For a UTF-8 transform, use `buffers.text("transform", inputString, outputCapacityInBytes, mode)`. The binding rejects unpaired surrogates, encodes the input as UTF-8 and decodes the returned prefix strictly, preserving a leading byte order mark. A negative result throws `RangeError`. Rattle receives byte slices. See the [mixed module test](../tests/unproved/wasm-gc-web.test.mjs).
 
+#### Host functions
+
+On `wasm-js` or `wasm64`, declare `unsafe extern "C" { pub safe fn log(x: u32) -> u32; }` at the crate root. Pass `--wasm-import log=env.trace` to link it and `--wasm-export run=compute` to rename a public entry. Repeat the flags for distinct functions. Each import must be reachable. Both targets accept `i32` and `u32` parameters and a single `i32` or `u32` result. Only `wasm-js` also accepts `isize` and `usize`. Imports and aliases exclude `--wasm-check` and `wasm-gc`. The closed interpreter does not run imports.
+
+Use [linkHost](../library/wasm-js/imports.mjs) with trusted compiler output. It checks the host's declared signature against the module's `rattle.import.v1` metadata before instantiation.
+
+```js
+const invoke = linkHost(module, {
+    env: { trace: { parameters: ["i32"], result: "i32", call: x => x + 1 } },
+});
+invoke("compute", 41);
+```
+
+Callbacks receive signed 32-bit numbers and must return a signed or unsigned 32-bit integer synchronously. They can log events but cannot access instance memory through the binding or re-enter the instance. The third argument to `linkHost` limits callbacks per invocation (default 1024). It does not limit execution time. A trap or uncaught exception discards the instance. Earlier host effects remain visible. Call `linkHost` again for a fresh instance.
+
 #### Linear memory ABI
 
 With either Wasm target, an export can take `&[u8]` or `&mut [u8]`. Pass two `i32` arguments for each slice: its byte offset in the exported `memory`, then its byte length. Check that both are unsigned 32-bit integers before calling from JavaScript. The call traps if the slice starts below 16 MiB, extends past the current memory, or overlaps another argument and either slice is mutable.
 
 Modules that use memory reserve the first 16 MiB for the stack, including a 64-byte guard. The host starts with 64 KiB above the stack. Grow `memory` as needed up to 512 MiB total and recreate JavaScript views after growth. Discard the instance after a trap, which can interrupt stack cleanup. See the [Adler-32 example](../examples/zlib/README.md#compute-adler-32-with-wasm-js).
 
-If a module uses `map_pages`, all host slices must end at or below 80 MiB. The module allocates from 80 MiB up to the 512 MiB limit. Each call from the host resets the allocation cursor, and each allocation clears the requested bytes. An allocation can grow memory, so read `memory.buffer` again after the call. See the [zlib codec](../examples/zlib/README.md#compress-and-decompress-with-wasm-js).
+If a module uses `map_pages`, all host slices must end at or below 80 MiB. The module allocates from 80 MiB up to the 512 MiB limit. By default, each call from the host resets the allocation cursor, and each allocation clears the requested bytes. An allocation can grow memory, so read `memory.buffer` again after the call. See the [zlib codec](../examples/zlib/README.md#compress-and-decompress-with-wasm-js).
 
-Functions can index slices of `u8`, `u16` and `u32` and fixed-size byte arrays. Internal calls support scalars including `bool`, `()`, `u8`, `u16` and `u64`, slices, simple structs of 32-bit integers, booleans and slices, and tuples of these values. The compiler specializes direct calls with known scalar type arguments, constants and implementations without parameters. Exported functions must be non-generic. For an `asm fn` with a portable Rattle body, Wasm uses that body.
+`--wasm-persistent` keeps mappings alive across calls to the same `wasm-js` instance. It excludes `--wasm-check` and `wasm-gc`. The module reserves the last 64 KiB below 16 MiB. The lower 32 KiB hold one allocation record per heap page. The upper 32 KiB hold writable word statics initialized once per instance. The stack grows down from the table and traps at the guard. Keep host buffers between 16 and 80 MiB. Leave the stack, table, statics and guest allocations under guest control.
 
-The 32-bit integer operations include addition, subtraction, multiplication, division, bitwise operations, shifts and comparisons. Checked arithmetic traps on overflow. A shift count outside 0–31 traps. A cast from `usize` or `u32` to `isize` or `i32` traps if the value exceeds `2147483647`. Division rounds toward zero and traps on a zero divisor or signed overflow. Control flow includes direct calls, `if`, short-circuit `&&` and `||`, integer `match`, `while`, `loop`, labeled blocks, `break`, `continue` and early `return`. The compiler rejects reachable code that needs runtime access to statics, external functions or other unsupported operations.
+`map_pages` selects the first contiguous run of free 64 KiB pages and clears the entire run. A zero size, insufficient contiguous space or failed growth returns null and leaves existing mappings intact. Pass the original address and exact byte count to `unmap_pages` once. An invalid free traps. Discard the instance after any trap. Adjacent free pages can satisfy a single larger request. `remap_pages` returns null and preserves the old mapping so the caller can allocate, copy and free. See the [page reuse test](../tests/unproved/wasm-pages.test.mjs).
+
+For `Vec<u32>` and `Box<u32>`, use `--wasm-persistent --library-crates core,global,alloc` with `core=library/core/src/lib.rt`, `global=library/wasm-js/heap.rt,core` and `alloc=library/alloc/src/wasm.rt,core,global`. The [collection test](../tests/unproved/wasm-alloc.test.mjs) keeps a vector between exports. Its raw addresses require a trusted caller. Pass only live addresses from the same instance and release each once.
+
+The Wasm allocator replaces the native thread-local heap with private, unshared memory. Each allocation takes at least one 64 KiB page. Alignments above 64 KiB fail. Resizing allocates before freeing, so both mappings must fit. For comparison, `global=library/wasm-js/bump.rt,core` retains every allocation until you discard the instance. Neither profile provides `std`.
+
+Functions can index slices of `u8`, `u16` and `u32` and fixed-size arrays of `u8` and `u32`. Internal calls support scalars including `bool`, `()`, `u8`, `u16` and `u64`, slices, simple structs of 32-bit integers, booleans and slices, and tuples of these values. The compiler also supports matching nested enums with 32-bit integer payloads. It specializes direct calls with known scalar type arguments, constants and implementations without parameters. Exported functions must be non-generic. For an `asm fn` with a portable Rattle body, Wasm uses that body.
+
+The 32-bit integer operations include addition, subtraction, multiplication, division, bitwise operations, shifts and comparisons. Checked arithmetic traps on overflow. A shift count outside 0–31 traps. A cast from `usize` or `u32` to `isize` or `i32` traps if the value exceeds `2147483647`. Division rounds toward zero and traps on a zero divisor or signed overflow. Control flow includes direct calls, `if`, short-circuit `&&` and `||`, integer `match`, `while`, `loop`, labeled blocks, `break`, `continue` and early `return`. The compiler rejects unbound foreign calls and unsupported static layouts.
 
 A constant or a static that calls the library, such as `AtomicUsize::new(0)` or `size_of`, needs `const_eval = True` in its crate's rule. So does a `thread_local!`.
 

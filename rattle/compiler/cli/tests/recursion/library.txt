@@ -1,3 +1,54 @@
+# A nested record calls layout once with nesting disabled.
+2 rattle::build::wasm::memory::layout
+
+# Inlined functions have no further inlining budget.
+2 rattle::build::wasm::encode
+
+# Shape construction starts at depth 64. Each enum can add a payload record.
+65 rattle::build::wasm::gc::shape
+129 rattle::build::wasm::gc::impl-Shape::build rattle::build::wasm::gc::impl-Shape::define
+129 rattle::build::wasm::gc::impl-Shape::flatten
+129 rattle::build::wasm::gc::transfer
+129 alloc::boxed::impl-Drop-for-Box-T-A::drop alloc::vec::impl-Drop-for-Vec-T-A::drop alloc::vec::impl-Vec-T-A-2::truncate rattle::build::wasm::gc::Shape::impl-Drop::drop
+
+# LEB readers spend one byte at a time. Validation limits nesting to 256 and signatures to 128.
+5 wasm::binary::block_index
+5 wasm::signed32
+10 wasm::signed64
+5 wasm::unsigned
+10 wasm::unsigned64
+258 wasm::validate::impl-Checker-m-b::expression wasm::validate::impl-Checker-m-b::nested
+129 wasm::validate::impl-Operands::pop_all
+129 wasm::validate::impl-Operands::push_all
+256 wasm::validate::outer_labels
+
+# derive_body allows 16 nested bodies. The last call refuses.
+17 wasm_output::branches wasm_output::continuation wasm_output::nested wasm_output::scoped wasm_output::segment wasm_output::selection wasm_output::step
+
+# The emitter's check_bound refuses a function with over 512 locals, 128 members, 64 terms, 64 parameters or 16 arguments, or a local over 64 words. One more call finds the end.
+17 wasm_output::arguments
+65 wasm_output::gets
+65 wasm_output::inputs
+129 wasm_output::member
+65 wasm_output::narrow
+65 wasm_output::places
+513 wasm_output::position
+65 wasm_output::prefix_size
+65 wasm_output::push_all
+129 wasm_output::record_size
+65 wasm_output::term
+513 wasm_output::total
+
+# aggregate refuses over 64 fields, and unpack starts with room for 64 statements.
+65 wasm_output::push_fields
+65 wasm_output::unpack
+
+# An index below 128 falls by one a scope, an offset below 128 grows by four, and the literal has 19 bytes.
+129 wasm_output::destination
+33 wasm_output::gather
+33 wasm_output::scatter
+20 wasm_output::literal_bytes
+
 # Each level spends a quarter of its credit, or halves the slice.
 220 core::slice::sort::stable::stable_sort
 156 core::slice::sort::unstable::quicksort
