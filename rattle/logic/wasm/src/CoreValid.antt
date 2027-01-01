@@ -17,7 +17,7 @@ from native.List use get_elem?, length
 from std.Bool use false, true
 from std.List use List, List-discrete, [], map, ◌++◌, ◌∷◌
 from std.Logic use ◌≢◌
-from std.Option use Option, some
+from std.Option use Option, none, some
 from std.Path use ap, refl, ◌≡◌
 
 pub data CoreExport (m : Module) : Export → Type 0 where
@@ -251,7 +251,7 @@ valid-from-core-exports m count-proof functions resolved bodies exported placed 
 
 abbrev pub duplicate-module : Module
 duplicate-module = record empty {
-  memory = some (record { minimum = 0; maximum = 1; wide = false });
+  memory = some (record { minimum = 0; maximum = 1; wide = false; source = none });
   exports =
       [ record { name = [ 102 ]; target = memory }, record { name = [ 102 ]; target = memory } ];
 }
@@ -264,9 +264,10 @@ duplicate-decoded =
     decoded
       (known
         (known start (byte omega) omega omega (
-          memory-content (
-            bounded-memory (byte omega) (terminal64 omega omega λ _. omega)
-              (terminal64 omega omega λ _. omega) omega omega)))
+          memory-content
+            (bounded-memory (byte omega) (terminal64 omega omega λ _. omega)
+              (terminal64 omega omega λ _. omega) omega omega)
+            refl))
         (byte omega) omega omega
         (export-content (
           vector (byte omega) (

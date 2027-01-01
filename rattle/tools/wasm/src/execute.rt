@@ -1876,6 +1876,7 @@ pub enum Fault {
     MemoryLimit,
     HostBounds,
     NoMemory,
+    UnresolvedImport,
     FrameLimit,
     OperandLimit,
     Budget,
@@ -1884,7 +1885,7 @@ pub enum Fault {
 }
 
 #[total]
-fn size_result(memory: Option<Limits>, pages: u64) -> Value
+fn size_result(memory: Option<Limits<'_>>, pages: u64) -> Value
     requires { (specs.wide-memory memory ≡ true) ⊎ (pages < 2 ^ 32) }
     ensures { specs.value-bits result ≡ pages }
 {
@@ -1895,7 +1896,7 @@ fn size_result(memory: Option<Limits>, pages: u64) -> Value
 }
 
 #[total]
-fn grow_result(memory: Option<Limits>, pages: u32) -> Value
+fn grow_result(memory: Option<Limits<'_>>, pages: u32) -> Value
     ensures {
         (specs.value-bits result ≡ cond (eqb pages 4294967295)
             (cond (specs.wide-memory memory) (2 ^ 64 - 1) (2 ^ 32 - 1)) pages)
@@ -2459,6 +2460,9 @@ impl<'a> Module<'a> {
             ]
         }
     {
+        if self.imports_memory() {
+            return Err(Fault::UnresolvedImport);
+        }
         let extra = memory::initialize_extra(self.memory, &self.extra, &self.data)?;
         let bytes = match self.memory {
             Some(limits) => memory::initialize(limits, &self.data, 0)?,

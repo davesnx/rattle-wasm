@@ -274,6 +274,71 @@ fn empty_sections_and_import_names() {
 }
 
 #[test]
+fn memory_imports() {
+    let single = bytes(b"\x02\x08\x01\x01m\x01x\x02\0\0");
+    let Ok(module) = Module::validate(&single) else {
+        panic!()
+    };
+    assert!(matches!(module.instantiate(), Err(wasm::Fault::UnresolvedImport)));
+    assert!(
+        matches!(Module::validate_closed(&single), Err(e) if e.kind == Kind::Unsupported && e.offset == 8)
+    );
+    let large = bytes(b"\x02\x09\x01\x01m\x01x\x02\0\xa8\x46");
+    let outside = bytes(
+        b"\x02\x08\x01\x01m\x01x\x02\0\0\x05\x03\x01\0\x01\x0b\x0a\x01\x02\x01\x41\x80\x80\x04\x0b\x01a",
+    );
+    for unresolved in [large, outside] {
+        let Ok(module) = Module::validate(&unresolved) else {
+            panic!()
+        };
+        assert!(matches!(module.instantiate(), Err(wasm::Fault::UnresolvedImport)));
+    }
+    let several = b"\x02\x10\x02\x01m\x01x\x02\0\0\x01m\x01y\x02\x01\x01\x02\x05\x03\x01\0\x01";
+    let mut exported = bytes(several);
+    exported.extend_from_slice(b"\x07\x05\x01\x01e\x02\x02");
+    assert!(Module::validate(&exported).is_ok());
+    let mut absent = bytes(several);
+    absent.extend_from_slice(b"\x07\x05\x01\x01e\x02\x03");
+    reject(&absent, Kind::Invalid, 37);
+    let mut repeated = single.clone();
+    repeated.extend_from_slice(b"\x07\x09\x02\x01e\x02\0\x01e\x02\0");
+    reject(&repeated, Kind::Invalid, 25);
+    reject(&bytes(b"\x02\x07\x01\x01m\x01x\x02\0"), Kind::Malformed, 17);
+    reject(
+        &bytes(b"\x02\x08\x01\x01m\x01x\x02\0\x80"),
+        Kind::Malformed,
+        17,
+    );
+    reject(
+        &bytes(b"\x01\x04\x01\x60\0\0\x02\x07\x01\x01m\x01x\0\0"),
+        Kind::Unsupported,
+        14,
+    );
+}
+
+#[test]
+fn unresolved_memory_providers() {
+    let provider = bytes(
+        b"\x01\x04\x01\x60\0\0\x02\x08\x01\x01m\x01x\x02\0\0\x03\x02\x01\0\x06\x06\x01\x7f\0\x41\x07\x0b\x07\x0d\x03\x01f\0\0\x01x\x02\0\x01g\x03\0\x0a\x04\x01\x02\0\x0b",
+    );
+    let Ok(provider) = Module::validate(&provider) else {
+        panic!()
+    };
+    let memory = bytes(b"\x02\x08\x01\x01p\x01x\x02\0\0");
+    let global = bytes(b"\x02\x08\x01\x01p\x01g\x03\x7f\0");
+    let function = bytes(b"\x01\x04\x01\x60\0\0\x02\x07\x01\x01p\x01f\0\0");
+    assert!(matches!(wasm::check_imports(&memory, "p", &provider), Err(e) if e.kind == Kind::Unsupported));
+    assert!(matches!(wasm::memory_bindings(&memory, &[("p", &provider)]), Err(e) if e.kind == Kind::Unsupported));
+    assert!(matches!(wasm::check_segment_bounds(&memory, "p", &provider, false), Err(e) if e.kind == Kind::Unsupported));
+    assert!(matches!(wasm::global_bindings(&global, "p", &provider), Err(e) if e.kind == Kind::Unsupported));
+    assert!(matches!(wasm::link_functions(&function, "p", &provider), Err(e) if e.kind == Kind::Unsupported));
+    let reference = bytes(
+        b"\x01\x05\x01\x60\0\x01\x7f\x02\x08\x01\x01p\x01g\x03\x7f\0\x03\x02\x01\0\x06\x08\x01\x6c\0\x23\0\xfb\x1c\x0b\x07\x07\x01\x03get\0\0\x0a\x08\x01\x06\0\x23\x01\xfb\x1e\x0b",
+    );
+    assert!(matches!(wasm::link_i31(&reference, "p", &provider), Err(e) if e.kind == Kind::Unsupported));
+}
+
+#[test]
 fn table_declarations() {
     let mut tables = bytes(b"\x04\x0f\x04\x70\0\x01\x6f\x01\x02\x02\x70\x04\x03\x6f\x05\x04\x05");
     tables.extend_from_slice(b"\x07\x09\x02\x01f\x01\0\x01x\x01\x03");

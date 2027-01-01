@@ -4256,7 +4256,7 @@ placed-extra : {idx : ℕ} {ls : List Limits} {rows : List (List ℕ)} {segments
       × ((i : ℕ) (l : Limits) (xs : List ℕ) → get_elem? ls i ≡ some l → get_elem? rows i ≡ some xs
           → (pages xs ≤ l.maximum) × (l.maximum < cond l.wide (2 ^ 64) (2 ^ 32)))
 placed-extra extra-none _ _ = (refl, λ _ _ h. absurd cc, λ _ _ _ h _. absurd cc)
-placed-extra (extra-one {l = l} {memory = mem} placed rest) data-ok safe =
+placed-extra (extra-one {l = l} {memory = mem} placed _ rest) data-ok safe =
     let (bs, same) = placed-memory placed data-ok (bytes-blank _) in
     let (len, good, bounds) = placed-extra rest data-ok (λ i. safe (suc i)) in
     let room : pages mem ≤ l.maximum = omega (same, length-blank (l.minimum * 65536), (safe 0 l refl).0) in
@@ -4328,7 +4328,7 @@ allocated-store {m = m} {st = st} v bounds (without-memory absent empty _ placed
     (bounds.0, tt, (λ _ hit. absurd (grind (absent, hit))),
       placed-tables {m = m} st placed v.element-bounds (initial-tables {m = m} st bounds),
       (rw empty refl, λ _ _ h. absurd cc, λ _ _ _ _ h. absurd cc))
-allocated-store {m = m} {st = st} v bounds (with-memory {l = l} hit placed extra tabs) =
+allocated-store {m = m} {st = st} v bounds (with-memory {l = l} hit _ placed extra tabs) =
     let (bs, same) = placed-memory placed bounds.1 (bytes-blank _) in
     (bounds.0, bs, (λ t h. rw (← some-injective _ _ (sym hit ∙ h))
       (omega (same, length-blank (l.minimum * 65536), (bounds.2 l hit).0))),

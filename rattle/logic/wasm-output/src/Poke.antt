@@ -88,7 +88,7 @@ poke-module = record {
   types = [ ternary, binary ];
   functions = [ 0, 1, 0 ];
   tables = [];
-  memory = some (record { minimum = 257; maximum = 8192; wide = false });
+  memory = some (record { minimum = 257; maximum = 8192; wide = false; source = none });
   extra = [];
   globals = [ record { mutable = true; scalar = i32; value = 16777216 } ];
   exports = [
@@ -379,11 +379,12 @@ poke-decodes =
                     item (index (byte omega))
                       (item (index (byte omega)) (item (index (byte omega)) done-items))))))
               (byte omega) omega omega
-              (memory-content (
-                bounded-memory (byte omega)
+              (memory-content
+                (bounded-memory (byte omega)
                   (continued64 omega omega omega (terminal64 omega omega λ last. absurd omega))
                   (continued64 omega omega omega (terminal64 omega omega λ last. absurd omega))
-                  omega omega)))
+                  omega omega)
+                refl))
             (byte omega) omega omega
             (global-content (
               vector (byte omega) (

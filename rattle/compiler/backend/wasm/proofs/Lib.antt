@@ -1129,8 +1129,8 @@ pub inspect_bound-returns {𝓁} : inspect_bound-returns-goal {𝓁}
 inspect_bound-returns known _ =
     let runtime = known.in-Ok.field-0 in
     let arith = known.arithmetic.ensures.value known.in_ok-arithmetic.is grind_qf in
-    (model-of runtime, grind_qf, grind_qf, (known.in_ok-wrapper.field-0, known.in_ok-body.field-0,
-        known.in_ok-inner.field-0, arith.0,
+    (model-of runtime, grind_qf, grind_qf, grind_qf, (known.in_ok-wrapper.field-0,
+        known.in_ok-body.field-0, known.in_ok-inner.field-0, arith.0,
         known.export-wrapper.ensures.value _ known.in_ok-wrapper.is, grind_qf, grind_qf, grind_qf,
         grind_qf, arith.1),
       elim known.after-match-buffers.branch [
@@ -1222,8 +1222,8 @@ pub check_bound-returns {𝓁} : check_bound-returns-goal {𝓁}
 check_bound-returns known accepted program entry callee =
     let cert = known.inspect_bound.ensures.value accepted in
     let measure =
-      from-entry program known.args.root cert.0 (known.args.inner, grind_qf, grind_qf) cert.3 in
-    (cert.0, cert.1, cert.2, measure,
+      from-entry program known.args.root cert.0 (known.args.inner, grind_qf, grind_qf) cert.4 in
+    (cert.0, cert.1, cert.2, cert.3, measure,
       λ ids present.
-        let ports = rw present at cert.4 in
+        let ports = rw present at cert.5 in
         sequences program known.args.root cert.0 ids measure ports.0 ports.3)

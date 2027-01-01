@@ -36,7 +36,7 @@ ghost { from RattleDenotation.Program use Program };
 ghost { from RattleLanguage.Syntax use assign, binary, int, mul, skip, strict, u64, usize, ◌⨾◌ };
 ghost { from RattleWasm.Binary use Unsigned };
 ghost { from RattleWasm.Machine use Callee };
-ghost { from RattleWasm.Module use Decodes, Valid, Module as Model };
+ghost { from RattleWasm.Module use Closed, Decodes, Valid, Module as Model };
 ghost { from RattleWasmOutput.Allocate use work as zeros_body };
 ghost { from RattleWasmOutput.Branch use SliceCopy, copy-body as copy_body };
 ghost { from RattleWasmOutput.Branch use BinaryLeaf, operation, operation-code as operation_code, operation-type as operation_type };
@@ -1785,8 +1785,8 @@ fn selection<'a, 'b, 'c>(
             _ => None,
         };
         let more = branches(
-            module, locals, results, table, item, scopes, debt, room, selector, target, arms, otherwise,
-            start, after, calls,
+            module, locals, results, table, item, scopes, debt, room, selector, target, arms,
+            otherwise, start, after, calls,
         )?;
         let (left, tail) = after_selection(table, item, locals.len(), target, body, after)?;
         return Some((Some(left), tail, more));
@@ -4718,7 +4718,7 @@ fn decoder(module: &Module<'_>, ids: Buffers<'_>) -> Option<()>
 
 fn inspect_bound(bytes: &[u8], buffers: Option<Buffers<'_>>) -> Option<()>
     ensures {
-        result ≡ Some tt → (m : Model) × Decodes bytes.now m × Valid m × Certificate m
+        result ≡ Some tt → (m : Model) × Decodes bytes.now m × Valid m × Closed m × Certificate m
             × elim buffers [
                 | Some ids ↦ specs.Ports m ids
                     × Length m ids.narrow (function_of ids.length.now)
@@ -4728,7 +4728,7 @@ fn inspect_bound(bytes: &[u8], buffers: Option<Buffers<'_>>) -> Option<()>
               ]
     }
 {
-    let Ok(module) = Module::validate(bytes) else {
+    let Ok(module) = Module::validate_closed(bytes) else {
         return None;
     };
     let wrapper = module.export("compress_bound")?;
@@ -4856,7 +4856,7 @@ where
         result ≡ Some tt → (program : Program)
         → program.functions root ≡ some (function_of entry.now)
         → program.functions inner ≡ some (function_of callee.now)
-        → (m : Model) × Decodes bytes.now m × Valid m × Refines program root m
+        → (m : Model) × Decodes bytes.now m × Valid m × Closed m × Refines program root m
             × ((ids : Buffers) → buffers ≡ Some ids → specs.Sequences program root m ids)
     }
 {
