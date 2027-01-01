@@ -5,7 +5,7 @@
 | Part | What it does |
 | --- | --- |
 | [Backend](rattle/compiler/cli/rattle/src/build/wasm.rt) | `rattle build --unproved --target wasm-js` compiles the functions you export and the code they call into a `.wasm` file. |
-| [Optimizing backend](rattle/compiler/backend/codegen/wasm/src/lib.rt) | `rattle build --unproved -O3 --whole-program --wasm-export NAME` takes the crates of a native build through the same optimizers, and then writes SIMD Wasm. It can [build the proved zlib codec](rattle/examples/zlib/README.md#build-the-proved-codec-for-speed). |
+| [Optimizing backend](rattle/compiler/backend/codegen/wasm/src/lib.rt) | `rattle build --unproved -O3 --whole-program --wasm-export NAME` takes the crates of a native build through the same optimizers, and then writes SIMD Wasm. It can [build the proved zlib codec](rattle/examples/zlib/README.md#build-the-proved-codec-for-speed), which is on average [faster than four other Wasm codecs on whole files](rattle/examples/zlib/wasm/benchmark/README.md), though not always on small ones. |
 | [Runner](rattle/tools/wasm/README.md#what-is-proved) | `rattle_wasm` validates the module and calls an export by name. We proved how the interpreter handles results, traps and step limits against a [model of Wasm](rattle/logic/wasm/src/Lib.antt) in [AnTT](antt/README.md), Rattle's proof assistant. |
 | [Output checker](rattle/logic/wasm-output/src/Lib.antt) | For supported examples, it proves that when Rattle's intermediate representation (MIR) returns a value, the named export can return the same value in that model. |
 

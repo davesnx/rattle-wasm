@@ -95,7 +95,7 @@ node --input-type=module -e '
 '
 ```
 
-This prints `73728 223`. It is the `faster` variant with all its levels, so it writes the same streams as the native build of that variant. `decompress(from, length, to, room)` returns the content's length, `-1` if that needs more room, or `-2` if the stream is invalid. The build takes about a minute of processor time.
+This prints `73728 223`. It is the `faster` variant with all its levels, so it writes the same streams as the native build of that variant. On whole files it is on average faster than the WebAssembly builds of libdeflate, zlib-rs, zlib and miniz_oxide, in four engines. [The benchmark](wasm/benchmark/README.md) has the numbers, and the cases where it is slower. `decompress(from, length, to, room)` returns the content's length, `-1` if that needs more room, or `-2` if the stream is invalid. The build takes about a minute of processor time.
 
 **What is proved.** The theorem covers the codec's source. It doesn't cover the exports, which trust the host's addresses, or the step from optimized code to Wasm. [A test](../../tests/unproved/wasm-o3.test.mjs) checks the module in both directions against zlib.
 
