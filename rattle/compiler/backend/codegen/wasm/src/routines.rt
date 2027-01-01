@@ -23,10 +23,14 @@ const GLOBAL_SET: u8 = 0x24;
 const MEMORY_SIZE: u8 = 0x3f;
 const MEMORY_GROW: u8 = 0x40;
 /// These are of `i32`.
+const LESS_SIGNED: u8 = 0x48;
 const LESS: u8 = 0x49;
 const GREATER: u8 = 0x4b;
 const ADD: u8 = 0x6a;
 const SUBTRACT: u8 = 0x6b;
+const MULTIPLY: u8 = 0x6c;
+const AND: u8 = 0x71;
+const XOR: u8 = 0x73;
 const SHIFT: u8 = 0x74;
 const SHIFT_RIGHT: u8 = 0x76;
 const WRAP: u8 = 0xa7;
@@ -49,6 +53,9 @@ pub struct Routine {
 const FIRST_PAGE: i32 = (HEAP_START >> 16) as i32;
 
 const PAGES_END: i32 = (HEAP_END >> 16) as i32;
+
+/// How many pages a segment of the heap has.
+const SEGMENT: u8 = 32;
 
 const HEAP_ROOM: i64 = (HEAP_END - HEAP_START as u64) as i64;
 
@@ -95,25 +102,30 @@ pub fn body(routine: Runtime) -> Routine {
 ///
 /// `end` goes up by a page at a time, and `start` moves behind each page that is in use. Then the memory grows to
 /// `end`, and the pages of the run that were ever in use become zeros.
+///
+/// A run of the size of a heap's segment starts at a multiple of that, since the heap releases any other.
 fn map_pages() -> Vec<u8> {
-    let (size, count, start, end) = (0, 1, 2, 3);
-    let mut out = vec![1, 3, I32];
+    let (size, count, start, end, past) = (0, 1, 2, 3, 4);
+    let mut out = vec![1, 4, I32];
     out.extend_from_slice(&[BLOCK, NO_RESULT]);
     out.extend_from_slice(&[GET, size, 0x42, 1, 0x7d]);
     i64_const(&mut out, HEAP_ROOM);
     out.extend_from_slice(&[0x5a, BRANCH_IF, 0]);
     out.extend_from_slice(&[GET, size]);
     page_count(&mut out);
-    out.extend_from_slice(&[SET, count]);
+    out.extend_from_slice(&[TEE, count, 0x41, SEGMENT, 0x46]);
+    out.extend_from_slice(&[0x41, SEGMENT - 1, MULTIPLY, SET, past]);
     i32_const(&mut out, FIRST_PAGE);
     out.extend_from_slice(&[TEE, start, SET, end]);
     out.extend_from_slice(&[LOOP, NO_RESULT, GET, end]);
     i32_const(&mut out, PAGES_END);
     out.extend_from_slice(&[0x4f, BRANCH_IF, 1]);
     out.extend_from_slice(&[GET, end, 0x2d, 0, 0]);
-    out.extend_from_slice(&[IF, NO_RESULT, GET, end, 0x41, 1, ADD, SET, start, END]);
+    out.extend_from_slice(&[IF, NO_RESULT, GET, end, 0x41, 1, ADD, GET, past, ADD]);
+    out.extend_from_slice(&[GET, past, 0x41, 0x7f, XOR, AND, SET, start, END]);
     out.extend_from_slice(&[GET, end, 0x41, 1, ADD, TEE, end]);
-    out.extend_from_slice(&[GET, start, SUBTRACT, GET, count, LESS, BRANCH_IF, 0, END]);
+    out.extend_from_slice(&[GET, start, SUBTRACT, GET, count, LESS_SIGNED]);
+    out.extend_from_slice(&[BRANCH_IF, 0, END]);
     out.extend_from_slice(&[GET, end, MEMORY_SIZE, 0, GREATER, IF, NO_RESULT]);
     out.extend_from_slice(&[GET, end, MEMORY_SIZE, 0, SUBTRACT, MEMORY_GROW, 0]);
     out.extend_from_slice(&[0x41, 0x7f, 0x46, BRANCH_IF, 1, END]);

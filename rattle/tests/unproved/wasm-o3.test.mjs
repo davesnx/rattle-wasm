@@ -76,7 +76,6 @@ test("the proved codec works in both directions with zlib", t => {
     const words = Buffer.from(Array.from({ length: 30000 }, (_, i) => ["the ", "quick ", "brown ", "fox "][(i * i) % 7 % 4]).join(""));
     const noise = Buffer.alloc(70000);
     for (let i = 0, x = 1; i < noise.length; i++) noise[i] = (x = Math.imul(x, 48271) >>> 0) >>> 24;
-    exports.memory.grow((48 << 20) >> 16);
     for (const input of [Buffer.alloc(0), Buffer.from("a"), Buffer.alloc(100000), words, noise, Buffer.concat([words, noise])]) {
         const room = exports.compress_bound(input.length), from = HOST, to = HOST + (8 << 20), back = HOST + (16 << 20);
         for (let level = 0; level <= 10; level++) {
@@ -99,6 +98,7 @@ test("the proved codec works in both directions with zlib", t => {
         assert.equal(exports.decompress(to, stream.length, back, input.length), -2);
         assert.equal(exports.decompress(to, 1, back, input.length), -2);
     }
+    assert.ok(exports.memory.buffer.byteLength <= 92 << 20);
 });
 
 test("what has no Wasm is refused by name", t => {
