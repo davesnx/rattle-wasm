@@ -9,12 +9,13 @@ ghost { from Rattle.mid.specs.Shape use Shaped };
 use crate::body::{Emitter, Fill, Home, LOWEST, line};
 use crate::bytes::{MISC, half_of, i32_const, i64_const, unsigned};
 use crate::link::CALL_WORDS;
+use crate::routines::{FUSED_DOUBLE, FUSED_SINGLE};
 use base::ItemId;
 use ids::{Atomic, FnId, Label, Run};
 use machine::{Float, FloatUn, Scale, Size, Width};
 use mid::{
-    Addr, Base, BinOp, Cond, DivOp, FloatCond, FloatOp, Func, Index, Inst, Operand, Reg, Test,
-    ThreeOp, UnOp,
+    Addr, Base, BinOp, BlockOp, Both, Cond, DivOp, FloatCond, FloatOp, Func, Index, Inst, Operand,
+    Reg, Test, ThreeOp, UnOp,
 };
 use mid_func::regs::{self, Regs};
 use mid_pairs::insts::{Output, output_of};
@@ -218,7 +219,26 @@ impl<'a> Emitter<'a> {
             }
             Inst::Three { op, dst, a, b, c } => self.three(op, dst, a, b, c),
             Inst::Bulk { .. } => self.refuse("a copy that wasn't spelled"),
-            Inst::Block { .. } => self.refuse("a fused multiplication"),
+            Inst::Block {
+                op,
+                high,
+                dst,
+                a,
+                b,
+                c,
+            } => {
+                let of = |it: Both| if high { it.high } else { it.low };
+                let words = [of(a), of(b), of(c)];
+                match op {
+                    BlockOp::FusedDoubles => self.fused(Float::F64, words, false),
+                    BlockOp::FusedSingles => {
+                        self.fused(Float::F32, words, false);
+                        self.fused(Float::F32, words, true);
+                        self.out.extend_from_slice(&[0x42, 32, 0x86, 0x84]);
+                    }
+                }
+                self.set(dst);
+            }
         }
     }
 
@@ -462,9 +482,34 @@ impl<'a> Emitter<'a> {
                 self.out.push(0x72);
                 self.set_half(dst);
             }
-            ThreeOp::Fma { .. } => self.refuse("a fused multiplication"),
+            ThreeOp::Fma { f } => {
+                self.word(a);
+                self.word(b);
+                self.word(c);
+                self.call_fused(f);
+                self.set(dst);
+            }
             ThreeOp::Divide { rest } => self.divide_long(rest, dst, a, b, c),
         }
+    }
+
+    /// Pushes a fused product and sum of the words, or with `above` of their upper halves.
+    fn fused(&mut self, f: Float, words: [Reg; 3], above: bool) {
+        for reg in words {
+            self.word(Operand::Reg { reg });
+            if above {
+                self.out.extend_from_slice(&[0x42, 32, 0x88]);
+            }
+        }
+        self.call_fused(f);
+    }
+
+    fn call_fused(&mut self, f: Float) {
+        self.out.push(0x10);
+        self.hole(Fill::Call(Symbol::Runtime(match f {
+            Float::F32 => FUSED_SINGLE,
+            Float::F64 => FUSED_DOUBLE,
+        })));
     }
 
     /// Pushes `lhs - lhs / rhs * rhs`. WebAssembly's own remainder doesn't trap where the quotient overflows.

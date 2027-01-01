@@ -109,7 +109,7 @@ test("what has no Wasm is refused by name", t => {
         assert.match(result.stderr, message);
         assert.throws(() => readFileSync(output), { code: "ENOENT" });
     };
-    refused(["fused"], /`app::fused` has no code \(a fused multiplication\)/);
+    refused(["opened"], /`app::made` has no code \(lowering declines it: Generic\)/);
     refused(["threads"], /the program starts a thread/);
     refused(["missing"], /`missing` has no body/);
     refused(["run", "run"], /duplicate Wasm export or empty alias `run`/);

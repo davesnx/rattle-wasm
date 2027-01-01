@@ -62,7 +62,8 @@ Add `-O3` to optimize an unproved Wasm build. It simplifies control flow, inline
 - **Memory**: It is exported as `memory`. The host's own buffers go from 16 MiB up to 80 MiB. The stack and statics are below that, and the heap is above it, and can grow until the memory has 4 GiB.
 - **System calls**: Each that the program can make is an import from `linux`, such as `linux.write` for `println!`. It takes six `BigInt`s and returns one, as [the test](../tests/unproved/wasm-o3.test.mjs) does. A module sees no arguments and no environment variables.
 - **Panics**: A panic traps. If it has a message, the first two `u32`s of the memory are then its address and its size. Discard the instance after any trap.
-- **What it refuses**: The error names the function. Threads, `mul_add`, `%` on floats, and `std`'s `exp`, `ln`, `sin` and others that use `mul_add` have no lowering yet, nor do generic functions called on a `dyn`.
+- **Floats**: Results are the same as natively, except for the bits of a NaN. WebAssembly has no instruction for `mul_add`, so each call of it runs a routine of the module, and `exp`, `ln`, `sin` and others that use it are about ten times slower than natively.
+- **What it refuses**: The error names the function. Threads have no lowering yet, nor do generic functions called on a `dyn`.
 
 With `--incremental` or `--watch`, the compiler reuses unchanged crates and writes a complete Wasm module on each successful build. It resolves the requested exports again and follows their calls after each edit. A failed build removes the previous module. Fix the source and rebuild in the same session. Start a new session to change the target, export list, features or limits. Wasm builds reject prebuilt `.rti` inputs.
 

@@ -1,0 +1,351 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The arithmetic of floats that WebAssembly has no instruction for. The routines take and give a float's bits.
+
+use crate::bytes::{I64, i64_const};
+
+const F64: u8 = 0x7c;
+const BLOCK: u8 = 0x02;
+const LOOP: u8 = 0x03;
+const IF: u8 = 0x04;
+const ELSE: u8 = 0x05;
+const END: u8 = 0x0b;
+const BRANCH: u8 = 0x0c;
+const BRANCH_IF: u8 = 0x0d;
+const RETURN: u8 = 0x0f;
+const SELECT: u8 = 0x1b;
+const GET: u8 = 0x20;
+const SET: u8 = 0x21;
+const NO_RESULT: u8 = 0x40;
+
+/// A constant below 64 is the next byte.
+const NUMBER: u8 = 0x42;
+
+/// These are of `i64`, and those that compare give an `i32`.
+const IS_ZERO: u8 = 0x50;
+const EQUAL: u8 = 0x51;
+const DIFFER: u8 = 0x52;
+const LESS: u8 = 0x53;
+const LESS_UNSIGNED: u8 = 0x54;
+const GREATER_UNSIGNED: u8 = 0x56;
+const NOT_LESS: u8 = 0x59;
+const NOT_LESS_UNSIGNED: u8 = 0x5a;
+const LEADING_ZEROS: u8 = 0x79;
+const ADD: u8 = 0x7c;
+const SUBTRACT: u8 = 0x7d;
+const MULTIPLY: u8 = 0x7e;
+const REST: u8 = 0x82;
+const AND: u8 = 0x83;
+const OR: u8 = 0x84;
+const XOR: u8 = 0x85;
+const SHIFT: u8 = 0x86;
+const SHIFT_RIGHT: u8 = 0x88;
+
+/// These are of `i32`.
+const SAME: u8 = 0x46;
+const BOTH: u8 = 0x71;
+const EITHER: u8 = 0x72;
+const WRAP: u8 = 0xa7;
+const EXTEND: u8 = 0xad;
+
+/// These are of `f64`.
+const BELOW: u8 = 0x63;
+const ABOVE: u8 = 0x64;
+const PLUS: u8 = 0xa0;
+const MINUS: u8 = 0xa1;
+const TIMES: u8 = 0xa2;
+const TO_BITS: u8 = 0xbd;
+const FROM_BITS: u8 = 0xbf;
+
+/// Turn the bits of an `f32` into an `f64`, and back.
+const WIDEN: [u8; 3] = [WRAP, 0xbe, 0xbb];
+const NARROW: [u8; 3] = [0xb6, 0xbc, EXTEND];
+
+/// How many bits a fraction has.
+const FRACTION: u8 = 52;
+
+const ONE: i64 = 1 << 52;
+
+const SPECIAL: i64 = 2047;
+
+const INFINITY: i64 = 2047 << 52;
+
+/// `a * b + c` of `f32`s, with one rounding.
+///
+/// The product of two `f32`s is an `f64`. If the sum isn't, its lowest bit is set to 1, so that the last step
+/// rounds as if it saw the exact sum.
+pub fn fused_single() -> Vec<u8> {
+    let (a, b, c, product, sum, back, rest, zero, bits) = (0, 1, 2, 3, 4, 5, 6, 7, 8);
+    let mut out = vec![2, 5, F64, 1, I64];
+    out.extend_from_slice(&[GET, a]);
+    out.extend_from_slice(&WIDEN);
+    out.extend_from_slice(&[GET, b]);
+    out.extend_from_slice(&WIDEN);
+    out.extend_from_slice(&[TIMES, SET, product, GET, c]);
+    out.extend_from_slice(&WIDEN);
+    let c = back;
+    out.extend_from_slice(&[SET, c, GET, product, GET, c, PLUS, SET, sum]);
+    out.extend_from_slice(&[GET, product, GET, sum, GET, sum, GET, product, MINUS]);
+    out.extend_from_slice(&[MINUS, MINUS, GET, c, GET, sum, GET, product, MINUS, MINUS]);
+    out.extend_from_slice(&[PLUS, SET, rest, GET, sum, TO_BITS, SET, bits]);
+    out.extend_from_slice(&[
+        GET, rest, GET, zero, BELOW, GET, rest, GET, zero, ABOVE, EITHER,
+    ]);
+    out.extend_from_slice(&[GET, bits, NUMBER, 1, AND, IS_ZERO, BOTH, IF, NO_RESULT]);
+    out.extend_from_slice(&[
+        GET, bits, NUMBER, 1, NUMBER, 0x7f, GET, rest, GET, zero, ABOVE,
+    ]);
+    out.extend_from_slice(&[
+        GET, sum, GET, zero, ABOVE, SAME, SELECT, ADD, SET, bits, END,
+    ]);
+    out.extend_from_slice(&[GET, bits, FROM_BITS]);
+    out.extend_from_slice(&NARROW);
+    out.push(END);
+    out
+}
+
+/// `a * b + c` of `f64`s, with one rounding.
+///
+/// WebAssembly's own steps are right where a number is 0 or isn't finite. Otherwise the product and `c` become
+/// numbers of 128 bits from 2^124 up to 2^126, times powers of two. The one with the lower power is shifted to
+/// the other's, and its lowest bit then says whether a 1 was shifted out.
+pub fn fused_double() -> Vec<u8> {
+    let (a, b, c, of_a, of_b, power) = (0, 1, 2, 3, 4, 5);
+    let (high, low, sign) = (6, 7, 8);
+    let (other_high, other_low, other_sign) = (9, 10, 11);
+    let (by, spare) = (12, 13);
+    let mut out = vec![1, 11, I64];
+    for (it, exponent) in [(a, of_a), (b, of_b), (c, power)] {
+        take_exponent(&mut out, it, exponent);
+    }
+    out.extend_from_slice(&[0x41, 0]);
+    for (it, exponent) in [(a, of_a), (b, of_b)] {
+        out.extend_from_slice(&[GET, it, NUMBER, 1, SHIFT, IS_ZERO, EITHER, GET, exponent]);
+        i64_const(&mut out, SPECIAL);
+        out.extend_from_slice(&[EQUAL, EITHER]);
+    }
+    out.extend_from_slice(&[IF, NO_RESULT, GET, a, FROM_BITS, GET, b, FROM_BITS, TIMES]);
+    out.extend_from_slice(&[GET, c, FROM_BITS, PLUS, TO_BITS, RETURN, END]);
+    out.extend_from_slice(&[GET, power]);
+    i64_const(&mut out, SPECIAL);
+    out.extend_from_slice(&[
+        EQUAL, IF, NO_RESULT, GET, c, FROM_BITS, GET, a, FROM_BITS, PLUS,
+    ]);
+    out.extend_from_slice(&[TO_BITS, RETURN, END]);
+    out.extend_from_slice(&[GET, c, NUMBER, 1, SHIFT, IS_ZERO, IF, NO_RESULT]);
+    out.extend_from_slice(&[
+        GET, a, FROM_BITS, GET, b, FROM_BITS, TIMES, TO_BITS, RETURN, END,
+    ]);
+
+    out.extend_from_slice(&[GET, a, GET, b, XOR, NUMBER, 63, SHIFT_RIGHT, SET, sign]);
+    out.extend_from_slice(&[GET, c, NUMBER, 63, SHIFT_RIGHT, SET, other_sign]);
+    for (it, exponent) in [(a, of_a), (b, of_b), (c, power)] {
+        normalize(&mut out, it, exponent);
+    }
+    multiply(&mut out, a, b, high, low);
+    out.extend_from_slice(&[GET, c, NUMBER, 9, SHIFT, SET, other_high]);
+
+    out.extend_from_slice(&[GET, of_a, GET, of_b, ADD, SET, of_a]);
+    out.extend_from_slice(&[GET, of_a, GET, power, SUBTRACT]);
+    i64_const(&mut out, 1022);
+    out.extend_from_slice(&[SUBTRACT, SET, by, GET, by, NUMBER, 0, LESS, IF, NO_RESULT]);
+    for (one, two) in [(high, other_high), (low, other_low), (sign, other_sign)] {
+        out.extend_from_slice(&[GET, one, GET, two, SET, one, SET, two]);
+    }
+    out.extend_from_slice(&[NUMBER, 0, GET, by, SUBTRACT, SET, by, GET, power]);
+    i64_const(&mut out, 1148);
+    out.extend_from_slice(&[SUBTRACT, SET, power, ELSE, GET, of_a]);
+    i64_const(&mut out, 2170);
+    out.extend_from_slice(&[SUBTRACT, SET, power, END]);
+    shift_out(&mut out, other_high, other_low, by, spare);
+
+    out.extend_from_slice(&[GET, sign, GET, other_sign, DIFFER, IF, NO_RESULT]);
+    negate(&mut out, other_high, other_low);
+    out.extend_from_slice(&[END, GET, low, GET, other_low, ADD, SET, low]);
+    out.extend_from_slice(&[GET, high, GET, other_high, ADD]);
+    out.extend_from_slice(&[
+        GET,
+        low,
+        GET,
+        other_low,
+        LESS_UNSIGNED,
+        EXTEND,
+        ADD,
+        SET,
+        high,
+    ]);
+    out.extend_from_slice(&[GET, high, NUMBER, 0, LESS, IF, NO_RESULT]);
+    negate(&mut out, high, low);
+    out.extend_from_slice(&[GET, sign, NUMBER, 1, XOR, SET, sign, END]);
+    out.extend_from_slice(&[GET, high, GET, low, OR, IS_ZERO, IF, NO_RESULT]);
+    out.extend_from_slice(&[NUMBER, 0, RETURN, END]);
+
+    out.extend_from_slice(&[GET, high, IS_ZERO, IF, NO_RESULT, GET, low, SET, high]);
+    out.extend_from_slice(&[NUMBER, 0, SET, low, GET, power]);
+    i64_const(&mut out, 64);
+    out.extend_from_slice(&[SUBTRACT, SET, power, END, GET, high, LEADING_ZEROS, SET, by]);
+    out.extend_from_slice(&[GET, high, GET, by, SHIFT, GET, low, NUMBER, 1, SHIFT_RIGHT]);
+    out.extend_from_slice(&[GET, by, NUMBER, 63, XOR, SHIFT_RIGHT, OR, SET, high]);
+    out.extend_from_slice(&[GET, low, GET, by, SHIFT, SET, low, GET, power]);
+    i64_const(&mut out, 1150);
+    out.extend_from_slice(&[ADD, GET, by, SUBTRACT, SET, power]);
+
+    out.extend_from_slice(&[GET, power]);
+    i64_const(&mut out, SPECIAL);
+    out.extend_from_slice(&[NOT_LESS, IF, NO_RESULT]);
+    i64_const(&mut out, INFINITY);
+    out.extend_from_slice(&[GET, sign, NUMBER, 63, SHIFT, OR, RETURN, END]);
+    out.extend_from_slice(&[GET, power, NUMBER, 1, LESS, IF, NO_RESULT]);
+    out.extend_from_slice(&[NUMBER, 1, GET, power, SUBTRACT, SET, by]);
+    shift_out(&mut out, high, low, by, spare);
+    out.extend_from_slice(&[NUMBER, 1, SET, power, END]);
+
+    out.extend_from_slice(&[GET, power, NUMBER, 1, SUBTRACT, NUMBER, FRACTION, SHIFT]);
+    out.extend_from_slice(&[GET, high, NUMBER, 11, SHIFT_RIGHT, ADD, GET, high]);
+    i64_const(&mut out, 2047);
+    out.extend_from_slice(&[AND, GET, low, NUMBER, 0, DIFFER, EXTEND, OR]);
+    out.extend_from_slice(&[GET, high, NUMBER, 11, SHIFT_RIGHT, NUMBER, 1, AND, ADD]);
+    i64_const(&mut out, 1024);
+    out.extend_from_slice(&[GREATER_UNSIGNED, EXTEND, ADD]);
+    out.extend_from_slice(&[GET, sign, NUMBER, 63, SHIFT, OR, END]);
+    out
+}
+
+/// What is left of `x` after a division by `y`. They are `f32`s if `is_wide` is 0, and so is the result.
+///
+/// It divides `x`'s digits by `y`'s, 11 bits at a time. Each step is exact.
+pub fn remainder() -> Vec<u8> {
+    let (x, y, is_wide, of_x, of_y, sign, by) = (0, 1, 2, 3, 4, 5, 6);
+    let mut out = vec![1, 4, I64, GET, is_wide, IS_ZERO, IF, NO_RESULT];
+    for it in [x, y] {
+        out.extend_from_slice(&[GET, it]);
+        out.extend_from_slice(&WIDEN);
+        out.extend_from_slice(&[TO_BITS, SET, it]);
+    }
+    out.extend_from_slice(&[END, BLOCK, I64, GET, x]);
+    i64_const(&mut out, i64::MIN);
+    out.extend_from_slice(&[AND, SET, sign]);
+    for it in [x, y] {
+        out.extend_from_slice(&[GET, it]);
+        i64_const(&mut out, i64::MAX);
+        out.extend_from_slice(&[AND, SET, it]);
+    }
+    out.extend_from_slice(&[GET, y, IS_ZERO, GET, x]);
+    i64_const(&mut out, INFINITY);
+    out.extend_from_slice(&[NOT_LESS_UNSIGNED, EITHER, GET, y]);
+    i64_const(&mut out, INFINITY);
+    out.extend_from_slice(&[GREATER_UNSIGNED, EITHER, IF, NO_RESULT]);
+    i64_const(&mut out, INFINITY | 1 << 51);
+    out.extend_from_slice(&[BRANCH, 1, END, GET, x, GET, y, LESS_UNSIGNED, IF, NO_RESULT]);
+    out.extend_from_slice(&[GET, x, GET, sign, OR, BRANCH, 1, END]);
+
+    for (it, exponent) in [(x, of_x), (y, of_y)] {
+        take_exponent(&mut out, it, exponent);
+        out.extend_from_slice(&[GET, it]);
+        i64_const(&mut out, ONE - 1);
+        out.extend_from_slice(&[AND, SET, it, GET, exponent, IS_ZERO, IF, NO_RESULT]);
+        out.extend_from_slice(&[NUMBER, 1, SET, exponent, ELSE, GET, it]);
+        i64_const(&mut out, ONE);
+        out.extend_from_slice(&[OR, SET, it, END]);
+    }
+    out.extend_from_slice(&[GET, x, GET, y, REST, SET, x]);
+    out.extend_from_slice(&[GET, of_x, GET, of_y, SUBTRACT, SET, of_x]);
+    out.extend_from_slice(&[
+        BLOCK, NO_RESULT, LOOP, NO_RESULT, GET, of_x, IS_ZERO, BRANCH_IF, 1,
+    ]);
+    out.extend_from_slice(&[GET, of_x, NUMBER, 11, GET, of_x, NUMBER, 11, LESS_UNSIGNED]);
+    out.extend_from_slice(&[
+        SELECT, SET, by, GET, x, GET, by, SHIFT, GET, y, REST, SET, x,
+    ]);
+    out.extend_from_slice(&[GET, of_x, GET, by, SUBTRACT, SET, of_x, BRANCH, 0, END, END]);
+
+    out.extend_from_slice(&[GET, x, IS_ZERO, IF, NO_RESULT, GET, sign, BRANCH, 1, END]);
+    out.extend_from_slice(&[GET, of_y, NUMBER, 1, SUBTRACT, SET, of_y]);
+    out.extend_from_slice(&[GET, x, LEADING_ZEROS, NUMBER, 11, SUBTRACT, SET, by]);
+    out.extend_from_slice(&[
+        GET, by, GET, of_y, GET, by, GET, of_y, LESS, SELECT, SET, by,
+    ]);
+    out.extend_from_slice(&[GET, of_y, GET, by, SUBTRACT, NUMBER, FRACTION, SHIFT]);
+    out.extend_from_slice(&[GET, x, GET, by, SHIFT, ADD, GET, sign, OR, END, SET, x]);
+    out.extend_from_slice(&[GET, is_wide, IS_ZERO, IF, I64, GET, x, FROM_BITS]);
+    out.extend_from_slice(&NARROW);
+    out.extend_from_slice(&[ELSE, GET, x, END, END]);
+    out
+}
+
+fn take_exponent(out: &mut Vec<u8>, from: u8, to: u8) {
+    out.extend_from_slice(&[GET, from, NUMBER, FRACTION, SHIFT_RIGHT]);
+    i64_const(out, 2047);
+    out.extend_from_slice(&[AND, SET, to]);
+}
+
+/// Turns the bits of a finite number that isn't 0 into its 53 digits, of which the first is 1.
+fn normalize(out: &mut Vec<u8>, it: u8, exponent: u8) {
+    out.extend_from_slice(&[GET, it]);
+    i64_const(out, ONE - 1);
+    out.extend_from_slice(&[AND, SET, it, GET, exponent, IS_ZERO, IF, NO_RESULT]);
+    out.extend_from_slice(&[GET, it, LEADING_ZEROS, NUMBER, 11, SUBTRACT, SET, exponent]);
+    out.extend_from_slice(&[GET, it, GET, exponent, SHIFT, SET, it]);
+    out.extend_from_slice(&[
+        NUMBER, 1, GET, exponent, SUBTRACT, SET, exponent, ELSE, GET, it,
+    ]);
+    i64_const(out, ONE);
+    out.extend_from_slice(&[OR, SET, it, END]);
+}
+
+/// `a * b * 2^20`, of numbers of 53 bits.
+fn multiply(out: &mut Vec<u8>, a: u8, b: u8, high: u8, low: u8) {
+    let half = |out: &mut Vec<u8>, it: u8, is_high: bool| {
+        out.extend_from_slice(&[GET, it]);
+        if is_high {
+            out.extend_from_slice(&[NUMBER, 32, SHIFT_RIGHT]);
+        } else {
+            i64_const(out, 0xffff_ffff);
+            out.push(AND);
+        }
+    };
+    out.extend_from_slice(&[GET, a, GET, b, MULTIPLY, SET, low]);
+    half(out, a, true);
+    half(out, b, true);
+    out.push(MULTIPLY);
+    half(out, a, true);
+    half(out, b, false);
+    out.push(MULTIPLY);
+    half(out, a, false);
+    half(out, b, true);
+    out.extend_from_slice(&[MULTIPLY, ADD]);
+    half(out, a, false);
+    half(out, b, false);
+    out.extend_from_slice(&[MULTIPLY, NUMBER, 32, SHIFT_RIGHT, ADD]);
+    out.extend_from_slice(&[NUMBER, 32, SHIFT_RIGHT, ADD, NUMBER, 20, SHIFT]);
+    out.extend_from_slice(&[GET, low, NUMBER, 44, SHIFT_RIGHT, OR, SET, high]);
+    out.extend_from_slice(&[GET, low, NUMBER, 20, SHIFT, SET, low]);
+}
+
+/// Shifts to the right, and sets the lowest bit if a 1 was shifted out. It changes `by` and `lost`.
+fn shift_out(out: &mut Vec<u8>, high: u8, low: u8, by: u8, lost: u8) {
+    out.extend_from_slice(&[GET, by]);
+    i64_const(out, 127);
+    out.extend_from_slice(&[GET, by]);
+    i64_const(out, 127);
+    out.extend_from_slice(&[LESS_UNSIGNED, SELECT, SET, by, GET, by]);
+    i64_const(out, 64);
+    out.extend_from_slice(&[AND, IS_ZERO, IF, NO_RESULT, NUMBER, 0, SET, lost, ELSE]);
+    out.extend_from_slice(&[
+        GET, low, SET, lost, GET, high, SET, low, NUMBER, 0, SET, high, END,
+    ]);
+    let up = [NUMBER, 1, SHIFT, GET, by, NUMBER, 63, XOR, SHIFT];
+    out.extend_from_slice(&[GET, lost, GET, low]);
+    out.extend_from_slice(&up);
+    out.extend_from_slice(&[OR, SET, lost, GET, low, GET, by, SHIFT_RIGHT, GET, high]);
+    out.extend_from_slice(&up);
+    out.extend_from_slice(&[OR, GET, lost, NUMBER, 0, DIFFER, EXTEND, OR, SET, low]);
+    out.extend_from_slice(&[GET, high, GET, by, SHIFT_RIGHT, SET, high]);
+}
+
+fn negate(out: &mut Vec<u8>, high: u8, low: u8) {
+    out.extend_from_slice(&[NUMBER, 0, GET, low, SUBTRACT, SET, low]);
+    out.extend_from_slice(&[GET, high, NUMBER, 0x7f, XOR, GET, low, IS_ZERO, EXTEND, ADD]);
+    out.extend_from_slice(&[SET, high]);
+}
