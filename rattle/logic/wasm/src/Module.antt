@@ -292,6 +292,7 @@ pub record Limits : Type 0 where
   pub minimum : ℕ
   pub maximum : ℕ
   pub wide : Bool
+  pub source : Option (List ℕ × List ℕ)
 
 abbrev pub wide-memory : Option Limits → Bool
 wide-memory none = false
@@ -301,7 +302,10 @@ pub data MemoryEntry : List ℕ → Limits → List ℕ → Type 0 where
   unbounded-entry : {minimum : ℕ} {limits rest : List ℕ}
       → Unsigned64 10 limits minimum rest
       → minimum ≤ 65536
-      → MemoryEntry (0 ∷ limits) (record { minimum = minimum; maximum = 65536; wide = false }) rest
+      → MemoryEntry
+          (0 ∷ limits)
+          (record { minimum = minimum; maximum = 65536; wide = false; source = none })
+          rest
   bounded-entry : {minimum maximum : ℕ} {limits middle rest : List ℕ}
       → Unsigned64 10 limits minimum middle
       → Unsigned64 10 middle maximum rest
@@ -309,21 +313,24 @@ pub data MemoryEntry : List ℕ → Limits → List ℕ → Type 0 where
       → maximum ≤ 65536
       → MemoryEntry
           (1 ∷ limits)
-          (record { minimum = minimum; maximum = maximum; wide = false })
+          (record { minimum = minimum; maximum = maximum; wide = false; source = none })
           rest
   unbounded-entry-wide : {minimum : ℕ} {limits rest : List ℕ}
       → Unsigned64 10 limits minimum rest
       → minimum ≤ 281474976710656
       → MemoryEntry
           (4 ∷ limits)
-          (record { minimum = minimum; maximum = 281474976710656; wide = true })
+          (record { minimum = minimum; maximum = 281474976710656; wide = true; source = none })
           rest
   bounded-entry-wide : {minimum maximum : ℕ} {limits middle rest : List ℕ}
       → Unsigned64 10 limits minimum middle
       → Unsigned64 10 middle maximum rest
       → minimum ≤ maximum
       → maximum ≤ 281474976710656
-      → MemoryEntry (5 ∷ limits) (record { minimum = minimum; maximum = maximum; wide = true }) rest
+      → MemoryEntry
+          (5 ∷ limits)
+          (record { minimum = minimum; maximum = maximum; wide = true; source = none })
+          rest
 
 pub data Memories : List ℕ → Option Limits → List ℕ → Type 0 where
   no-memory : {bytes rest : List ℕ} → Unsigned 5 bytes 0 rest → Memories bytes none rest
@@ -331,20 +338,25 @@ pub data Memories : List ℕ → Option Limits → List ℕ → Type 0 where
       → Unsigned 5 bytes 1 (0 ∷ limits)
       → Unsigned64 10 limits minimum rest
       → minimum ≤ 65536
-      → Memories bytes (some (record { minimum = minimum; maximum = 65536; wide = false })) rest
+      → Memories bytes
+          (some (record { minimum = minimum; maximum = 65536; wide = false; source = none }))
+          rest
   bounded-memory : {minimum maximum : ℕ} {bytes limits middle rest : List ℕ}
       → Unsigned 5 bytes 1 (1 ∷ limits)
       → Unsigned64 10 limits minimum middle
       → Unsigned64 10 middle maximum rest
       → minimum ≤ maximum
       → maximum ≤ 65536
-      → Memories bytes (some (record { minimum = minimum; maximum = maximum; wide = false })) rest
+      → Memories bytes
+          (some (record { minimum = minimum; maximum = maximum; wide = false; source = none }))
+          rest
   unbounded-wide : {minimum : ℕ} {bytes limits rest : List ℕ}
       → Unsigned 5 bytes 1 (4 ∷ limits)
       → Unsigned64 10 limits minimum rest
       → minimum ≤ 281474976710656
       → Memories bytes
-          (some (record { minimum = minimum; maximum = 281474976710656; wide = true }))
+          (some
+            (record { minimum = minimum; maximum = 281474976710656; wide = true; source = none }))
           rest
   bounded-wide : {minimum maximum : ℕ} {bytes limits middle rest : List ℕ}
       → Unsigned 5 bytes 1 (5 ∷ limits)
@@ -352,7 +364,19 @@ pub data Memories : List ℕ → Option Limits → List ℕ → Type 0 where
       → Unsigned64 10 middle maximum rest
       → minimum ≤ maximum
       → maximum ≤ 281474976710656
-      → Memories bytes (some (record { minimum = minimum; maximum = maximum; wide = true })) rest
+      → Memories bytes
+          (some (record { minimum = minimum; maximum = maximum; wide = true; source = none }))
+          rest
+
+pub data ImportEntry : List ℕ → Limits → List ℕ → Type 0 where
+  memory-import : {n k : ℕ} {bytes after tail desc rest : List ℕ} {l : Limits}
+      → Unsigned 5 bytes n after
+      → n ≤ length after
+      → Unsigned 5 (drop n after) k tail
+      → k ≤ length tail
+      → drop k tail ≡ 2 ∷ desc
+      → MemoryEntry desc l rest
+      → ImportEntry bytes (record l { source = some (take n after, take k tail) }) rest
 
 pub data Constant (functions : ℕ) : Scalar → List ℕ → ℕ → List ℕ → Type 0 where
   i32-constant : {value : ℕ} {bytes rest : List ℕ}
@@ -707,6 +731,13 @@ pub record Module : Type 0 where
   pub segments : List Segment
   pub declared : Option ℕ
 
+abbrev pub unsourced : List Limits → Type 0
+unsourced [] = Unit {0}
+unsourced (l ∷ ls) = (l.source ≡ none) × unsourced ls
+
+abbrev pub Closed : Module → Type 0
+Closed m = elim m.memory [ none ↦ Unit {0} | some l ↦ l.source ≡ none ] × unsourced m.extra
+
 abbrev pub magic : List ℕ
 magic = [ 0, 97, 115, 109, 1, 0, 0, 0 ]
 
@@ -715,6 +746,13 @@ pub data Content : ℕ → List ℕ → Module → Module → Option ℕ → Opt
       → id ≡ 2
       → Unsigned 5 body 0 []
       → Content id body old old count count
+  imports-content :
+      {n : ℕ} {body tail mid : List ℕ} {old : Module} {count : Option ℕ} {first : Limits}
+      {xs : List Limits}
+      → Unsigned 5 body (suc n) tail
+      → ImportEntry tail first mid
+      → Items ImportEntry n mid xs []
+      → Content 2 body old (record old { memory = some first; extra = old.extra ++ xs }) count count
   type-content : {body : List ℕ} {old : Module} {count : Option ℕ} {xs : List Signature}
       → Vector FunctionType body xs []
       → Content 1 body old
@@ -761,6 +799,7 @@ pub data Content : ℕ → List ℕ → Module → Module → Option ℕ → Opt
       → Content 5 body old old count count
   memory-content : {body : List ℕ} {old : Module} {count : Option ℕ} {limits : Limits}
       → Memories body (some limits) []
+      → old.memory ≡ none
       → Content 5 body old
           (record {
             types = old.types;
@@ -784,7 +823,13 @@ pub data Content : ℕ → List ℕ → Module → Module → Option ℕ → Opt
       → Unsigned 5 body (suc n) tail
       → MemoryEntry tail first mid
       → Items MemoryEntry n mid xs []
+      → old.memory ≡ none
       → Content 5 body old (record old { memory = some first; extra = old.extra ++ xs }) count count
+  more-memories-content :
+      {body : List ℕ} {old : Module} {count : Option ℕ} {l : Limits} {xs : List Limits}
+      → Vector MemoryEntry body xs []
+      → old.memory ≡ some l
+      → Content 5 body old (record old { extra = old.extra ++ xs }) count count
   tags-content : {body : List ℕ} {old : Module} {count : Option ℕ} {xs : List ℕ}
       → Vector (TagEntry old.types) body xs []
       → Content 13 body old (record old { tags = old.tags ++ xs }) count count

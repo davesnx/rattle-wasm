@@ -19,7 +19,8 @@ from RattleWasm.Module use
     element-passive-indices, element-active-indices, element-declarative-indices,
     element-zero-expressions, element-passive-expressions, element-active-expressions,
     element-declarative-expressions, Content, empty-content, type-content, function-content,
-    tables-content, no-memory-content, memory-content, global-content, export-content, start-content,
+    tables-content, no-memory-content, memory-content, imports-content, more-memories-content, ImportEntry,
+    memory-import, global-content, export-content, start-content,
     elements-content, count-content, code-content, data-content, Walk, start, custom,
     known, Decodes, decoded
 from RattleWasm.Numeric use externref, funcref
@@ -41,7 +42,7 @@ from Rattle.wasm.specs use
         declared-locals,
     fill,
     more-groups, more-pairs, no-groups, no-pairs, Counted, Matches, Read, Sections, custom-section,
-    data-count, known-section, no-data-count, no-sections, read-code, read-count, read-data, read-empty,
+    data-count, known-section, no-data-count, no-sections, read-code, read-count, read-data, read-imports, no-imports, imports, more-memories,
     read-exports, read-start, read-functions, read-globals, read-memory, read-tables, read-types, memory-of, empty,
     TableItem, table-of, table-target, tag-target, read-tags, read-elements, element-of,
     global-type, has-memory, no-signature, resolve, target-in, targets-in,
@@ -113,8 +114,9 @@ resolved-named-memory {m = m} valid (target, exported, _, selected, _) =
 pub resolved-slot-unique : {m : Module} {name : List ℕ} {i j : ℕ} {a b x y : Limits}
     → ValidWithNames (model-of m)
     → ResolvedMemory m name a i x → ResolvedMemory m name b j y → i ≡ j
-resolved-slot-unique {m = m} valid first second =
-    named-memory-unique (resolved-named-memory {m = m} valid first) (resolved-named-memory {m = m} valid second)
+resolved-slot-unique {m = m} {a = a} {b = b} valid first second =
+    named-memory-unique (resolved-named-memory {m = m} {expected = a} valid first)
+      (resolved-named-memory {m = m} {expected = b} valid second)
 
 pub items-map :
     {A B : Type 0} {P : List ℕ → A → List ℕ → Type 0} {Q : List ℕ → B → List ℕ → Type 0}
@@ -416,6 +418,27 @@ step-of (mt, mf, mm, mg, me, mp, ms, mc, mtabs, mel, mx, mi, mtags) (early, alig
       (λ _. b ∙ empty, inl (b ∙ empty), λ _. e ∙ unexported, rw (e ∙ unexported) refl,
          λ _. d ∙ unplaced, inl (rw (d ∙ unplaced) refl)))
 step-of (mt, mf, mm, mg, me, mp, ms, mc, mtabs, mel, mx, mi, mtags) (early, aligned, quiet, _, blank, _) ordered
+    (read-imports (no-imports count keep x) (t, f, g, d, e, b, dc, tabs, el, init, tags)) =
+    let empty = early (grind (ordered)) in
+    let unexported = quiet (grind (ordered)) in
+    let unplaced = blank (grind (ordered)) in
+    (_, empty-content refl count,
+      (rw t mt, rw f mf, rw keep mm, rw g mg, rw e me,
+        rw (b, empty, no-codes (rw empty at mp)) no-pairs, rw d ms, rw dc mc, rw tabs mtabs, rw el mel, rw x mx, rw init mi, rw tags mtags),
+      (λ _. b ∙ empty, inl (b ∙ empty), λ _. e ∙ unexported, rw (e ∙ unexported) refl,
+        λ _. d ∙ unplaced, inl (rw (d ∙ unplaced) refl)))
+step-of (mt, mf, mm, mg, me, mp, ms, mc, mtabs, mel, mx, mi, mtags) (early, aligned, quiet, _, blank, _) ordered
+    (read-imports {old = old} (imports {xs = xs} count first others set grown) (t, f, g, d, e, b, dc, tabs, el, init, tags)) =
+    let empty = early (grind (ordered)) in
+    let unexported = quiet (grind (ordered)) in
+    let unplaced = blank (grind (ordered)) in
+    (_, imports-content count first others,
+      (rw t mt, rw f mf, rw set refl, rw g mg, rw e me,
+        rw (b, empty, no-codes (rw empty at mp)) no-pairs, rw d ms, rw dc mc, rw tabs mtabs, rw el mel,
+        rw (grown, map-append limits-of old.extra xs, mx) refl, rw init mi, rw tags mtags),
+      (λ _. b ∙ empty, inl (b ∙ empty), λ _. e ∙ unexported, rw (e ∙ unexported) refl,
+        λ _. d ∙ unplaced, inl (rw (d ∙ unplaced) refl)))
+step-of (mt, mf, mm, mg, me, mp, ms, mc, mtabs, mel, mx, mi, mtags) (early, aligned, quiet, _, blank, _) ordered
     (read-memory (empty-memories count keep x) (t, f, g, d, e, b, dc, tabs, el, init, tags)) =
     let empty = early (grind (ordered)) in
     let unexported = quiet (grind (ordered)) in
@@ -426,14 +449,25 @@ step-of (mt, mf, mm, mg, me, mp, ms, mc, mtabs, mel, mx, mi, mtags) (early, alig
       (λ _. b ∙ empty, inl (b ∙ empty), λ _. e ∙ unexported, rw (e ∙ unexported) refl,
         λ _. d ∙ unplaced, inl (rw (d ∙ unplaced) refl)))
 step-of (mt, mf, mm, mg, me, mp, ms, mc, mtabs, mel, mx, mi, mtags) (early, aligned, quiet, _, blank, _) ordered
-    (read-memory {old = old} (memories {xs = xs} count first others set grown) (t, f, g, d, e, b, dc, tabs, el, init, tags)) =
+    (read-memory {old = old} (memories {xs = xs} count first others fresh set grown) (t, f, g, d, e, b, dc, tabs, el, init, tags)) =
     let empty = early (grind (ordered)) in
     let unexported = quiet (grind (ordered)) in
     let unplaced = blank (grind (ordered)) in
-    (_, memories-content count first others,
+    (_, memories-content count first others (mm ∙ ap memory-of fresh),
       (rw t mt, rw f mf, rw set refl, rw g mg, rw e me,
         rw (b, empty, no-codes (rw empty at mp)) no-pairs, rw d ms, rw dc mc, rw tabs mtabs, rw el mel,
         rw (grown, map-append limits-of old.extra xs, mx) refl, rw init mi, rw tags mtags),
+      (λ _. b ∙ empty, inl (b ∙ empty), λ _. e ∙ unexported, rw (e ∙ unexported) refl,
+        λ _. d ∙ unplaced, inl (rw (d ∙ unplaced) refl)))
+step-of (mt, mf, mm, mg, me, mp, ms, mc, mtabs, mel, mx, mi, mtags) (early, aligned, quiet, _, blank, _) ordered
+    (read-memory {old = old} (more-memories {first = first} {xs = xs} count head others held keep grown) (t, f, g, d, e, b, dc, tabs, el, init, tags)) =
+    let empty = early (grind (ordered)) in
+    let unexported = quiet (grind (ordered)) in
+    let unplaced = blank (grind (ordered)) in
+    (_, more-memories-content (vector count (item head others)) (mm ∙ ap memory-of held),
+      (rw t mt, rw f mf, rw keep mm, rw g mg, rw e me,
+        rw (b, empty, no-codes (rw empty at mp)) no-pairs, rw d ms, rw dc mc, rw tabs mtabs, rw el mel,
+        rw (grown, map-append limits-of old.extra (first ∷ xs), mx) refl, rw init mi, rw tags mtags),
       (λ _. b ∙ empty, inl (b ∙ empty), λ _. e ∙ unexported, rw (e ∙ unexported) refl,
         λ _. d ∙ unplaced, inl (rw (d ∙ unplaced) refl)))
 step-of (mt, mf, mm, mg, me, mp, ms, mc, mtabs, mel, mx, mi, mtags) (early, _, quiet, _, blank, _) ordered
@@ -509,10 +543,6 @@ step-of (mt, mf, mm, mg, me, mp, ms, mc, mtabs, mel, mx, mi, mtags) (early, alig
           | inl passive ↦ inl (rw (grown, unplaced) passive)
           | inr has ↦ inr (rw k has)
         ]))
-step-of matched (early, aligned, quiet, exported, blank, placed) ordered (read-empty ids counted) =
-    (_, empty-content ids counted, matched,
-      (λ lt. early (omega only (ordered, lt)), aligned, λ lt. quiet (omega only (ordered, lt)),
-        exported, λ lt. blank (omega only (ordered, lt)), placed))
 step-of (mt, mf, mm, mg, me, mp, ms, _, mtabs, mel, mx, mi, mtags) (early, aligned, quiet, exported, blank, placed) ordered
     (read-count {current = old} {n = n} counted _) =
     let empty = early (grind (ordered)) in
@@ -623,9 +653,13 @@ content-placement _ (type-content _) h = h
 content-placement _ (function-content _) h = h
 content-placement _ (tables-content _) h = h
 content-placement _ (no-memory-content _) h = h
-content-placement _ (memory-content _) (blank, bound, _) = (blank, bound, λ bad. absurd (grind (bad)))
-content-placement _ (memories-content _ _ _) (blank, _, _) =
+content-placement _ (memory-content _ _) (blank, bound, _) = (blank, bound, λ bad. absurd (grind (bad)))
+content-placement _ (memories-content _ _ _ _) (blank, _, _) =
     (blank, rw (blank omega) refl, λ bad. absurd (grind (bad)))
+content-placement _ (more-memories-content _ held) (blank, _, _) =
+    (blank, rw (blank omega) refl, λ bad. absurd (grind (held, bad)))
+content-placement _ (imports-content _ _ _) (blank, _, _) =
+    (λ _. blank omega, rw (blank omega) refl, λ bad. absurd (grind (bad)))
 content-placement _ (tags-content _) h = h
 content-placement _ (global-content _) h = h
 content-placement _ (globals-evaluated _ _) h = h
@@ -760,8 +794,10 @@ content-bounds (type-content _) h = h
 content-bounds (function-content _) h = h
 content-bounds (tables-content _) h = h
 content-bounds (no-memory-content _) h = h
-content-bounds (memory-content _) h = h
-content-bounds (memories-content _ _ _) h = h
+content-bounds (memory-content _ _) h = h
+content-bounds (memories-content _ _ _ _) h = h
+content-bounds (more-memories-content _ _) h = h
+content-bounds (imports-content _ _ _) h = h
 content-bounds (tags-content _) h = h
 content-bounds (global-content _) h = h
 content-bounds (globals-evaluated _ _) h = h
@@ -795,6 +831,9 @@ entry-safe _ _ _ (bounded-entry _ _ fits cap) = (fits, omega)
 entry-safe _ _ _ (unbounded-entry-wide _ fits) = (fits, omega)
 entry-safe _ _ _ (bounded-entry-wide _ _ fits cap) = (fits, omega)
 
+import-safe : (b r : List ℕ) (l : ModelLimits) → ImportEntry b l r → SafeLimits l
+import-safe _ _ _ (memory-import _ _ _ _ _ entry) = entry-safe _ _ _ entry
+
 memory-safe : {b r : List ℕ} {l : ModelLimits} → Memories b (some l) r → SafeLimits l
 memory-safe (unbounded-memory _ _ fits) = (fits, omega)
 memory-safe (bounded-memory _ _ _ fits cap) = (fits, omega)
@@ -811,11 +850,16 @@ content-limits (type-content _) h = h
 content-limits (function-content _) h = h
 content-limits (tables-content _) h = h
 content-limits (no-memory-content _) h = h
-content-limits (memory-content mem) h =
+content-limits (memory-content mem _) h =
     (λ l hit. subst SafeLimits (some-injective _ l hit) (memory-safe mem), h.1)
-content-limits (memories-content {old} {xs} _ first rest) h =
+content-limits (memories-content {old} {xs} _ first rest _) h =
     (λ l hit. subst SafeLimits (some-injective _ l hit) (entry-safe _ _ _ first),
       append-bounds {P = SafeLimits} old.extra xs h.1 (items-all-at SafeLimits entry-safe rest))
+content-limits (more-memories-content {old} {xs} (vector _ rest) _) h =
+    (h.0, append-bounds {P = SafeLimits} old.extra xs h.1 (items-all-at SafeLimits entry-safe rest))
+content-limits (imports-content {old} {xs} _ first rest) h =
+    (λ l hit. subst SafeLimits (some-injective _ l hit) (import-safe _ _ _ first),
+      append-bounds {P = SafeLimits} old.extra xs h.1 (items-all-at SafeLimits import-safe rest))
 content-limits (tags-content _) h = h
 content-limits (global-content _) h = h
 content-limits (globals-evaluated _ _) h = h
@@ -857,8 +901,10 @@ content-starting {old = old} (function-content _) h i init =
     (t, lookup-append old.functions _ i found, typed)
 content-starting (tables-content _) h i init = h i init
 content-starting (no-memory-content _) h i init = h i init
-content-starting (memory-content _) h i init = h i init
-content-starting (memories-content _ _ _) h i init = h i init
+content-starting (memory-content _ _) h i init = h i init
+content-starting (memories-content _ _ _ _) h i init = h i init
+content-starting (more-memories-content _ _) h i init = h i init
+content-starting (imports-content _ _ _) h i init = h i init
 content-starting (tags-content _) h i init = h i init
 content-starting (global-content _) h i init = h i init
 content-starting (globals-evaluated _ _) h i init = h i init
@@ -913,7 +959,7 @@ valid-of {r = r} {m = m} decodedProof (mt, mf, mm, mg, me, mp, ms, mc, mtabs, me
 
 read-declared : {id : ℕ} {body : List ℕ} {old new : Module} {count next : Option ℕ}
     → old.declared ≡ count → Read id body old new count next → new.declared ≡ next
-read-declared h (read-empty _ _) = h
+read-declared h (read-imports _ (_, _, _, _, _, _, dc, _, _, _, _)) = dc ∙ h
 read-declared h (read-types _ _ (_, _, _, _, _, _, dc, _, _, _, _, _)) = dc ∙ h
 read-declared h (read-functions _ _ (_, _, _, _, _, _, dc, _, _, _, _, _)) = dc ∙ h
 read-declared h (read-tables _ _ (_, _, _, _, _, _, _, dc, _, _, _, _)) = dc ∙ h
@@ -930,7 +976,7 @@ read-declared _ (read-count _ _) = refl
 read-names : {id : ℕ} {body : List ℕ} {old new : Module} {count next : Option ℕ}
     → CoreDistinctNames (map export-of old.exports) → Read id body old new count next
     → CoreDistinctNames (map export-of new.exports)
-read-names h (read-empty _ _) = h
+read-names h (read-imports _ same) = rw same.4 h
 read-names h (read-types _ _ same) = rw same.4 h
 read-names h (read-functions _ _ same) = rw same.4 h
 read-names h (read-tables _ _ same) = rw same.5 h

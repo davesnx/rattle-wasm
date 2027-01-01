@@ -4,17 +4,21 @@
 from Prim use ⊥
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleWasm.Binary use
-    Signed32, Unsigned, bounded, continued, more, negative, positive, signed32-rest, signed32-value,
-    suffix, terminal, unsigned-rest, unsigned-value, width
+    Signed32, Unsigned, Unsigned64, bounded, continued, continued64, more, negative, positive,
+    signed32-rest, signed32-value, suffix, terminal, terminal64, unsigned-rest, unsigned-value,
+    width
+from RattleWasm.CoreValid use ValidWithNames, core-empty, names-empty, valid-from-core-exports
 from RattleWasm.Module use
-    Content, Decodes, Module, Walk, custom, decoded as complete, empty-content, known, magic, start
-from native.Bool use ltb
-from native.List use drop, length, take, take-length
+    Decodes, MemoryEntry, Module, Walk, decoded as complete, done, empty, imports-content, known,
+    magic, memory-import, resolved-none, start, typed-none, unbounded-entry, unbounded-entry-wide,
+    uncounted
+from native.Bool use eqb, ltb
+from native.List use drop, drop-length, length, take-length
 from native.Nat use pow-add, pow-le-pow_right
 from std.Bool use cond
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Logic use inl, ◌⊎◌
-from std.Option use Option
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 pub data Byte : ℕ → Type 0 where
@@ -96,40 +100,6 @@ pub core32-unique :
 core32-unique a b = (unsigned-value (core32-model a) (core32-model b),
     unsigned-rest (core32-model a) (core32-model b))
 
-pub empty-import-count :
-    {body rest : List ℕ} {old new : Module} {count next-count : Option ℕ} {n : ℕ}
-    → Content 2 body old new count next-count
-    → CoreU 32 body n rest
-    → n ≡ 0
-empty-import-count (empty-content _ empty) encoded = unsigned-value (core32-model encoded) empty
-
-stuck-import :
-    {bytes tail entries rest : List ℕ} {first current : Module} {size n last : ℕ} {count : Option ℕ}
-    → CoreU 32 bytes size tail
-    → CoreU 32 (take size tail) n entries
-    → 0 < n
-    → Walk (2 ∷ bytes) first last count current rest
-    → rest ≡ 2 ∷ bytes
-stuck-import _ _ _ start = refl
-stuck-import encoded imports nonempty (custom walk _ _ _ _) =
-    absurd (grind (stuck-import encoded imports nonempty walk))
-stuck-import {bytes = bytes} encoded imports nonempty
-      (known {id} {size} {rest} {after} walk len _ _ body) =
-    let head = stuck-import encoded imports nonempty walk in
-    let code : id ≡ 2 = grind head in
-    let input : rest ≡ bytes = grind head in
-    let (same, suffix-eq) = core32-unique (model-core32 (rw input at len)) encoded in
-    let zero = empty-import-count (rw (code, same, suffix-eq) at body) imports in absurd omega
-
-pub nonempty-import-excluded : {bytes tail entries : List ℕ} {m : Module} {size n : ℕ}
-    → CoreU 32 bytes size tail
-    → CoreU 32 (take size tail) n entries
-    → 0 < n
-    → Decodes (magic ++ (2 ∷ bytes)) m
-    → ⊥
-nonempty-import-excluded encoded imports nonempty (complete walk _) =
-    absurd (grind (stuck-import encoded imports nonempty walk))
-
 abbrev pub imported-memory : List ℕ
 imported-memory = magic ++ [ 2, 136, 128, 128, 128, 0, 1, 1, 109, 1, 120, 2, 0, 0 ]
 
@@ -148,12 +118,83 @@ pub data MemoryImportModule : List ℕ → ℕ → ℕ → ℕ → ℕ → Type 
       → minimum ≤ 2 ^ (bits - 16)
       → MemoryImportModule (magic ++ (2 ∷ bytes)) namespace name bits minimum
 
-pub single-import-excluded : {bytes : List ℕ} {namespace name bits minimum : ℕ}
+core-range : {bits v : ℕ} {input rest : List ℕ} → CoreU bits input v rest → v < 2 ^ bits
+core-range (final _ _ cap) = cap
+core-range (next {bits} room (octet below) above inner) =
+    let split : bits ≡ 7 + (bits - 7) = omega in
+    let scale : 2 ^ bits ≡ 128 * 2 ^ (bits - 7) = ap (λ n. 2 ^ n) split ∙ pow-add 2 7 (bits - 7) in
+    omega (scale, core-range inner)
+
+core64-model-at : {bits left v : ℕ} {input rest : List ℕ}
+    → CoreU bits input v rest
+    → bits + 6 ≡ 7 * left
+    → bits ≤ 64
+    → Unsigned64 left input v rest
+core64-model-at {bits} (final {byte} _ small cap) size limit =
+    terminal64 omega small λ last. let one : bits ≡ 1 = omega in rw one at cap
+core64-model-at {bits} (next {byte} {high} room (octet below) above inner) size limit =
+    let whole = core-range (next room (octet below) above inner) in
+    let top : 2 ^ bits ≤ 18446744073709551616 =
+      pow-le-pow_right {n = 2} omega {i = bits} {j = 64} limit in
+    let same : (high * 128 + (byte - 128)) % 18446744073709551616 ≡ 128 * high + (byte - 128) =
+      omega (whole, top) in
+    rw (← same) (continued64 omega above below (core64-model-at inner omega omega))
+
+pub core64-model :
+    {input rest : List ℕ} {v : ℕ} → CoreU 64 input v rest → Unsigned64 10 input v rest
+core64-model proof = core64-model-at proof refl omega
+
+abbrev pub memory-import-module : ℕ → ℕ → ℕ → ℕ → Module
+memory-import-module namespace name bits minimum = record empty {
+  memory = some (record {
+    minimum = minimum;
+    maximum = 2 ^ (bits - 16);
+    wide = eqb bits 64;
+    source = some ([ namespace ], [ name ]);
+  });
+}
+
+pub single-import-decoded : {bytes : List ℕ} {namespace name bits minimum : ℕ}
     → MemoryImportModule bytes namespace name bits minimum
-    → (m : Module) → Decodes bytes m
-    → ⊥
-single-import-excluded (single-memory-import {body = body} size count _ _ _ _ _ _ _ _) m =
-    nonempty-import-excluded size (rw (← take-length body) at count) omega
+    → Decodes bytes (memory-import-module namespace name bits minimum)
+single-import-decoded {namespace} {name} {bits} {minimum}
+      (single-memory-import {bytes} {body} {limits} size count first _ second _ desc kind low
+        bound) =
+    let walk : Walk (2 ∷ bytes) empty 2 none (memory-import-module namespace name bits minimum)
+        (drop (length body) body) =
+      known start (core32-model size) omega omega (
+        imports-content (rw (← take-length body) at (core32-model count))
+          (memory-import (core32-model first) omega (core32-model second) omega desc
+            (entry kind bound))
+          done) in
+    complete (rw (drop-length body) at walk) uncounted
+  where
+    entry : {flag bits : ℕ}
+        → ((flag ≡ 0) × (bits ≡ 32)) ⊎ ((flag ≡ 4) × (bits ≡ 64))
+        → minimum ≤ 2 ^ (bits - 16)
+        → MemoryEntry
+            (flag ∷ limits)
+            (record {
+              minimum = minimum;
+              maximum = 2 ^ (bits - 16);
+              wide = eqb bits 64;
+              source = none;
+            })
+            []
+    entry (inl (flag, bits)) bound =
+        rw (flag, bits) (unbounded-entry (core64-model low) (rw bits at bound))
+    entry (inr (flag, bits)) bound =
+        rw (flag, bits) (unbounded-entry-wide (core64-model low) (rw bits at bound))
+
+pub single-import-validated : (namespace name bits minimum : ℕ)
+    → ValidWithNames (memory-import-module namespace name bits minimum)
+single-import-validated namespace name bits minimum = record {
+  valid =
+      valid-from-core-exports (memory-import-module namespace name bits minimum) uncounted []
+        resolved-none typed-none core-empty refl (λ i a n e exists value. absurd (grind exists))
+        λ i exists. absurd (cc exists);
+  distinct = names-empty;
+}
 
 pub imported-memory-valid : MemoryImportModule imported-memory 109 120 32 0
 imported-memory-valid =
@@ -168,8 +209,11 @@ imported-memory-valid =
       (final (octet omega) omega omega) omega refl (inl (refl, refl))
       (final (octet omega) omega omega) omega
 
-pub imported-memory-excluded : (m : Module) → Decodes imported-memory m → ⊥
-imported-memory-excluded = single-import-excluded imported-memory-valid
+pub imported-memory-accepted :
+    Decodes imported-memory (memory-import-module 109 120 32 0)
+    × ValidWithNames (memory-import-module 109 120 32 0)
+imported-memory-accepted =
+    (single-import-decoded imported-memory-valid, single-import-validated 109 120 32 0)
 
 pub padded-core :
     (b : ℕ) (rest : List ℕ) → 128 ≤ b → b < 256 → CoreU 32 (b ∷ 0 ∷ rest) (b - 128) rest

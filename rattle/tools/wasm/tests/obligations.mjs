@@ -61,21 +61,21 @@ obligation("text", "M2", "Text grammar ↔ complete elaboration or justified rej
     "Token checks leave general elaboration to external assemblers.", ["syntax"],
     ["text.check_text_tokens", "text.check_module_tokens"], ["CoreText.decimal-bounded", "CoreText.bounded-decimal"]);
 obligation("binary", "M2", "Binary grammar ↔ full decoding with no trailing bytes",
-    "Decodes excludes nonempty imports. Cover all section and instruction encodings and malformed inputs.", ["syntax"],
+    "Decodes covers memory imports only. Cover the other import kinds, UTF-8 names and all section and instruction encodings and malformed inputs.", ["syntax"],
     ["lib.validate", "lib.read_code"], ["Binary.Unsigned", "Module.Decodes", "specs/Lib.Decoded",
         "CoreBinary.core32-model", "CoreBinary.model-core32", "CoreBinary.core32-unique", "CoreBinary.core-reject-six",
         "CoreBinary.core-i32-model", "CoreBinary.model-core-i32", "CoreBinary.core-i32-unique", "CoreBinary.minimum-i32",
-        "CoreBinary.nonempty-import-excluded", "CoreBinary.MemoryImportModule", "CoreBinary.single-import-excluded",
-        "CoreBinary.imported-memory-valid", "CoreBinary.imported-memory-excluded"]);
+        "CoreBinary.core64-model", "CoreBinary.MemoryImportModule", "CoreBinary.single-import-decoded",
+        "CoreBinary.imported-memory-valid", "CoreBinary.imported-memory-accepted"]);
 obligation("types", "M2", "Type formation and matching ↔ acceptance in every recursive context",
     "General recursive subtyping, canonical identity and non-null initialization remain open.", ["syntax"],
     ["subtyping.read_definitions", "subtyping.declared_subtype"], ["Typing.abstract-sound",
         "CoreTypes.core-rec-index-iff", "CoreTypes.core-ref-accepts-iff", "CoreTypes.core-field-accepts-iff"]);
 obligation("valid", "M2", "Core validation ↔ successful library validation given sufficient resources",
-    "Module::validate rejects valid imports. Prove completeness and rejection diagnostics for the full grammar.", ["types", "binary"],
+    "Module::validate accepts memory imports and refuses the other kinds. Prove completeness and rejection diagnostics for the full grammar.", ["types", "binary"],
     ["lib.validate", "lib.read_exports", "lib.export", "validate.step"], ["Typing.Body", "Typing.Step", "Module.Valid",
         "proofs/Lib.impl-Module-a-read_exports-returns-2", "proofs/Bridge.validated-names",
-        "proofs/Lib.impl-Module-a-validate-returns-2", "CoreValid.ValidWithNames", "CoreValid.valid-exports", "CoreValid.exports-complete",
+        "proofs/Lib.impl-Module-a-parse-returns-2", "CoreBinary.single-import-validated", "CoreValid.ValidWithNames", "CoreValid.valid-exports", "CoreValid.exports-complete",
         "CoreValid.distinct-index", "CoreValid.distinct-lookup", "CoreValid.distinct-by-index", "CoreValid.check-names",
         "CoreValid.validated-lookup", "proofs/Running.impl-Module-a-export-returns-in-Function",
         "proofs/Running.impl-Module-a-export-returns-in-Function-clause-complete",

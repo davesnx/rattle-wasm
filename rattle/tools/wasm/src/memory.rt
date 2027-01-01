@@ -20,18 +20,21 @@ pub(crate) fn fits(size: usize, address: usize, width: usize) -> bool
 }
 
 pub(crate) fn initialize(
-    limits: Limits,
+    limits: Limits<'_>,
     segments: &[Segment<'_>],
     idx: usize,
 ) -> Result<Vec<u8>, Fault>
     ensures {
         elim result [
           | Ok bytes ↦ PlacedAt idx (blank (limits.minimum * 65536)) (map specs.segment-of segments.now)
-              bytes
+              bytes × (specs.source-of limits ≡ None)
           | Err _ ↦ ⊤
         ]
     }
 {
+    if limits.source.is_some() {
+        return Err(Fault::UnresolvedImport);
+    }
     if limits.minimum > MAX_PAGES {
         return Err(Fault::MemoryLimit);
     }
@@ -67,8 +70,8 @@ pub(crate) fn initialize(
 }
 
 pub(crate) fn initialize_extra(
-    primary: Option<Limits>,
-    extra: &[Limits],
+    primary: Option<Limits<'_>>,
+    extra: &[Limits<'_>],
     data: &[Segment<'_>],
 ) -> Result<Vec<Vec<u8>>, Fault>
     ensures {
@@ -126,7 +129,7 @@ pub(crate) fn size(bytes: &[u8]) -> Option<u32>
     Some(pages as u32)
 }
 
-pub(crate) fn count(bytes: &[u8], memory: Option<Limits>) -> Option<u64>
+pub(crate) fn count(bytes: &[u8], memory: Option<Limits<'_>>) -> Option<u64>
     ensures {
         elim result [
           | Some pages ↦ (pages ≡ length bytes.now / 65536)
@@ -157,7 +160,7 @@ pub(crate) fn has_room(primary: usize, extra: &[Vec<u8>], delta: u64) -> bool {
 pub(crate) fn grow(
     bytes: &mut Vec<u8>,
     room: bool,
-    limits: Limits,
+    limits: Limits<'_>,
     delta: u64,
     budget: &mut usize,
 ) -> Result<u32, Fault>

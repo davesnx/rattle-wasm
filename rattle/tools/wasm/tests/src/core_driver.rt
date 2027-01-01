@@ -14,7 +14,7 @@ fn word(input: &mut &[u8]) -> u32 {
 }
 
 fn reference_actions(bytes: &[u8]) -> Vec<u8> {
-    let module = Module::validate(bytes).unwrap();
+    let module = Module::validate_closed(bytes).unwrap();
     let mut actions = bytes.to_vec();
     for index in 0..module.function_count() {
         for instruction in module.code(index).unwrap() {
@@ -60,7 +60,7 @@ fn main() {
             Ok((bytes, families)) => {
                 assert!(families.is_empty());
                 fs::write(output, &bytes).unwrap();
-                let module = Module::validate(&bytes).unwrap();
+                let module = Module::validate_closed(&bytes).unwrap();
                 let mut instance = module.instantiate().unwrap();
                 match instance.invoke("f", &[Value::I32(0x40000000)]) {
                     Ok(Some(Value::I32(bits))) => println!("i32 {bits}"),
@@ -94,7 +94,7 @@ fn main() {
     }
     if path == "--validate-actions" {
         let source = fs::read(args.next().unwrap()).unwrap();
-        match Module::validate(&source) {
+        match Module::validate_closed(&source) {
             Ok(_) => println!("valid"),
             Err(error) if error.kind == Kind::Unsupported => match wasm::lower_reference_calls(
                 &source,
@@ -202,7 +202,7 @@ fn main() {
         let namespace = args.next().unwrap();
         let bytes = fs::read(args.next().unwrap()).unwrap();
         assert!(args.next().is_none());
-        let provider = match Module::validate(&bytes) {
+        let provider = match Module::validate_closed(&bytes) {
             Ok(module) => module,
             Err(error) => return report_error(error),
         };
@@ -260,7 +260,7 @@ fn main() {
         assert!(!inputs.is_empty());
         let mut used_storage = false;
         for (namespace, bytes) in &inputs {
-            let provider = match Module::validate(bytes) {
+            let provider = match Module::validate_closed(bytes) {
                 Ok(module) => module,
                 Err(error) => return report_error(error),
             };
@@ -317,7 +317,7 @@ fn main() {
         };
         let provider_bytes = fs::read(args.next().unwrap()).unwrap();
         let mode = args.next();
-        match Module::validate(&provider_bytes) {
+        match Module::validate_closed(&provider_bytes) {
             Err(error) if !globals && error.kind == Kind::Unsupported && mode.is_none() => {
                 match wasm::link_typed_tables(&consumer, &namespace, &provider_bytes) {
                     Ok(linked) => linked,
@@ -363,7 +363,7 @@ fn main() {
     };
     let lowered;
     let mut null_calls = Vec::new();
-    let module = match Module::validate(&bytes) {
+    let module = match Module::validate_closed(&bytes) {
         Ok(module) => module,
         Err(error) if error.kind == Kind::Unsupported => {
             lowered = match wasm::lower_reference_calls(&bytes) {
@@ -419,7 +419,7 @@ fn main() {
                 },
                 Err(failure) => return report_error(failure),
             };
-            match Module::validate(&lowered) {
+            match Module::validate_closed(&lowered) {
                 Ok(module) => module,
                 Err(failure) => return report_error(failure),
             }

@@ -2273,6 +2273,7 @@ pub data ExtraPlaced : ℕ → List Limits → List Segment → List (List ℕ) 
   extra-one : {idx : ℕ} {l : Limits} {ls : List Limits} {segments : List Segment}
       {memory : List ℕ} {extra : List (List ℕ)}
       → PlacedAt idx (blank (l.minimum * 65536)) segments memory
+      → l.source ≡ none
       → ExtraPlaced (suc idx) ls segments extra
       → ExtraPlaced idx (l ∷ ls) segments (memory ∷ extra)
 
@@ -2309,6 +2310,7 @@ pub data Allocated (m : Module) : Store → Type 0 where
           })
   with-memory : {l : Limits} {memory : List ℕ} {extra tables : List (List ℕ)}
       → m.memory ≡ some l
+      → l.source ≡ none
       → Placed (blank (l.minimum * 65536)) m.segments memory
       → ExtraPlaced 1 m.extra m.segments extra
       → ElementsPlaced (map (λ t. repeated t.minimum t.initial) m.tables) m.elements tables

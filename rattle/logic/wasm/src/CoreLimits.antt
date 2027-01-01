@@ -10,7 +10,7 @@ from RattleWasm.Module use Limits, Module, empty, wide-memory
 from native.List use length
 from std.Bool use cond, false
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Option use some
+from std.Option use none, some
 from std.Path use refl, ◌≡◌
 
 abbrev pub caller-operands : List RattleWasm.Machine.Frame → ℕ
@@ -127,7 +127,9 @@ permitted-guest-growth-may-fail m st l delta hostCapacity r bytes rest stack loc
     (memory-grow decoded hasMemory guest, memory-refuse decoded)
 
 abbrev pub one-page : Module
-one-page = record empty { memory = some (record { minimum = 0; maximum = 1; wide = false }) }
+one-page = record empty {
+  memory = some (record { minimum = 0; maximum = 1; wide = false; source = none });
+}
 
 abbrev pub empty-store : Store
 empty-store = record {
@@ -150,5 +152,5 @@ pub zero-growth-counterexample :
         (active (frame 0 [] [ 4294967295 ] [] []) [] empty-store)
 zero-growth-counterexample =
     permitted-guest-growth-may-fail one-page empty-store
-      (record { minimum = 0; maximum = 1; wide = false }) 0 65536 0 [ 0 ] [] [] [] [] []
-      (byte omega) refl omega omega
+      (record { minimum = 0; maximum = 1; wide = false; source = none }) 0 65536 0 [ 0 ] [] [] [] []
+      [] (byte omega) refl omega omega

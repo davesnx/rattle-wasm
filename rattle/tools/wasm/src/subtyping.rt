@@ -3270,7 +3270,7 @@ pub(crate) fn lower_exceptions(
                 }
             }
             2 => {
-                let prefix = Module::validate(&out)?;
+                let prefix = Module::validate_closed(&out)?;
                 exception_imports(
                     &mut section,
                     providers,
@@ -3463,7 +3463,7 @@ fn lower_calls(bytes: &[u8], sites: &mut Vec<usize>) -> Result<Vec<u8>, Error> {
                 out.push(id);
                 emit_index(&mut out, payload.len());
                 out.extend_from_slice(&payload);
-                let prefix = Module::validate(&out)?;
+                let prefix = Module::validate_closed(&out)?;
                 if changed {
                     let (_, translated) = singleton_types(&prefix.types);
                     lowered_ids = translated;
@@ -6784,9 +6784,9 @@ fn descriptor(
 }
 
 #[derive(Clone, Copy)]
-enum Binding {
+enum Binding<'a> {
     Typed(Field, Option<Table>),
-    Memory(Limits),
+    Memory(Limits<'a>),
 }
 
 fn provider_exports<'a>(
@@ -6794,7 +6794,7 @@ fn provider_exports<'a>(
     definitions: &mut Vec<Definition>,
     ids: &mut Vec<usize>,
     unique: &mut Vec<(usize, usize)>,
-) -> Result<Vec<(&'a str, u8, Binding)>, Error> {
+) -> Result<Vec<(&'a str, u8, Binding<'a>)>, Error> {
     let mut exports = Vec::new();
     let mut functions = Vec::new();
     let mut tables = Vec::new();
@@ -7017,12 +7017,12 @@ fn accepts(
 fn bind_imports<'a>(
     mut input: Reader<'a>,
     namespace: &str,
-    exports: &[(&str, u8, Binding)],
+    exports: &[(&str, u8, Binding<'a>)],
     relay: bool,
     definitions: &mut Vec<Definition>,
     ids: &mut Vec<usize>,
     unique: &mut Vec<(usize, usize)>,
-) -> Result<(ImportStatus, Vec<(&'a str, u8, Binding)>), Error> {
+) -> Result<(ImportStatus, Vec<(&'a str, u8, Binding<'a>)>), Error> {
     let base = definitions.len();
     let mut status = ImportStatus::Compatible;
     let mut kinds = Vec::new();
@@ -7435,7 +7435,7 @@ pub(crate) fn link_typed_tables(
     let malformed = input.error(Kind::Malformed);
     let limit = input.error(Kind::Limit);
     let lowered = lower(source)?;
-    let provider = Module::validate(&lowered)?;
+    let provider = Module::validate_closed(&lowered)?;
     let mut initializers = Vec::new();
     let mut initialized = 0usize;
     let mut out = b"\0asm\x01\0\0\0".to_vec();
@@ -7461,7 +7461,7 @@ pub(crate) fn link_typed_tables(
         last = id;
         match id {
             1 => {
-                let prefix = Module::validate(bytes.get(..input.offset()).ok_or(limit)?)?;
+                let prefix = Module::validate_closed(bytes.get(..input.offset()).ok_or(limit)?)?;
                 (definitions, ids) = singleton_types(&prefix.types);
                 copy_consumed(&mut out, before, input.bytes)?;
             }
@@ -7502,7 +7502,7 @@ pub(crate) fn link_typed_tables(
                 if globals.is_empty() {
                     return Err(unsupported);
                 }
-                let prefix = Module::validate(&out)?;
+                let prefix = Module::validate_closed(&out)?;
                 for _ in 0..section.count(MAX_ENTRIES)? {
                     let index = section.index()?;
                     definitions.get(index).ok_or(invalid)?;

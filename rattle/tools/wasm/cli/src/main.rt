@@ -78,6 +78,7 @@ fn diagnostic(fault: Fault) -> String {
         Fault::MemoryLimit => String::from("cannot allocate initial memory"),
         Fault::HostBounds => String::from("host copy out of bounds"),
         Fault::NoMemory => String::from("no memory"),
+        Fault::UnresolvedImport => String::from("unresolved memory import"),
         Fault::MissingExport => String::from("missing export"),
         Fault::Arity => String::from("wrong number of arguments"),
         Fault::ArgumentType => String::from("wrong argument type"),

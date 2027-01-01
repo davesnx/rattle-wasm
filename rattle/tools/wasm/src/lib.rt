@@ -19,7 +19,7 @@ pub use text::{check_module_tokens, check_text_tokens};
 pub use validate::check_arm;
 
 ghost { from RattleWasm.Binary use Signed32, Signed64, Unsigned, Unsigned64 };
-ghost { from RattleWasm.Module use Decodes, ElementEntry, Index, Module as Model, TableDeclaration, TableEntry, Vector, magic, only-passive as only_passive };
+ghost { from RattleWasm.Module use Closed, Decodes, ElementEntry, Index, Module as Model, TableDeclaration, TableEntry, Vector, magic, only-passive as only_passive };
 ghost { from RattleWasm.Module use ElementValue, ElementIndex, ElementOffset, TagEntry, FinalFunction, FunctionPrefix, FunctionType };
 ghost { from RattleWasm.Typing use Written, externref, funcref, Signature as ModelSignature };
 ghost { from RattleWasm.Typing use segment-range as segment_range };
@@ -342,11 +342,12 @@ impl<'a> Reader<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct Limits {
+struct Limits<'a> {
     minimum: usize,
     maximum: usize,
     wide: bool,
     bounded: bool,
+    source: Option<(&'a str, &'a str)>,
 }
 
 #[derive(Clone, Copy)]
@@ -841,8 +842,8 @@ struct Body<'a> {
 pub struct Module<'a> {
     types: Vec<Signature>,
     functions: Vec<usize>,
-    memory: Option<Limits>,
-    extra: Vec<Limits>,
+    memory: Option<Limits<'a>>,
+    extra: Vec<Limits<'a>>,
     globals: Vec<Global>,
     data: Vec<Segment<'a>>,
     exports: Vec<Export<'a>>,
@@ -1237,7 +1238,7 @@ fn emit_global(out: &mut Vec<u8>, ty: ValueType, bits: u128, flag: u8) -> Result
     Ok(())
 }
 
-fn selected_memory(provider: &Module<'_>, target: Target) -> Result<(usize, Limits), Error>
+fn selected_memory<'a>(provider: &Module<'a>, target: Target) -> Result<(usize, Limits<'a>), Error>
     ensures {
         elim result [
           | Ok pair ↦ specs.SelectedMemory provider.now target pair.0 pair.1
@@ -1266,11 +1267,11 @@ fn selected_memory(provider: &Module<'_>, target: Target) -> Result<(usize, Limi
     }
 }
 
-fn resolve_memory(
-    provider: &Module<'_>,
+fn resolve_memory<'a>(
+    provider: &Module<'a>,
     name: &str,
-    expected: Limits,
-) -> Result<(usize, Limits), Error>
+    expected: Limits<'_>,
+) -> Result<(usize, Limits<'a>), Error>
     ensures {
         elim result [
           | Ok pair ↦ specs.ResolvedMemory provider.now name.now expected pair.0 pair.1
@@ -1316,7 +1317,7 @@ fn resolve_memory(
     Err(error)
 }
 
-fn emit_memory(out: &mut Vec<u8>, limits: Limits) {
+fn emit_memory(out: &mut Vec<u8>, limits: Limits<'_>) {
     out.push(match (limits.wide, limits.bounded) {
         (false, false) => 0,
         (false, true) => 1,
@@ -1442,7 +1443,7 @@ fn compatible_signature(actual: &Signature, expected: &Signature) -> bool
     inputs && outputs
 }
 
-fn compatible_memory(actual: Limits, expected: Limits) -> bool
+fn compatible_memory(actual: Limits<'_>, expected: Limits<'_>) -> bool
     ensures {
         (result ≡ true → specs.MemoryMatches actual expected)
         × (specs.MemoryMatches actual expected → result ≡ true)
@@ -1594,7 +1595,7 @@ fn consumer_prefix(bytes: &[u8]) -> Result<(Module<'_>, Reader<'_>, usize, Reade
                 offset,
             });
         }
-        let mut prefix = Module::validate(bytes.get(..offset).ok_or(limit)?)?;
+        let mut prefix = Module::validate_closed(bytes.get(..offset).ok_or(limit)?)?;
         let count = section.count(MAX_ENTRIES)?;
         let mut descriptors = Reader {
             bytes: section.bytes,
@@ -1604,7 +1605,7 @@ fn consumer_prefix(bytes: &[u8]) -> Result<(Module<'_>, Reader<'_>, usize, Reade
         return Ok((prefix, section, count, input));
     }
     Ok((
-        Module::validate(bytes)?,
+        Module::validate_closed(bytes)?,
         input,
         0,
         Reader { bytes: &[], end: 0 },
@@ -1633,7 +1634,7 @@ pub fn check_imports_from(
     providers: &[(&str, &Module<'_>)],
 ) -> Result<ImportStatus, Error> {
     for &(_, provider) in providers {
-        if provider.initializer.is_some() {
+        if provider.initializer.is_some() || provider.imports_memory() {
             return Err(Error {
                 kind: Kind::Unsupported,
                 offset: 0,
@@ -1684,7 +1685,7 @@ pub fn check_segment_bounds(
         offset: 0,
     };
     let (module, mut section, count) = consumer(bytes)?;
-    if module.initializer.is_some() || provider.initializer.is_some() {
+    if module.initializer.is_some() || provider.initializer.is_some() || provider.imports_memory() {
         return Err(unsupported);
     }
     let mut tables = Vec::new();
@@ -2091,6 +2092,14 @@ fn merge_imports(
     fresh: bool,
     global_slots: &[usize],
 ) -> Result<Vec<u8>, Error> {
+    for &(_, provider) in providers {
+        if provider.imports_memory() {
+            return Err(Error {
+                kind: Kind::Unsupported,
+                offset: 0,
+            });
+        }
+    }
     match merge_validated_imports(
         bytes,
         providers,
@@ -2223,7 +2232,7 @@ fn merge_validated_imports(
             last = order;
         }
         if id == 2 {
-            let prefix = match Module::validate(bytes.get(..offset).ok_or(limit)?) {
+            let prefix = match Module::validate_closed(bytes.get(..offset).ok_or(limit)?) {
                 Ok(module) => module,
                 Err(error) if allow_lowering && error.kind == Kind::Unsupported => {
                     let translated = subtyping::lower(bytes)?;
@@ -2650,19 +2659,19 @@ fn state_handlers(bytes: &[u8], tags: &[usize]) -> Result<Vec<u8>, Error> {
 fn validate_linked(linked: Vec<u8>) -> Result<Vec<u8>, Error>
     ensures {
         elim result [
-          | Ok bytes ↦ (m : Model) × Decodes bytes m × ValidWithNames m
+          | Ok bytes ↦ (m : Model) × Decodes bytes m × ValidWithNames m × Closed m
           | Err _ ↦ ⊤
         ]
     }
 {
-    Module::validate(&linked)?;
+    Module::validate_closed(&linked)?;
     Ok(linked)
 }
 
 pub fn link_typed_tables(bytes: &[u8], namespace: &str, source: &[u8]) -> Result<Vec<u8>, Error>
     ensures {
         elim result [
-          | Ok linked ↦ (m : Model) × Decodes linked m × ValidWithNames m
+          | Ok linked ↦ (m : Model) × Decodes linked m × ValidWithNames m × Closed m
           | Err _ ↦ ⊤
         ]
     }
@@ -2673,7 +2682,7 @@ pub fn link_typed_tables(bytes: &[u8], namespace: &str, source: &[u8]) -> Result
 pub fn link_state(inputs: &[(&str, &[u8])]) -> Result<Vec<u8>, Error>
     ensures {
         elim result [
-          | Ok linked ↦ (m : Model) × Decodes linked m × ValidWithNames m
+          | Ok linked ↦ (m : Model) × Decodes linked m × ValidWithNames m × Closed m
           | Err _ ↦ ⊤
         ]
     }
@@ -2706,14 +2715,14 @@ pub fn link_state(inputs: &[(&str, &[u8])]) -> Result<Vec<u8>, Error>
     sections[1].extend_from_slice(&[0x60, 0, 0]);
     counts[1] = 1;
     let mut providers: Vec<(&str, Module<'_>, [Vec<usize>; 5])> = Vec::new();
-    let mut memories: Vec<Limits> = Vec::new();
+    let mut memories: Vec<Limits<'_>> = Vec::new();
     let mut size = 0usize;
     for (ordinal, &(namespace, bytes)) in inputs.iter().enumerate() {
         size = size.checked_add(bytes.len()).ok_or(limit)?;
         if size > MAX_BYTES || ordinal >= 128 {
             return Err(limit);
         }
-        let (mut module, mut imports, count, mut remaining) = match Module::validate(bytes) {
+        let (mut module, mut imports, count, mut remaining) = match Module::validate_closed(bytes) {
             Ok(module) => (
                 module,
                 Reader { bytes: &[], end: 0 },
@@ -2853,7 +2862,13 @@ pub fn link_state(inputs: &[(&str, &[u8])]) -> Result<Vec<u8>, Error>
                 return Err(unsupported);
             }
             slots[2].push(counts[5]);
-            memories.push(memory);
+            memories.push(Limits {
+                minimum: memory.minimum,
+                maximum: memory.maximum,
+                wide: memory.wide,
+                bounded: memory.bounded,
+                source: None,
+            });
             counts[5] = counts[5].checked_add(1).ok_or(limit)?;
             emit_memory(&mut sections[5], memory);
         }
@@ -2963,7 +2978,7 @@ pub fn link_state(inputs: &[(&str, &[u8])]) -> Result<Vec<u8>, Error>
         counts[10] = counts[10].checked_add(1).ok_or(limit)?;
         if !namespace.is_empty() {
             let provider = if count == 0 {
-                Module::validate(bytes)?
+                Module::validate_closed(bytes)?
             } else {
                 consumer(bytes)?.0
             };
@@ -2995,7 +3010,7 @@ pub fn link_overwritten_table(
 ) -> Result<Vec<u8>, Error>
     ensures {
         elim result [
-          | Ok linked ↦ (m : Model) × Decodes linked m × ValidWithNames m
+          | Ok linked ↦ (m : Model) × Decodes linked m × ValidWithNames m × Closed m
           | Err _ ↦ ⊤
         ]
     }
@@ -3054,12 +3069,12 @@ pub fn link_table_step(
 ) -> Result<Vec<u8>, Error>
     ensures {
         elim result [
-          | Ok linked ↦ (m : Model) × Decodes linked m × ValidWithNames m
+          | Ok linked ↦ (m : Model) × Decodes linked m × ValidWithNames m × Closed m
           | Err _ ↦ ⊤
         ]
     }
 {
-    let provider = Module::validate(source)?;
+    let provider = Module::validate_closed(source)?;
     let (module, mut imports, count) = consumer(bytes)?;
     let unsupported = imports.error(Kind::Unsupported);
     let limit = imports.error(Kind::Limit);
@@ -3262,7 +3277,7 @@ pub fn memory_bindings<'a>(
         let mut found = None;
         for (index, &(namespace, provider)) in providers.iter().enumerate() {
             if namespace == name {
-                if found.is_some() || provider.initializer.is_some() {
+                if found.is_some() || provider.initializer.is_some() || provider.imports_memory() {
                     return Err(unsupported);
                 }
                 let target = export_target(provider, field).ok_or(unsupported)?;
@@ -3305,7 +3320,7 @@ pub fn global_bindings<'a>(
 ) -> Result<(Vec<usize>, Vec<(&'a str, &'a str)>), Error> {
     let (module, mut section, count) = consumer(bytes)?;
     let unsupported = section.error(Kind::Unsupported);
-    if module.initializer.is_some() || provider.initializer.is_some() {
+    if module.initializer.is_some() || provider.initializer.is_some() || provider.imports_memory() {
         return Err(unsupported);
     }
     let mut slots = Vec::new();
@@ -3362,40 +3377,40 @@ pub fn global_bindings<'a>(
 pub fn lower_references(bytes: &[u8]) -> Result<Vec<u8>, Error>
     ensures {
         elim result [
-          | Ok lowered ↦ (m : Model) × Decodes lowered m × ValidWithNames m
+          | Ok lowered ↦ (m : Model) × Decodes lowered m × ValidWithNames m × Closed m
           | Err _ ↦ ⊤
         ]
     }
 {
     let lowered = subtyping::lower(bytes)?;
-    Module::validate(&lowered)?;
+    Module::validate_closed(&lowered)?;
     Ok(lowered)
 }
 
 pub fn lower_packed_arrays(bytes: &[u8]) -> Result<(Vec<u8>, Vec<(&str, u8)>), Error>
     ensures {
         elim result [
-          | Ok pair ↦ (m : Model) × Decodes pair.0 m × ValidWithNames m
+          | Ok pair ↦ (m : Model) × Decodes pair.0 m × ValidWithNames m × Closed m
           | Err _ ↦ ⊤
         ]
     }
 {
     let (lowered, families) = subtyping::packed_arrays(bytes)?;
-    Module::validate(&lowered)?;
+    Module::validate_closed(&lowered)?;
     Ok((lowered, families))
 }
 
 pub fn lower_reference_tests(bytes: &[u8]) -> Result<(Vec<u8>, Vec<(usize, ReferenceTrap)>), Error>
     ensures {
         elim result [
-          | Ok pair ↦ (m : Model) × Decodes pair.0 m × ValidWithNames m
+          | Ok pair ↦ (m : Model) × Decodes pair.0 m × ValidWithNames m × Closed m
           | Err _ ↦ ⊤
         ]
     }
 {
     let mut traps = Vec::new();
     let (lowered, _) = subtyping::reference_tests(bytes, false, &mut traps)?;
-    Module::validate(&lowered)?;
+    Module::validate_closed(&lowered)?;
     Ok((lowered, traps))
 }
 
@@ -3410,7 +3425,7 @@ pub fn host_reference(id: u32) -> u64
 pub fn lower_extern(bytes: &[u8]) -> Result<(Vec<u8>, Vec<(&str, Vec<u8>, u8)>), Error>
     ensures {
         elim result [
-          | Ok pair ↦ (m : Model) × Decodes pair.0 m × ValidWithNames m
+          | Ok pair ↦ (m : Model) × Decodes pair.0 m × ValidWithNames m × Closed m
           | Err _ ↦ ⊤
         ]
     }
@@ -3423,47 +3438,47 @@ pub fn lower_extern(bytes: &[u8]) -> Result<(Vec<u8>, Vec<(&str, Vec<u8>, u8)>),
             offset: 0,
         });
     }
-    Module::validate(&lowered)?;
+    Module::validate_closed(&lowered)?;
     Ok((lowered, exports))
 }
 
 pub fn lower_reference_calls(bytes: &[u8]) -> Result<(Vec<u8>, Vec<usize>), Error>
     ensures {
         elim result [
-          | Ok pair ↦ (m : Model) × Decodes pair.0 m × ValidWithNames m
+          | Ok pair ↦ (m : Model) × Decodes pair.0 m × ValidWithNames m × Closed m
           | Err _ ↦ ⊤
         ]
     }
 {
     let mut sites = Vec::new();
     let lowered = subtyping::lower_with_sites(bytes, &mut sites)?;
-    Module::validate(&lowered)?;
+    Module::validate_closed(&lowered)?;
     Ok((lowered, sites))
 }
 
 pub fn lower_null_results(bytes: &[u8]) -> Result<(Vec<u8>, Vec<(&str, u8)>), Error>
     ensures {
         elim result [
-          | Ok pair ↦ (m : Model) × Decodes pair.0 m × ValidWithNames m
+          | Ok pair ↦ (m : Model) × Decodes pair.0 m × ValidWithNames m × Closed m
           | Err _ ↦ ⊤
         ]
     }
 {
     let (lowered, families) = subtyping::null_results(bytes)?;
-    Module::validate(&lowered)?;
+    Module::validate_closed(&lowered)?;
     Ok((lowered, families))
 }
 
 pub fn lower_i31(bytes: &[u8]) -> Result<(Vec<u8>, Vec<(&str, u8)>), Error>
     ensures {
         elim result [
-          | Ok pair ↦ (m : Model) × Decodes pair.0 m × ValidWithNames m
+          | Ok pair ↦ (m : Model) × Decodes pair.0 m × ValidWithNames m × Closed m
           | Err _ ↦ ⊤
         ]
     }
 {
     let (lowered, families) = subtyping::i31_results(bytes, None)?;
-    Module::validate(&lowered)?;
+    Module::validate_closed(&lowered)?;
     Ok((lowered, families))
 }
 
@@ -3474,27 +3489,27 @@ pub fn link_i31<'a>(
 ) -> Result<(Vec<u8>, Vec<(&'a str, u8)>), Error>
     ensures {
         elim result [
-          | Ok pair ↦ (m : Model) × Decodes pair.0 m × ValidWithNames m
+          | Ok pair ↦ (m : Model) × Decodes pair.0 m × ValidWithNames m × Closed m
           | Err _ ↦ ⊤
         ]
     }
 {
     let (lowered, families) = subtyping::i31_results(bytes, Some((namespace, provider)))?;
-    Module::validate(&lowered)?;
+    Module::validate_closed(&lowered)?;
     Ok((lowered, families))
 }
 
 pub fn link_globals(bytes: &[u8], namespace: &str, provider: &Module<'_>) -> Result<Vec<u8>, Error>
     ensures {
         elim result [
-          | Ok linked ↦ (m : Model) × Decodes linked m × ValidWithNames m
+          | Ok linked ↦ (m : Model) × Decodes linked m × ValidWithNames m × Closed m
           | Err _ ↦ ⊤
         ]
     }
 {
     let (slots, _) = global_bindings(bytes, namespace, provider)?;
     let linked = merge_imports(bytes, &[(namespace, provider)], true, &slots)?;
-    Module::validate(&linked)?;
+    Module::validate_closed(&linked)?;
     Ok(linked)
 }
 
@@ -3505,20 +3520,20 @@ pub fn link_functions(
 ) -> Result<Vec<u8>, Error>
     ensures {
         elim result [
-          | Ok linked ↦ (m : Model) × Decodes linked m × ValidWithNames m
+          | Ok linked ↦ (m : Model) × Decodes linked m × ValidWithNames m × Closed m
           | Err _ ↦ ⊤
         ]
     }
 {
     let linked = merge_imports(bytes, &[(namespace, provider)], false, &[])?;
-    Module::validate(&linked)?;
+    Module::validate_closed(&linked)?;
     Ok(linked)
 }
 
 pub fn link_fresh(bytes: &[u8], namespace: &str, provider: &Module<'_>) -> Result<Vec<u8>, Error>
     ensures {
         elim result [
-          | Ok linked ↦ (m : Model) × Decodes linked m × ValidWithNames m
+          | Ok linked ↦ (m : Model) × Decodes linked m × ValidWithNames m × Closed m
           | Err _ ↦ ⊤
         ]
     }
@@ -3529,13 +3544,13 @@ pub fn link_fresh(bytes: &[u8], namespace: &str, provider: &Module<'_>) -> Resul
 pub fn link_fresh_from(bytes: &[u8], providers: &[(&str, &Module<'_>)]) -> Result<Vec<u8>, Error>
     ensures {
         elim result [
-          | Ok linked ↦ (m : Model) × Decodes linked m × ValidWithNames m
+          | Ok linked ↦ (m : Model) × Decodes linked m × ValidWithNames m × Closed m
           | Err _ ↦ ⊤
         ]
     }
 {
     let linked = merge_imports(bytes, providers, true, &[])?;
-    Module::validate(&linked)?;
+    Module::validate_closed(&linked)?;
     Ok(linked)
 }
 
@@ -3597,6 +3612,13 @@ impl<'a> Module<'a> {
         Some(self.bodies.get(index)?.locals.as_slice())
     }
 
+    fn imports_memory(&self) -> bool {
+        match self.memory {
+            Some(limits) => limits.source.is_some(),
+            None => false,
+        }
+    }
+
     pub fn memory_is_64(&self) -> bool
         ensures { result ≡ specs.wide-memory self.now.memory }
     {
@@ -3654,14 +3676,30 @@ impl<'a> Module<'a> {
     pub fn validate(bytes: &'a [u8]) -> Result<Self, Error>
         ensures {
             elim result [
-              | Ok parsed ↦ (bytes.now ≡ magic ++ drop 8 bytes.now)
-                  × (last : ℕ) × (count : Option ℕ)
-                  × specs.Sections (drop 8 bytes.now) specs.empty last count parsed []
-                  × (length parsed.functions ≡ length parsed.bodies)
-                  × specs.Counted count parsed.data
-                  × Decodes bytes.now (specs.model-of parsed)
-                  × specs.Matches parsed (specs.model-of parsed)
-                  × ValidWithNames (specs.model-of parsed) × specs.Typed parsed
+              | Ok parsed ↦ specs.Validated bytes.now parsed
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        Self::parse(bytes, true)
+    }
+
+    pub fn validate_closed(bytes: &'a [u8]) -> Result<Self, Error>
+        ensures {
+            elim result [
+              | Ok parsed ↦ specs.Validated bytes.now parsed × Closed (specs.model-of parsed)
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        Self::parse(bytes, false)
+    }
+
+    fn parse(bytes: &'a [u8], allow_imports: bool) -> Result<Self, Error>
+        ensures {
+            elim result [
+              | Ok parsed ↦ specs.Validated bytes.now parsed
+                  × (allow_imports ≡ false → Closed (specs.model-of parsed))
               | Err _ ↦ ⊤
             ]
         }
@@ -3767,9 +3805,15 @@ impl<'a> Module<'a> {
                 10 => module.read_code(&mut section)?,
                 11 => module.read_data(&mut section)?,
                 2 => {
-                    let count = section.index()?;
-                    if count != 0 {
-                        module.check_imports(&mut section, count)?;
+                    let mut original = Reader {
+                        bytes: section.bytes,
+                        end: section.end,
+                    };
+                    if !module.read_imports(&mut section, allow_imports)? {
+                        let count = original.index()?;
+                        module.memory = None;
+                        module.extra = Vec::new();
+                        module.check_imports(&mut original, count)?;
                         module.check_consumer(&mut input)?;
                         return Err(Error {
                             kind: Kind::Unsupported,
@@ -4021,12 +4065,69 @@ impl<'a> Module<'a> {
             return Ok(());
         }
         let first = Self::memory_entry(section)?;
-        self.memory = Some(first);
+        if self.memory.is_none() {
+            self.memory = Some(first);
+        } else {
+            self.extra.push(first);
+        }
         for entry in 1..count {
             let limits = Self::memory_entry(section)?;
             self.extra.push(limits);
         }
         Ok(())
+    }
+
+    fn read_imports(&mut self, section: &mut Reader<'a>, allow_imports: bool) -> Result<bool, Error>
+        ensures {
+            elim result [
+              | Ok accepted ↦ accepted ≡ true
+                  → specs.ImportVector section.old.bytes.now self.old self.new section.new.bytes.now
+                      × specs.memory-only self.old self.new
+                      × (allow_imports ≡ false → (self.new.memory ≡ self.old.memory)
+                        × (self.new.extra ≡ self.old.extra))
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let count = section.count(MAX_ENTRIES)?;
+        if count == 0 {
+            return Ok(true);
+        }
+        if !allow_imports {
+            return Ok(false);
+        }
+        let Some(first) = Self::import_entry(section)? else {
+            return Ok(false);
+        };
+        self.memory = Some(first);
+        for entry in 1..count {
+            let Some(limits) = Self::import_entry(section)? else {
+                return Ok(false);
+            };
+            self.extra.push(limits);
+        }
+        Ok(true)
+    }
+
+    fn import_entry(section: &mut Reader<'a>) -> Result<Option<Limits<'a>>, Error>
+        ensures {
+            elim result [
+              | Ok entry ↦ (limits : _) → entry ≡ Some limits
+                  → specs.ImportItem section.old.bytes.now limits section.new.bytes.now
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let namespace = section.name()?;
+        let name = section.name()?;
+        if section.byte()? != 2 {
+            return Ok(None);
+        }
+        let limits = Self::memory_entry(section)?;
+        Ok(Some(Limits {
+            source: Some((namespace, name)),
+            ..limits
+        }))
     }
 
     fn check_imports(&mut self, section: &mut Reader<'a>, count: usize) -> Result<(), Error> {
@@ -4192,7 +4293,7 @@ impl<'a> Module<'a> {
         Ok(())
     }
 
-    fn memory_entry(section: &mut Reader<'a>) -> Result<Limits, Error>
+    fn memory_entry(section: &mut Reader<'a>) -> Result<Limits<'a>, Error>
         ensures {
             elim result [
               | Ok limits ↦ specs.MemoryItem section.old.bytes.now limits section.new.bytes.now
@@ -4230,6 +4331,7 @@ impl<'a> Module<'a> {
                 maximum: high as usize,
                 wide: true,
                 bounded: flags == 5,
+                source: None,
             });
         }
         let minimum = section.unsigned64()?;
@@ -4249,6 +4351,7 @@ impl<'a> Module<'a> {
             maximum: maximum as usize,
             wide: false,
             bounded: flags == 1,
+            source: None,
         })
     }
 

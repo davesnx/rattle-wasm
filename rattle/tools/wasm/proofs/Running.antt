@@ -6326,7 +6326,7 @@ execute-impl-Module-a-allocate-returns-2 known model matched valid =
         let some-memory : model.memory ≡ some (limits way.in-Some.field-0) =
           rw way.in-Some.is at mem in
         rw (known.new-dropped.ensures.value, known.new-dropped_elements.ensures.value, way.bytes-is, ← values)
-          (with-memory some-memory (rw (data-is, ← segs) at placed) placed-extra.0 initialized)
+          (with-memory some-memory placed.1 (rw (data-is, ← segs) at placed.0) placed-extra.0 initialized)
       | inr way ↦
         let none-memory : model.memory ≡ none = rw way.in-None.is at mem in
         let passive : only-passive model.segments ≡ true = grind (valid.placed, none-memory) in

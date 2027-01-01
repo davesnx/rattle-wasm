@@ -23,10 +23,10 @@ from Rattle.wasm.crate.given use memory-initialize_extra-given
 from Rattle.wasm.specs use limits-of
 from RattleWasm.Machine use PlacedAt, ExtraPlaced
 from Rattle.wasm.specs use widths
-from Rattle.wasm.crate.given use impl-Module-a-read_memory-given
+from Rattle.wasm.crate.given use impl-Module-a-read_memory-given, impl-Module-a-read_imports-given
 from Rattle.wasm.types use Limits
 from Rattle.wasm.specs use limits-of
-from RattleWasm.Module use MemoryEntry
+from RattleWasm.Module use MemoryEntry, ImportEntry
 from Rattle.wasm.crate.given use link_types-given, link_code-given
 from Rattle.wasm.specs use link-types, link-code
 from Rattle.wasm.crate.given use execute-same_types-given
@@ -50,11 +50,11 @@ from Rattle.wasm.crate.given use
         impl-Module-a-export-given, execute-impl-Instance-a-get_global-given,
     impl-Module-a-read_code-given, impl-Module-a-read_data-given, impl-Module-a-read_exports-given,
     impl-Module-a-read_functions-given, impl-Module-a-read_tags-given, impl-Module-a-read_tables-given, impl-Module-a-read_elements-given, impl-Module-a-read_globals-given,
-    impl-Module-a-read_types-given, impl-Module-a-validate-given, validate-impl-Checker-m-b-expression-given,
+    impl-Module-a-read_types-given, impl-Module-a-parse-given, validate-impl-Checker-m-b-expression-given,
     validate-impl-Checker-m-table_types-given, validate-declare-given, memory-initialize-given,
     execute-impl-Module-a-allocate-given
 from RattleWasm.Machine use Placed, blank, repeated
-from Rattle.wasm.specs use segment-of,
+from Rattle.wasm.specs use segment-of, model-of,
     Matches, Running, Typed, export-of, scalar, store-of, value-bits,
     CodeItem, DataItem, Declared, ExportItem, Holds, Kind, LocalGroups, Ops, Ready,
     Sections, TableItem, TypeEntry,
@@ -67,7 +67,7 @@ from RattleWasm.Typing use SingleTargets, TableTypes
 from std.Bool use false, true
 from RattleWasm.Execution use zeros
 from RattleWasm.Machine use Exported, ExportedGlobal
-from RattleWasm.Module use ElementEntry, Index, Items, Valid, Vector, magic, only-passive, Module as Model
+from RattleWasm.Module use Closed, ElementEntry, Index, Items, Valid, Vector, magic, only-passive, Module as Model
 from native.List use drop, length, take
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Path use ◌≡◌
@@ -107,10 +107,11 @@ impl-Module-a-read_tags = record {
     × (now.self.old.tags ≡ now.args.self.old.tags ++ xs);
 }
 
-abbrev pub impl-Module-a-validate {𝓁} : impl-Module-a-validate-given {𝓁, _}
-impl-Module-a-validate = record {
+abbrev pub impl-Module-a-parse {𝓁} : impl-Module-a-parse-given {𝓁, _}
+impl-Module-a-parse = record {
   loop-input = λ now. (now.args.bytes.now ≡ magic ++ drop 8 now.args.bytes.now)
-    × Sections (drop 8 now.args.bytes.now) empty now.last now.module.declared now.module now.input.bytes.now;
+    × Sections (drop 8 now.args.bytes.now) empty now.last now.module.declared now.module now.input.bytes.now
+    × (now.args.allow_imports ≡ false → Closed (model-of now.module));
 }
 
 abbrev pub impl-Module-a-read_data {𝓁} : impl-Module-a-read_data-given {𝓁, _}
@@ -358,7 +359,15 @@ impl-Module-a-read_memory = record {
   loop-entry = λ now. (1 ≤ now.entry) × (now.entry ≤ now.entry-end) × (xs : List Limits)
     × Items MemoryEntry (now.entry - 1) now.section-initial.old.bytes.now (map limits-of xs)
         now.section.old.bytes.now
-    × (now.self.old.extra ≡ now.args.self.old.extra ++ xs);
+    × (now.self.old.extra ≡ now.self-initial.old.extra ++ xs);
+}
+
+abbrev pub impl-Module-a-read_imports {𝓁} : impl-Module-a-read_imports-given {𝓁, _}
+impl-Module-a-read_imports = record {
+  loop-entry = λ now. (1 ≤ now.entry) × (now.entry ≤ now.entry-end) × (xs : List Limits)
+    × Items ImportEntry (now.entry - 1) now.section-initial.old.bytes.now (map limits-of xs)
+        now.section.old.bytes.now
+    × (now.self.old.extra ≡ now.self-initial.old.extra ++ xs);
 }
 
 abbrev pub resolve_global {𝓁} : resolve_global-given {𝓁, _}

@@ -10,7 +10,7 @@ mod specs ⦃this_target : ThisTarget⦄ where
 from Rattle.wasm.types use Table as TableTarget
 from RattleWasm.Module use Extern as MemoryExportTarget
 from RattleWasm.Machine use ExportedGlobal
-from RattleWasm.CoreValid use CoreDistinctNames
+from RattleWasm.CoreValid use CoreDistinctNames, ValidWithNames
 pub from RattleWasm.Typing use ScalarArg, implicit-arg, explicit-arg
 from RattleWasm.Binary use BlockIndex
 from RattleWasm.Typing use ExtraArg
@@ -55,7 +55,7 @@ from RattleWasm.Binary use Float32, Float64, Signed32, Signed64, TableLabels, Un
 from Rattle.core.specs.Text.Utf8 use IsUtf8
 from RattleWasm.Module use
     references, FunctionPrefix,
-    InitStack, Items, MemoryEntry, TagEntry, extra-memory, tag-extern, order as model-order,
+    Decodes, ImportEntry, InitStack, Items, MemoryEntry, TagEntry, magic, extra-memory, tag-extern, order as model-order,
     Code, Extern, Index, TableDeclaration, Vector, function, global, memory, only-passive, table-extern, Export as ModelExport,
     Table as ModelTable, Element as ModelElement, ElementEntry,
     global-type as model-global-type, wide-memory as model-wide-memory,
@@ -559,26 +559,26 @@ pub data OneMemory : List ℕ → Limits → List ℕ → Type 0 where
       → Unsigned 5 bytes 1 (0 ∷ limits)
       → Unsigned64 10 limits minimum rest
       → minimum ≤ 65536
-      → OneMemory bytes (record { minimum = minimum; maximum = 65536; wide = false; bounded = false }) rest
+      → OneMemory bytes (record { minimum = minimum; maximum = 65536; wide = false; bounded = false; source = none }) rest
   bounded : {minimum maximum : ℕ} {bytes limits middle rest : List ℕ}
       → Unsigned 5 bytes 1 (1 ∷ limits)
       → Unsigned64 10 limits minimum middle
       → Unsigned64 10 middle maximum rest
       → minimum ≤ maximum
       → maximum ≤ 65536
-      → OneMemory bytes (record { minimum = minimum; maximum = maximum; wide = false; bounded = true }) rest
+      → OneMemory bytes (record { minimum = minimum; maximum = maximum; wide = false; bounded = true; source = none }) rest
   unbounded-wide : {minimum : ℕ} {bytes limits rest : List ℕ}
       → Unsigned 5 bytes 1 (4 ∷ limits)
       → Unsigned64 10 limits minimum rest
       → minimum ≤ 2 ^ 48
-      → OneMemory bytes (record { minimum = minimum; maximum = 2 ^ 48; wide = true; bounded = false }) rest
+      → OneMemory bytes (record { minimum = minimum; maximum = 2 ^ 48; wide = true; bounded = false; source = none }) rest
   bounded-wide : {minimum maximum : ℕ} {bytes limits middle rest : List ℕ}
       → Unsigned 5 bytes 1 (5 ∷ limits)
       → Unsigned64 10 limits minimum middle
       → Unsigned64 10 middle maximum rest
       → minimum ≤ maximum
       → maximum ≤ 2 ^ 48
-      → OneMemory bytes (record { minimum = minimum; maximum = maximum; wide = true; bounded = true }) rest
+      → OneMemory bytes (record { minimum = minimum; maximum = maximum; wide = true; bounded = true; source = none }) rest
 
 pub data Constant : ValueType → List ℕ → ℕ → List ℕ → Type 0 where
   i32-constant : {number : ℕ} {bytes rest : List ℕ}
@@ -686,8 +686,11 @@ table-of t = record {
 abbrev pub TableItem : ℕ → List ℕ → Table-Type → List ℕ → Type 0
 TableItem functions bytes t rest = TableDeclaration functions bytes (table-of t) rest
 
+abbrev pub source-of : Limits → Option (List ℕ × List ℕ)
+source-of l = elim l.source [ none ↦ none | some names ↦ some (names.0.now, names.1.now) ]
+
 abbrev pub limits : Limits → ModelLimits
-limits l = record { minimum = l.minimum; maximum = l.maximum; wide = l.wide }
+limits l = record { minimum = l.minimum; maximum = l.maximum; wide = l.wide; source = source-of l }
 
 abbrev pub limits-of : Limits → ModelLimits
 limits-of = limits
@@ -708,9 +711,35 @@ pub data MemoryVector : List ℕ → Module → Module → List ℕ → Type 0 w
       → Unsigned 5 body (suc n) tail
       → MemoryItem tail first mid
       → Items MemoryEntry n mid (map limits-of xs) rest
+      → old.memory ≡ none
       → new.memory ≡ some first
       → new.extra ≡ old.extra ++ xs
       → MemoryVector body old new rest
+  more-memories : {n : ℕ} {body tail mid rest : List ℕ} {old new : Module} {l first : Limits} {xs : List Limits}
+      → Unsigned 5 body (suc n) tail
+      → MemoryItem tail first mid
+      → Items MemoryEntry n mid (map limits-of xs) rest
+      → old.memory ≡ some l
+      → new.memory ≡ old.memory
+      → new.extra ≡ old.extra ++ (first ∷ xs)
+      → MemoryVector body old new rest
+
+abbrev pub ImportItem : List ℕ → Limits → List ℕ → Type 0
+ImportItem bytes l rest = ImportEntry bytes (limits-of l) rest
+
+pub data ImportVector : List ℕ → Module → Module → List ℕ → Type 0 where
+  no-imports : {body rest : List ℕ} {old new : Module}
+      → Unsigned 5 body 0 rest
+      → new.memory ≡ old.memory
+      → new.extra ≡ old.extra
+      → ImportVector body old new rest
+  imports : {n : ℕ} {body tail mid rest : List ℕ} {old new : Module} {first : Limits} {xs : List Limits}
+      → Unsigned 5 body (suc n) tail
+      → ImportItem tail first mid
+      → Items ImportEntry n mid (map limits-of xs) rest
+      → new.memory ≡ some first
+      → new.extra ≡ old.extra ++ xs
+      → ImportVector body old new rest
 
 abbrev pub memory-of : Option Limits → Option ModelLimits
 memory-of none = none
@@ -1220,10 +1249,10 @@ Started old new i =
     × (new.tags ≡ old.tags)
 
 pub data Read : ℕ → List ℕ → Module → Module → Option ℕ → Option ℕ → Type 0 where
-  read-empty : {id : ℕ} {body : List ℕ} {old : Module} {count : Option ℕ}
-      → id ≡ 2
-      → Unsigned 5 body 0 []
-      → Read id body old old count count
+  read-imports : {body : List ℕ} {old new : Module} {count : Option ℕ}
+      → ImportVector body old new []
+      → memory-only old new
+      → Read 2 body old new count count
   read-types : {body : List ℕ} {old new : Module} {count : Option ℕ} {xs : List Signature}
       → Vector TypeEntry body xs []
       → new.types ≡ old.types ++ xs
@@ -1621,6 +1650,17 @@ Stopped model name = EntryStopped model (some name)
 
 abbrev pub Typed : Module → Type 0
 Typed runtime = map (λ body. body.ty) runtime.bodies ≡ runtime.functions
+
+abbrev pub Validated : List ℕ → Module → Type 0
+Validated bytes parsed =
+    (bytes ≡ magic ++ drop 8 bytes)
+    × (last : ℕ) × (count : Option ℕ)
+    × Sections (drop 8 bytes) empty last count parsed []
+    × (length parsed.functions ≡ length parsed.bodies)
+    × Counted count parsed.data
+    × Decodes bytes (model-of parsed)
+    × Matches parsed (model-of parsed)
+    × ValidWithNames (model-of parsed) × Typed parsed
 
 abbrev pub Refused : Module → ℕ → List execute-Value → execute-Fault → Type 0
 Refused runtime index arguments fault =

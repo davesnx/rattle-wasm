@@ -470,7 +470,7 @@ fixture w b a = record {
   types = [ unary ];
   functions = [ 0, 0, 0 ];
   tables = [];
-  memory = some (record { minimum = 257; maximum = 8192; wide = false });
+  memory = some (record { minimum = 257; maximum = 8192; wide = false; source = none });
   extra = [];
   globals = [
     record { mutable = true; scalar = i32; value = 16777216 },

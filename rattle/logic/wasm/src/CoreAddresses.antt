@@ -1,0 +1,176 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim use absurd, ⊥
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌
+from RattleWasm.Binary use Unsigned
+from RattleWasm.CoreState use
+    CoreValue, external, f32, f64, function, i32, i64, null, reference, v128
+from RattleWasm.Machine use
+    Frame, Label, Run, Store, active, by-end, faulted, finished, frame, global-get, global-set,
+    halt, next, null-fault, out
+from RattleWasm.Module use Module
+from RattleWasm.Numeric use
+    Scalar, externref, f32 as float32, f64 as float64, funcref, i32 as int32, i64 as int64,
+    v128 as vector
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, length, set
+from std.List use List, [], ◌∷◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub data TypedRel : Scalar → ℕ → CoreValue → Type 0 where
+  typed-i32 : {n : ℕ} → n < 2 ^ 32 → TypedRel int32 n (i32 n)
+  typed-i64 : {n : ℕ} → n < 2 ^ 64 → TypedRel int64 n (i64 n)
+  typed-f32 : {n : ℕ} → n < 2 ^ 32 → TypedRel float32 n (f32 n)
+  typed-f64 : {n : ℕ} → n < 2 ^ 64 → TypedRel float64 n (f64 n)
+  typed-v128 : {n : ℕ} → n < 2 ^ 128 → TypedRel vector n (v128 n)
+  null-function : TypedRel funcref zero (reference null)
+  typed-function : {a : ℕ} → TypedRel funcref (suc a) (reference (function a))
+  null-external : TypedRel externref zero (reference null)
+  typed-external : {a : ℕ} → TypedRel externref (suc a) (reference (external a))
+
+pub typed-unique : {t : Scalar} {n : ℕ} {v w : CoreValue} → TypedRel t n v → TypedRel t n w → v ≡ w
+typed-unique (typed-i32 _) (typed-i32 _) = refl
+typed-unique (typed-i64 _) (typed-i64 _) = refl
+typed-unique (typed-f32 _) (typed-f32 _) = refl
+typed-unique (typed-f64 _) (typed-f64 _) = refl
+typed-unique (typed-v128 _) (typed-v128 _) = refl
+typed-unique null-function null-function = refl
+typed-unique typed-function typed-function = refl
+typed-unique null-external null-external = refl
+typed-unique typed-external typed-external = refl
+
+pub float-is-not-integer : {n : ℕ} → TypedRel float32 n (i32 n) → ⊥
+float-is-not-integer h = elim h [ ]
+
+pub integer-is-not-float : {n : ℕ} → TypedRel int32 n (f32 n) → ⊥
+integer-is-not-float h = elim h [ ]
+
+pub record Cell : Type 0 where
+  pub type : Scalar
+  pub value : CoreValue
+
+pub record GlobalsRel (types : List Scalar) (addresses machine : List ℕ) (cells : List Cell)
+    : Type 0 where
+  pub distinct :
+      (i j a : ℕ) → get_elem? addresses i ≡ some a → get_elem? addresses j ≡ some a → i ≡ j
+  pub located : (i n : ℕ)
+      → get_elem? machine i ≡ some n
+      → (a : ℕ) × (c : Cell) × (get_elem? addresses i ≡ some a)
+        × (get_elem? cells a ≡ some c)
+        × (get_elem? types i ≡ some c.type)
+        × TypedRel c.type n c.value
+
+get-set-same {ℓ} : {A : Type ℓ} (xs : List A) (i : ℕ) (old fresh : A)
+    → get_elem? xs i ≡ some old
+    → get_elem? (set xs i fresh) i ≡ some fresh
+get-set-same [] _ _ _ found = absurd cc
+get-set-same (_ ∷ _) zero _ _ _ = refl
+get-set-same (_ ∷ xs) (suc i) old fresh found = get-set-same xs i old fresh found
+
+get-set-other {ℓ} : {A : Type ℓ} (xs : List A) (i j : ℕ) (fresh : A)
+    → (i ≡ j → ⊥)
+    → get_elem? (set xs i fresh) j ≡ get_elem? xs j
+get-set-other [] _ _ _ _ = refl
+get-set-other (_ ∷ _) zero zero _ other = absurd (other refl)
+get-set-other (_ ∷ _) zero (suc _) _ _ = refl
+get-set-other (_ ∷ _) (suc _) zero _ _ = refl
+get-set-other (_ ∷ xs) (suc i) (suc j) fresh other =
+    get-set-other xs i j fresh λ same. other (ap suc same)
+
+pub write-cell : List Cell → ℕ → Cell → CoreValue → List Cell
+write-cell cells a c v = set cells a (record c { value = v })
+
+pub globals-write :
+    {types : List Scalar} {addresses machine : List ℕ} {cells : List Cell} {i a old n : ℕ}
+    {c : Cell} {v : CoreValue}
+    → GlobalsRel types addresses machine cells
+    → get_elem? machine i ≡ some old
+    → get_elem? addresses i ≡ some a
+    → get_elem? cells a ≡ some c
+    → TypedRel c.type n v
+    → GlobalsRel types addresses (set machine i n) (write-cell cells a c v)
+unfolding write-cell
+globals-write {types} {addresses} {machine} {cells} {i} {a} {old} {n} {c} {v} related held
+      at-address at-cell typed =
+    record { distinct = related.distinct; located = λ j m found. go j m found (ℕ_discrete i j) }
+  where
+    go : (j m : ℕ)
+        → get_elem? (set machine i n) j ≡ some m
+        → Dec (i ≡ j)
+        → (b : ℕ) × (d : Cell) × (get_elem? addresses j ≡ some b)
+          × (get_elem? (set cells a (record c { value = v })) b ≡ some d)
+          × (get_elem? types j ≡ some d.type)
+          × TypedRel d.type m d.value
+    go j m found (yes same) =
+        let (b, d, address, cell, declared, _) = related.located i old held in
+        let b-is : b ≡ a = some-injective b a (sym address ∙ at-address) in
+        let d-is : d ≡ c = some-injective d c (sym cell ∙ rw b-is at-cell) in
+        let m-is : n ≡ m =
+          some-injective n m (sym (get-set-same machine i old n held) ∙ rw (← same) at found) in
+        (a, record c { value = v }, rw (← same) at-address,
+          get-set-same cells a c (record c { value = v }) at-cell, rw (← same, ← d-is) declared,
+          rw (← m-is) typed)
+    go j m found (no other) =
+        let before = sym (get-set-other machine i j n other) ∙ found in
+        let (b, d, address, cell, declared, kept) = related.located j m before in
+        let apart : a ≡ b → ⊥ =
+          λ same. other (related.distinct i j a at-address (rw same address)) in
+        (b, d, address, get-set-other cells a b (record c { value = v }) apart ∙ cell, declared,
+          kept)
+
+pub write-keeps-type : (cells : List Cell) (a : ℕ) (c : Cell) (v : CoreValue) (b : ℕ) (d : Cell)
+    → get_elem? cells a ≡ some c
+    → get_elem? cells b ≡ some d
+    → (e : Cell) × (get_elem? (write-cell cells a c v) b ≡ some e) × (e.type ≡ d.type)
+unfolding write-cell
+write-keeps-type cells a c v b d at-a at-b = go (ℕ_discrete a b)
+  where
+    go :
+        Dec (a ≡ b)
+        → (e : Cell) × (get_elem? (set cells a (record c { value = v })) b ≡ some e)
+          × (e.type ≡ d.type)
+    go (yes same) = (record c { value = v },
+        rw (← same) (get-set-same cells a c (record c { value = v }) at-a),
+        ap (λ x. x.type) (some-injective c d (sym at-a ∙ rw same at-b)))
+    go (no other) = (d, get-set-other cells a b (record c { value = v }) other ∙ at-b, refl)
+
+pub write-trap-read :
+    {m : Module} {types : List Scalar} {addresses : List ℕ} {cells : List Cell} {st : Store}
+    {i a old n r : ℕ} {c : Cell} {v : CoreValue} {writing reading tail rest stack ls ls' : List ℕ}
+    {labels : List Label} {cs : List Frame}
+    → GlobalsRel types addresses st.globals cells
+    → get_elem? st.globals i ≡ some old
+    → get_elem? addresses i ≡ some a
+    → get_elem? cells a ≡ some c
+    → TypedRel c.type n v
+    → Unsigned 5 writing i (212 ∷ tail)
+    → Unsigned 5 reading i (11 ∷ rest)
+    → Run m 2
+        (active (frame r (36 ∷ writing) (n ∷ 0 ∷ stack) ls labels) cs st)
+        (faulted (record st { globals = set st.globals i n }))
+      × Run m 2
+          (active
+            (frame 1 (35 ∷ reading) [] ls' [])
+            []
+            (record st { globals = set st.globals i n }))
+          (finished [ n ] (record st { globals = set st.globals i n }))
+      × GlobalsRel types addresses (set st.globals i n) (write-cell cells a c v)
+      × (get_elem? (write-cell cells a c v) a ≡ some (record c { value = v }))
+      × (get_elem? types i ≡ some c.type)
+unfolding write-cell
+write-trap-read {types} {cells} {st} {i} {a} {old} {n} {c} {v} related held at-address at-cell typed
+      write read =
+    let (b, d, address, cell, declared, _) = related.located i old held in
+    let d-is : d ≡ c =
+      some-injective d c (sym cell ∙ rw (some-injective b a (sym address ∙ at-address)) at-cell) in
+    (next (global-set write (within st.globals i old held)) (next null-fault halt),
+      next (global-get read (get-set-same st.globals i old n held)) (next (out by-end) halt),
+      globals-write related held at-address at-cell typed,
+      get-set-same cells a c (record c { value = v }) at-cell, rw (← d-is) declared)
+  where
+    within : (xs : List ℕ) (k x : ℕ) → get_elem? xs k ≡ some x → k < length xs
+    within [] _ _ found = absurd cc
+    within (_ ∷ _) zero _ _ = omega
+    within (_ ∷ xs) (suc k) x found = omega (within xs k x found)

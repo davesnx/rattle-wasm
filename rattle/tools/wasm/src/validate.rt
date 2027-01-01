@@ -270,7 +270,7 @@ fn wrong_kind(value: Option<ValueType>, want_ref: bool) -> bool
     }
 }
 
-fn wide_memory(memory: Option<Limits>) -> bool
+fn wide_memory(memory: Option<Limits<'_>>) -> bool
     ensures { result ≡ specs.wide-memory memory }
 {
     match memory {
@@ -279,7 +279,7 @@ fn wide_memory(memory: Option<Limits>) -> bool
     }
 }
 
-fn invalid_address(memory: Option<Limits>, offset: u64) -> bool
+fn invalid_address(memory: Option<Limits<'_>>, offset: u64) -> bool
     ensures {
         result ≡ false → (specs.has-memory memory ≡ true)
             × ((specs.wide-memory memory ≡ true) ⊎ (offset < 4294967296))
@@ -291,7 +291,7 @@ fn invalid_address(memory: Option<Limits>, offset: u64) -> bool
     }
 }
 
-fn address(memory: Option<Limits>) -> &'static [ValueType]
+fn address(memory: Option<Limits<'_>>) -> &'static [ValueType]
     ensures { (s : List Scalar) → specs.stacked result.now s ≡ address_type (specs.wide-memory memory) ∷ s }
 {
     address_operand(wide_memory(memory))
@@ -361,7 +361,7 @@ fn table_grow_operands(table: Table) -> &'static [ValueType]
     }
 }
 
-fn addressed(memory: Option<Limits>, ty: ValueType) -> &'static [ValueType]
+fn addressed(memory: Option<Limits<'_>>, ty: ValueType) -> &'static [ValueType]
     ensures {
         (s : List Scalar) → specs.stacked result.now s
             ≡ specs.scalar ty ∷ address_type (specs.wide-memory memory) ∷ s
@@ -397,7 +397,7 @@ fn store_operands(wide: bool, ty: ValueType) -> &'static [ValueType]
     }
 }
 
-fn copy_operands(memory: Option<Limits>) -> &'static [ValueType]
+fn copy_operands(memory: Option<Limits<'_>>) -> &'static [ValueType]
     ensures {
         (s : List Scalar) → let a = address_type (specs.wide-memory memory) in
             specs.stacked result.now s ≡ a ∷ a ∷ a ∷ s
@@ -410,7 +410,7 @@ fn copy_operands(memory: Option<Limits>) -> &'static [ValueType]
     }
 }
 
-fn fill_operands(memory: Option<Limits>) -> &'static [ValueType]
+fn fill_operands(memory: Option<Limits<'_>>) -> &'static [ValueType]
     ensures {
         (s : List Scalar) → let a = address_type (specs.wide-memory memory) in
             specs.stacked result.now s ≡ a ∷ i32 ∷ a ∷ s
