@@ -1,12 +1,8 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! The binary format's numbers, and the opcodes that the emitter names.
-
-/// The prefix of the vector instructions.
 pub const VECTOR: u8 = 0xfd;
 
-/// The prefix of the bulk memory operations and the saturating conversions.
 pub const MISC: u8 = 0xfc;
 
 pub const I32: u8 = 0x7f;
@@ -33,7 +29,6 @@ pub fn signed(out: &mut Vec<u8>, number: i64) {
     out.push((rest.cast_unsigned() & 0x7f) as u8);
 }
 
-/// The low 32 bits.
 pub fn half_of(bits: u64) -> i32 {
     ((bits & 0xffff_ffff) as u32).cast_signed()
 }
@@ -48,7 +43,6 @@ pub fn i64_const(out: &mut Vec<u8>, number: i64) {
     signed(out, number);
 }
 
-/// A length, and then that many bytes.
 pub fn sized(out: &mut Vec<u8>, contents: &[u8]) {
     unsigned(out, contents.len() as u64);
     out.extend_from_slice(contents);

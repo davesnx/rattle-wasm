@@ -1,8 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! The lines of a block.
-
 ghost { from Rattle.mid.specs.Grown use Sized };
 ghost { from Rattle.mid.specs.Shape use Shaped };
 
@@ -24,16 +22,13 @@ use object::{Runtime, Symbol};
 use recipes::format::CODE;
 use select_base::joints::{Joint, joint_of};
 
-/// The longest copy that is written as loads and stores.
 const MOST_INLINE: u32 = 128;
 
-/// Fills a function's slots, which the linker has done.
 const FILL_SLOTS: Runtime = Runtime::Table(0);
 
 /// What Linux answers to a call that it doesn't have, which is `-ENOSYS`.
 const NO_SUCH_CALL: i64 = -38;
 
-/// By line: what it does with the next one, on the two halves of a vector.
 pub fn joints(f: &Func) -> Vec<Option<Joint>>
     requires { Sized f.now × Shaped f.now }
 {
@@ -256,7 +251,6 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Two operands and the opcode for their size.
     fn sized(&mut self, s: Size, wide: u8, narrow: u8, lhs: Operand, rhs: Operand) {
         self.sized_word(s, lhs);
         self.sized_word(s, rhs);
@@ -285,8 +279,6 @@ impl<'a> Emitter<'a> {
         self.set_sized(s, dst);
     }
 
-    /// Of 64 bits, from the products of their halves. With `h` and `l` for those of `a` and `b`, `mid` is
-    /// `ha * lb + (la * lb >> 32)`, and the result `ha * hb + (mid >> 32) + ((l(mid) + la * hb) >> 32)`.
     fn mul_high(&mut self, op: BinOp, s: Size, dst: Reg, lhs: Operand, rhs: Operand) {
         let is_signed = matches!(op, BinOp::MulHighSigned);
         if let Size::S32 = s {
@@ -493,7 +485,6 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Pushes a fused product and sum of the words, or with `above` of their upper halves.
     fn fused(&mut self, f: Float, words: [Reg; 3], above: bool) {
         for reg in words {
             self.word(Operand::Reg { reg });
@@ -523,7 +514,6 @@ impl<'a> Emitter<'a> {
         });
     }
 
-    /// Divides `high * 2^64 + low` by `divisor`, which is over `high`, a bit at a time.
     fn divide_long(&mut self, rest: bool, dst: Reg, high: Operand, low: Operand, divisor: Operand) {
         let (left, quotient, count) = (self.spare_word(0), self.spare_word(1), self.spare_word(2));
         self.word(high);
@@ -580,7 +570,6 @@ impl<'a> Emitter<'a> {
         self.out.push(0x83);
     }
 
-    /// Pushes an `i32`, which is 0 unless the test gives what is wanted.
     pub fn test(&mut self, test: Test, wanted: bool) {
         match test {
             Test::Int { cond, w, lhs, rhs } => {
@@ -639,7 +628,6 @@ impl<'a> Emitter<'a> {
             .push(code.saturating_add(if is_wide { 0x51 } else { 0x46 }));
     }
 
-    /// Pushes an operand of a test: an `i64` at 64 bits, and else an `i32` that has its low bits.
     fn cut(&mut self, w: Width, is_signed: bool, from: Operand) {
         if let Operand::Imm { bits } = from {
             if w == Width::W64 {
@@ -687,7 +675,6 @@ impl<'a> Emitter<'a> {
         self.set(dst);
     }
 
-    /// Pushes the start as an `i32`, and gives the offset that the access adds.
     pub fn address(&mut self, addr: Addr) -> u64 {
         match addr.base {
             Base::Reg { reg } => self.half(Operand::Reg { reg }),
@@ -710,7 +697,6 @@ impl<'a> Emitter<'a> {
         0
     }
 
-    /// What follows the opcode of an access. No alignment is promised.
     pub fn at(&mut self, offset: u64) {
         self.out.push(0);
         unsigned(&mut self.out, offset);
@@ -745,7 +731,6 @@ impl<'a> Emitter<'a> {
         self.at(offset);
     }
 
-    /// Every load comes before the first store.
     fn copy(&mut self, dst: Addr, src: Addr, len: u32) {
         if len == 0 {
             return;
@@ -940,7 +925,6 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// The last is on top.
     fn results(&mut self, results: Run) {
         for nth in 0..results.len {
             let last = results.len.saturating_sub(nth).saturating_sub(1);
@@ -951,7 +935,6 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// One past the last is 0.
     fn argument(&self, args: Run, nth: u32) -> Operand {
         match self.f.operands.get(args.first.saturating_add(nth) as usize) {
             Some(word) if nth < args.len => *word,
@@ -969,7 +952,6 @@ impl<'a> Emitter<'a> {
             .copied()
     }
 
-    /// The module has one thread, so a step is a load and at most one store.
     fn atomic(&mut self, step: Atomic, args: Run, results: Run) {
         let w = match step {
             Atomic::None => return self.refuse("an atomic step of no kind"),
@@ -1032,7 +1014,6 @@ fn pick<T: Copy>(f: Float, narrow: T, wide: T) -> T {
     }
 }
 
-/// The largest number of the width.
 pub fn mask(w: Width) -> u64 {
     match w {
         Width::W8 => 0xff,

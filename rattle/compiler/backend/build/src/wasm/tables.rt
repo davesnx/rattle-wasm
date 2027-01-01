@@ -1,8 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! Makes, as constants, the tables that a native program makes as it runs. They have the same layout.
-
 use base::ItemId;
 use codegen::{Named, Unit};
 use layout::{Concrete, Environment, ItemMap, Types, View};
@@ -15,13 +13,10 @@ use recipes::format::{CONST_VALUE, FIRST_METHOD, FIRST_PART, WITNESS};
 use recipes::{Slots, Wanted};
 use std::collections::HashMap;
 
-/// A witness's parts may never end, since each may be at a larger type.
 const MOST_TABLES: u32 = 1 << 16;
 
-/// The address of a type's table, whose layout takes the two words before that.
 const AFTER_LAYOUT: u64 = 16;
 
-/// An address in a static.
 #[derive(Clone, Copy)]
 pub struct Target {
     pub symbol: Symbol,
@@ -32,22 +27,17 @@ pub struct Target {
 pub struct Tables<'a> {
     types: Types<'a>,
     names: &'a HashMap<u64, String>,
-    /// How many parameters each generic function has.
     parameters: HashMap<u64, u32>,
-    /// Its copies, by their arguments.
     copies: HashMap<u64, Vec<(Vec<Concrete>, ItemId)>>,
     of_values: HashMap<Concrete, Target>,
     vtables: HashMap<Concrete, Target>,
-    /// Those that have an address, but no contents yet.
     unfilled: Vec<(Concrete, Target)>,
-    /// Those whose addresses are new since the last call of `targets`.
     added: Vec<Concrete>,
     count: u32,
     pub made: Vec<(Symbol, Contents)>,
 }
 
 impl<'a> Tables<'a> {
-    /// `copies` has a description of each.
     pub fn new(
         items: &'a ItemMap,
         crates: &[Unit],
@@ -80,7 +70,6 @@ impl<'a> Tables<'a> {
         tables
     }
 
-    /// A description's last statement calls what the copy stands for.
     fn add_copy(&mut self, copy: &Named<PackedFunction>) -> Option<()> {
         let description = copy.item().get();
         let environment = self.environment(&description.generics).ok()?;
@@ -109,8 +98,6 @@ impl<'a> Tables<'a> {
         self.types.instantiate(generics, &[]).map_err(|_| missing())
     }
 
-    /// What each slot of a function or a static has to point to. A failure takes back the tables that it
-    /// added, since they may have no contents.
     pub fn targets(
         &mut self,
         generics: &Generics<'_>,
@@ -176,7 +163,6 @@ impl<'a> Tables<'a> {
         }
     }
 
-    /// A method that lacks arguments of its own can't be called through a vtable, so it gets no code.
     fn descriptor(&mut self, function: ItemId, arguments: &[Concrete]) -> Result<Target, String> {
         let bits = function.to_bits();
         let count = self.parameters.get(&bits).copied().unwrap_or(0) as usize;
@@ -238,7 +224,6 @@ impl<'a> Tables<'a> {
         Ok(())
     }
 
-    /// The table of a type, a const or a witness. Each has one, so comparing addresses compares those.
     fn of_value(&mut self, it: Concrete) -> Result<Target, String> {
         if let Some(target) = self.of_values.get(&it) {
             return Ok(*target);
@@ -264,7 +249,6 @@ impl<'a> Tables<'a> {
         Ok(target)
     }
 
-    /// The address of a witness's constant.
     fn constant(&mut self, witness: Concrete, index: u32) -> Result<Target, String> {
         let (mut witness, mut index) = (witness, index);
         loop {
@@ -301,7 +285,6 @@ impl<'a> Tables<'a> {
         it.constants.clone().nth(index as usize)
     }
 
-    /// A witness's trait, and how many parts and methods it has.
     fn outline(&self, witness: Concrete) -> Result<(ItemId, u32, u32), String> {
         if let Some(View::Witness(id)) = self.types.try_view(witness)
             && let Some(Declaration::Impl(it)) = self.types.declaration(id)
@@ -389,7 +372,6 @@ fn words(count: u32) -> u64 {
     (count as u64).saturating_mul(8)
 }
 
-/// This many bytes from a table's address, as an offset in its static.
 fn from(own: Target, bytes: i32) -> u64 {
     own.offset.wrapping_add_signed(bytes as i64)
 }

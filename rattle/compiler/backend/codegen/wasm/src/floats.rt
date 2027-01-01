@@ -1,8 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! The arithmetic of floats that WebAssembly has no instruction for. The routines take and give a float's bits.
-
 use crate::bytes::{I64, i64_const};
 
 const F64: u8 = 0x7c;
@@ -19,10 +17,8 @@ const GET: u8 = 0x20;
 const SET: u8 = 0x21;
 const NO_RESULT: u8 = 0x40;
 
-/// A constant below 64 is the next byte.
 const NUMBER: u8 = 0x42;
 
-/// These are of `i64`, and those that compare give an `i32`.
 const IS_ZERO: u8 = 0x50;
 const EQUAL: u8 = 0x51;
 const DIFFER: u8 = 0x52;
@@ -42,14 +38,12 @@ const XOR: u8 = 0x85;
 const SHIFT: u8 = 0x86;
 const SHIFT_RIGHT: u8 = 0x88;
 
-/// These are of `i32`.
 const SAME: u8 = 0x46;
 const BOTH: u8 = 0x71;
 const EITHER: u8 = 0x72;
 const WRAP: u8 = 0xa7;
 const EXTEND: u8 = 0xad;
 
-/// These are of `f64`.
 const BELOW: u8 = 0x63;
 const ABOVE: u8 = 0x64;
 const PLUS: u8 = 0xa0;
@@ -58,11 +52,9 @@ const TIMES: u8 = 0xa2;
 const TO_BITS: u8 = 0xbd;
 const FROM_BITS: u8 = 0xbf;
 
-/// Turn the bits of an `f32` into an `f64`, and back.
 const WIDEN: [u8; 3] = [WRAP, 0xbe, 0xbb];
 const NARROW: [u8; 3] = [0xb6, 0xbc, EXTEND];
 
-/// How many bits a fraction has.
 const FRACTION: u8 = 52;
 
 const ONE: i64 = 1 << 52;
@@ -71,10 +63,6 @@ const SPECIAL: i64 = 2047;
 
 const INFINITY: i64 = 2047 << 52;
 
-/// `a * b + c` of `f32`s, with one rounding.
-///
-/// The product of two `f32`s is an `f64`. If the sum isn't, its lowest bit is set to 1, so that the last step
-/// rounds as if it saw the exact sum.
 pub fn fused_single() -> Vec<u8> {
     let (a, b, c, product, sum, back, rest, zero, bits) = (0, 1, 2, 3, 4, 5, 6, 7, 8);
     let mut out = vec![2, 5, F64, 1, I64];
@@ -105,11 +93,6 @@ pub fn fused_single() -> Vec<u8> {
     out
 }
 
-/// `a * b + c` of `f64`s, with one rounding.
-///
-/// WebAssembly's own steps are right where a number is 0 or isn't finite. Otherwise the product and `c` become
-/// numbers of 128 bits from 2^124 up to 2^126, times powers of two. The one with the lower power is shifted to
-/// the other's, and its lowest bit then says whether a 1 was shifted out.
 pub fn fused_double() -> Vec<u8> {
     let (a, b, c, of_a, of_b, power) = (0, 1, 2, 3, 4, 5);
     let (high, low, sign) = (6, 7, 8);
@@ -212,9 +195,6 @@ pub fn fused_double() -> Vec<u8> {
     out
 }
 
-/// What is left of `x` after a division by `y`. They are `f32`s if `is_wide` is 0, and so is the result.
-///
-/// It divides `x`'s digits by `y`'s, 11 bits at a time. Each step is exact.
 pub fn remainder() -> Vec<u8> {
     let (x, y, is_wide, of_x, of_y, sign, by) = (0, 1, 2, 3, 4, 5, 6);
     let mut out = vec![1, 4, I64, GET, is_wide, IS_ZERO, IF, NO_RESULT];
@@ -280,7 +260,6 @@ fn take_exponent(out: &mut Vec<u8>, from: u8, to: u8) {
     out.extend_from_slice(&[AND, SET, to]);
 }
 
-/// Turns the bits of a finite number that isn't 0 into its 53 digits, of which the first is 1.
 fn normalize(out: &mut Vec<u8>, it: u8, exponent: u8) {
     out.extend_from_slice(&[GET, it]);
     i64_const(out, ONE - 1);
@@ -294,7 +273,6 @@ fn normalize(out: &mut Vec<u8>, it: u8, exponent: u8) {
     out.extend_from_slice(&[OR, SET, it, END]);
 }
 
-/// `a * b * 2^20`, of numbers of 53 bits.
 fn multiply(out: &mut Vec<u8>, a: u8, b: u8, high: u8, low: u8) {
     let half = |out: &mut Vec<u8>, it: u8, is_high: bool| {
         out.extend_from_slice(&[GET, it]);
@@ -323,7 +301,6 @@ fn multiply(out: &mut Vec<u8>, a: u8, b: u8, high: u8, low: u8) {
     out.extend_from_slice(&[GET, low, NUMBER, 20, SHIFT, SET, low]);
 }
 
-/// Shifts to the right, and sets the lowest bit if a 1 was shifted out. It changes `by` and `lost`.
 fn shift_out(out: &mut Vec<u8>, high: u8, low: u8, by: u8, lost: u8) {
     out.extend_from_slice(&[GET, by]);
     i64_const(out, 127);

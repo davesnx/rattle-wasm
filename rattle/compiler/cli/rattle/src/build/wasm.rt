@@ -149,7 +149,6 @@ fn write_checked(arguments: &Arguments<'_>, bytes: &[u8]) -> Result<(), String> 
     Ok(())
 }
 
-/// The functions to export, and what the module calls them.
 #[never_panics]
 pub(super) fn exports<'a>(args: &Arguments<'a>) -> Result<(Vec<&'a str>, Vec<&'a str>), String> {
     let mut names = Vec::new();

@@ -18,37 +18,27 @@ use mid_flow::dom::Dom;
 use mid_flow::graph::Graph;
 use mid_flow::loops::{Loops, Within};
 
-/// What is left to write, last first.
 #[derive(Clone, Copy)]
 enum Task {
-    /// A block, and what it dominates.
     Tree(Label),
-    /// The block's own lines, and how it ends.
     Own(Label),
     Go { from: Label, to: Label },
     Else,
     End,
 }
 
-/// A construct that is open. A branch counts them from the innermost.
 #[derive(Clone, Copy)]
 enum Frame {
-    /// A branch starts the loop with this head again.
     Again(Label),
-    /// A branch goes to this block, which follows the construct.
     Before(Label),
     Arm,
 }
 
-/// By block. Each list goes from the last block in reverse postorder to the first.
 #[derive(Drop)]
 pub struct Places {
-    /// The first block that follows a construct of this one.
     first: Vec<Option<Label>>,
     next: Vec<Option<Label>>,
-    /// Whether the block follows a construct, so that a branch reaches it.
     follows: Vec<bool>,
-    /// Whether it follows the loop of the block that it is listed with.
     is_outside: Vec<bool>,
 }
 
@@ -107,7 +97,6 @@ pub fn places(f: &Func, flow: &Graph, dom: &Dom, loops: &Loops) -> Places
     places
 }
 
-/// The head of the outermost loop with `above` and not `block`.
 fn loop_left(flow: &Graph, loops: &Loops, above: Label, block: Label) -> Option<Label>
     requires {
         Linked flow.now × Nest loops.now flow.now × (above.id < BLOCKS) × InOrder flow.now block.id
@@ -129,7 +118,6 @@ fn loop_left(flow: &Graph, loops: &Loops, above: Label, block: Label) -> Option<
     left
 }
 
-/// Whether the block needs a branch: several edges lead forward to it, or a table's.
 fn has_ways_in(f: &Func, flow: &Graph, block: Label, at: usize) -> bool
     requires { Linked flow.now × InOrder flow.now block.id }
 {
@@ -270,7 +258,6 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Any key that has no case is stuck, so the last one stands for them.
     fn table(&mut self, block: Label, cases: Run, frames: &[Frame]) {
         self.out.push(0x0e);
         unsigned(&mut self.out, cases.len.saturating_sub(1) as u64);
@@ -301,7 +288,6 @@ impl<'a> Emitter<'a> {
         unsigned(&mut self.out, depth as u64);
     }
 
-    /// How many constructs a branch to the block crosses, or `None` if its code comes here.
     fn depth(&mut self, from: Label, to: Label, frames: &[Frame]) -> Option<usize> {
         let is_back = rank(self.flow, to) <= rank(self.flow, from);
         if !is_back && !flag(&self.places.follows, to) {
@@ -318,7 +304,6 @@ impl<'a> Emitter<'a> {
         Some(0)
     }
 
-    /// Writes nothing if the innermost construct ends here and the block follows it.
     fn go(&mut self, from: Label, to: Label, tasks: &mut Vec<Task>, frames: &[Frame]) {
         let is_next = rank(self.flow, to) > rank(self.flow, from)
             && matches!(tasks.last(), Some(Task::End));

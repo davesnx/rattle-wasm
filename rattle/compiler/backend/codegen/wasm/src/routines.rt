@@ -1,8 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! The routines that every program may call.
-
 use crate::bytes::{I32, MISC, i32_const, i64_const};
 use crate::floats;
 use crate::link::{HEAP_END, HEAP_START};
@@ -22,7 +20,6 @@ const GLOBAL_GET: u8 = 0x23;
 const GLOBAL_SET: u8 = 0x24;
 const MEMORY_SIZE: u8 = 0x3f;
 const MEMORY_GROW: u8 = 0x40;
-/// These are of `i32`.
 const LESS_SIGNED: u8 = 0x48;
 const LESS: u8 = 0x49;
 const GREATER: u8 = 0x4b;
@@ -37,7 +34,6 @@ const WRAP: u8 = 0xa7;
 const EXTEND: u8 = 0xad;
 const NO_RESULT: u8 = 0x40;
 
-/// `a * b + c` with one rounding, for which x86 has instructions. No native routine has these numbers.
 pub const FUSED_SINGLE: Runtime = Runtime::Table(254);
 pub const FUSED_DOUBLE: Runtime = Runtime::Table(255);
 
@@ -48,18 +44,14 @@ pub struct Routine {
     pub bytes: Vec<u8>,
 }
 
-/// The pages are those of WebAssembly, of 64 KiB. The byte whose address is a page's number says whether the
-/// page is in use. Nothing else lies that low.
 const FIRST_PAGE: i32 = (HEAP_START >> 16) as i32;
 
 const PAGES_END: i32 = (HEAP_END >> 16) as i32;
 
-/// How many pages a segment of the heap has.
 const SEGMENT: u8 = 32;
 
 const HEAP_ROOM: i64 = (HEAP_END - HEAP_START as u64) as i64;
 
-/// The global with the end of the pages that were ever in use. Those after it are still zeros.
 const TOUCHED: u8 = 1;
 
 pub fn has(routine: Runtime) -> bool {
@@ -78,7 +70,6 @@ pub fn has(routine: Runtime) -> bool {
     )
 }
 
-/// `RemapPages` always refuses, which it may do for no reason. Its caller copies then.
 pub fn body(routine: Runtime) -> Routine {
     let (parameters, results, bytes) = match routine {
         Runtime::MapPages => (1, 1, map_pages()),
@@ -98,12 +89,6 @@ pub fn body(routine: Runtime) -> Routine {
     }
 }
 
-/// Takes the first run of free pages that is long enough. A size over the heap's has none.
-///
-/// `end` goes up by a page at a time, and `start` moves behind each page that is in use. Then the memory grows to
-/// `end`, and the pages of the run that were ever in use become zeros.
-///
-/// A run of the size of a heap's segment starts at a multiple of that, since the heap releases any other.
 fn map_pages() -> Vec<u8> {
     let (size, count, start, end, past) = (0, 1, 2, 3, 4);
     let mut out = vec![1, 4, I32];
@@ -151,7 +136,6 @@ fn unmap_pages() -> Vec<u8> {
     out
 }
 
-/// The module has one thread, so a wait with no end would never return.
 fn wait() -> Vec<u8> {
     let (word, expected, is_timed) = (0, 1, 2);
     let mut out = vec![0, GET, word, WRAP, 0x28, 0, 0, GET, expected, WRAP, 0x46];
@@ -161,7 +145,6 @@ fn wait() -> Vec<u8> {
     out
 }
 
-/// Turns a size into an `i32`.
 fn page_count(out: &mut Vec<u8>) {
     i64_const(out, 65535);
     out.extend_from_slice(&[0x7c, 0x42, 16, 0x88, WRAP]);

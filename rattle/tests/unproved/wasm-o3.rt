@@ -1,8 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! What `wasm-o3.test.mjs` runs both natively and as WebAssembly.
-
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Copy)]
@@ -205,7 +203,6 @@ fn mix(hash: u64, a: f64, b: f64, c: f64) -> u64 {
     out
 }
 
-/// Few digits make sums that are halfway between two floats, and small scales make subnormal ones.
 fn floats(n: u32) {
     let (mut state, mut hash) = (n as u64, 0u64);
     for a in SPECIAL {
