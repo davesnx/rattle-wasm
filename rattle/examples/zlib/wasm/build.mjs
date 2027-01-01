@@ -49,8 +49,12 @@ export const build = output => rattle(output, "exports",
     ["compress_bound", "compress_level", "decompress"],
     [...codec, "exports=examples/zlib/wasm/exports.rt,core,zip,std"]);
 
+export const driver = output => rattle(output, "driver", [],
+    [...codec, "driver=examples/zlib/benchmark/drivers/rattle/src/main.rt,core,codec,zip,std"]);
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-    const result = build(process.argv[2] ?? "build/codec.wasm");
+    const [output = "build/codec.wasm", kind] = process.argv.slice(2);
+    const result = (kind === "native" ? driver : build)(output);
     if (result.error) throw result.error;
     process.stderr.write(result.stderr);
     process.exitCode = result.status ?? 1;
