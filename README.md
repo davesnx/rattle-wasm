@@ -5,6 +5,7 @@
 | Part | What it does |
 | --- | --- |
 | [Backend](rattle/compiler/cli/rattle/src/build/wasm.rt) | `rattle build --unproved --target wasm-js` compiles the functions you export and the code they call into a `.wasm` file. |
+| [Optimizing backend](rattle/compiler/backend/codegen/wasm/src/lib.rt) | `rattle build --unproved -O3 --whole-program --wasm-export NAME` takes the crates of a native build through the same optimizers, and then writes SIMD Wasm. It can [build the proved zlib codec](rattle/examples/zlib/README.md#build-the-proved-codec-for-speed). |
 | [Runner](rattle/tools/wasm/README.md#what-is-proved) | `rattle_wasm` validates the module and calls an export by name. We proved how the interpreter handles results, traps and step limits against a [model of Wasm](rattle/logic/wasm/src/Lib.antt) in [AnTT](antt/README.md), Rattle's proof assistant. |
 | [Output checker](rattle/logic/wasm-output/src/Lib.antt) | For supported examples, it proves that when Rattle's intermediate representation (MIR) returns a value, the named export can return the same value in that model. |
 
@@ -51,7 +52,7 @@ For a change of your own, give the agent an export name, its contract and a boun
 
 ## Scope and license
 
-This is research software. The proofs cover the [interpreter library](rattle/tools/wasm/README.md#what-is-trusted) and [specific output checks](rattle/logic/wasm-output/src/Lib.antt). They don't certify arbitrary compiler output, the [full Wasm codec](rattle/logic/wasm-output/README.md) or a browser's engine. Rattle and AnTT have [known safety gaps](rattle/docs/THREAT_MODEL.md). Keep them out of production and use trusted inputs and caches only.
+This is research software. The proofs cover the [interpreter library](rattle/tools/wasm/README.md#what-is-trusted) and [specific output checks](rattle/logic/wasm-output/src/Lib.antt). They don't certify arbitrary compiler output, the [full Wasm codec](rattle/logic/wasm-output/README.md) or a browser's engine. No theorem covers what the optimizing backend writes. We [test it against native builds](rattle/tests/unproved/wasm-o3.test.mjs). Rattle and AnTT have [known safety gaps](rattle/docs/THREAT_MODEL.md). Keep them out of production and use trusted inputs and caches only.
 
 See [upstream Rattle](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/README.md) for the original project and acknowledgments.
 

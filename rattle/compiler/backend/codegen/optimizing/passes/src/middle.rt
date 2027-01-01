@@ -50,7 +50,7 @@ where
           λ pool. IsExpandedFrom (graph function.old) pool (graph middle.new.spare.old)
     }
 {
-    let set = x64_select::lane_set();
+    let set = options.lanes;
     compose_lanes(function, middle.spare, &set);
     middle.simplify.seek_tables(true);
     simplify_function(function, options, middle, equations, set);
@@ -145,7 +145,7 @@ where
     if (function.nblocks == blocks || has_halves(function)) && !has_stopped {
         return words;
     }
-    simplify_function(function, options, middle, equations, x64_select::lane_set());
+    simplify_function(function, options, middle, equations, options.lanes);
     words
 }
 

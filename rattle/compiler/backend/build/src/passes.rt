@@ -157,7 +157,7 @@ fn add_item(symbol: Symbol, out: &mut Vec<ItemId>) {
     }
 }
 
-fn marked_inline(crates: &[Bodies]) -> HashSet<u64> {
+pub(crate) fn marked_inline(crates: &[Bodies]) -> HashSet<u64> {
     let mut marked = HashSet::new();
     for bodies in crates {
         for defined in bodies.functions() {

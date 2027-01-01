@@ -40,7 +40,9 @@ options:
   --target wasm64           build an unproved module with 64-bit pointers
   --target wasm-gc          use managed Wasm storage for wasm-js source crates
   --wasm-persistent         retain and reuse wasm-js heap pages between calls
-  --wasm-export NAME[=ALIAS] export a public root function; repeat for each export
+  --wasm-export NAME[=ALIAS] export a public root function; repeat for each export. With -O3 and
+                            --whole-program but no --target, build makes a module of x86_64-linux
+                            crates, through the native optimizers
   --wasm-import NAME=MOD.FN link a public foreign function on wasm-js
   --wasm-check NAME         check compress_bound or the full codec (codec)
   --wasm-tree-candidate FILE
@@ -439,7 +441,17 @@ impl<'a> Arguments<'a> {
         } else if arguments.wasm_check.is_some() {
             return Err(String::from("error: `--wasm-check` needs `--target wasm-js`"));
         } else if !arguments.wasm_exports.is_empty() {
-            return Err(String::from("error: `--wasm-export` needs `--target wasm-js`"));
+            if !matches!(arguments.step, Step::Build)
+                || !matches!(arguments.level(), Level::O3)
+                || !arguments.is_whole_program
+            {
+                return Err(String::from(
+                    "error: `--wasm-export` needs `--target wasm-js`, or `-O3 --whole-program`",
+                ));
+            }
+            if arguments.profile.is_some() {
+                return Err(String::from("error: `--wasm-export` doesn't take `--profile`"));
+            }
         }
         arguments.check_incremental()?;
         arguments.check_level()?;

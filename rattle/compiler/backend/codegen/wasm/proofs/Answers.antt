@@ -1,0 +1,29 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod Answers {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim use grind_qf
+use Rattle.goal_lemmas.specs.Bridge {𝓁} as bridge
+from Rattle.mid.types use Inst
+from Rattle.mid_func.specs.Fits use Edged-of, end_short, reads_short, writes_short
+use Rattle.wasm_codegen.crate.needs {𝓁} as goal
+
+pub body-compile-fill-requires : goal.body-compile-fill-requires-goal
+body-compile-fill-requires known =
+    let good = (rw known.if-not-fits.is at known.fits.ensures.value) tt in
+    (good.0, Edged-of _ good.0 good.1)
+
+pub body-line-returns : goal.body-line-returns-goal
+body-line-returns known = λ inst is.
+    let f = known.args.f.now in
+    let there = bridge.element_is f.insts known.args.row inst Inst.Nop grind_qf in
+    let runs = rw there at (known.requires.1.rows known.args.row known.if-row-ninsts.is).0 in
+    (runs, reads_short f inst runs, writes_short f inst runs)
+
+pub body-block_at-returns : goal.body-block_at-returns-goal
+body-block_at-returns known = λ block is.
+    let f = known.args.f.now in
+    let runs =
+      (known.requires.1.block_runs known.id.result block known.if-id-nblocks.is grind_qf).1 in
+    (runs, end_short f block.term runs)

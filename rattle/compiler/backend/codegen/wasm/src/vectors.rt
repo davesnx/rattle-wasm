@@ -1,0 +1,707 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Operations on lanes, as 128-bit instructions on both words of a vector or on a word alone.
+
+use crate::body::{Emitter, Home};
+use crate::bytes::{half_of, i32_const, i64_const};
+use machine::{FloatUn, Width};
+use mid::{BinOp, Cond, FloatCond, FloatOp, LaneOp, LaneSet, Operand, Reg, VectorOp};
+use mid_func::lanes;
+use select_base::joints::{Joint, Picking, Sides};
+use select_base::set::{CANDIDATES, WIDTHS};
+
+/// How the emitter does an operation on lanes.
+#[derive(Clone, Copy)]
+enum Way {
+    /// An instruction on the first words and the second words.
+    Whole(u32),
+    /// The same, with its operands in the other order.
+    Turned(u32),
+    /// On the second words alone.
+    Second(u32),
+    Shift(u32),
+    /// The opcode for lanes of 32 bits or fewer, or for one of 64. Each lane has its own count.
+    ShiftEach(u8),
+    ShiftAnd { op: u32, count: u8 },
+    /// An instruction whose operands are the two words of the low half, and of the high half.
+    Halves(u32),
+    /// The bytes that the shuffle takes of the first words and of the second words.
+    Zip,
+    Narrow,
+    Pick { low: u8, high: u8 },
+    Slide(u8),
+    /// The low half of the second words, made twice as long.
+    Extend(u32),
+    Long(u32),
+    MulWide,
+    Tops(u32),
+    Spread(u32),
+    Lookup { high: bool },
+    /// In the lowest 32 bits of each word, above which the first word stays.
+    Lowest { op: u32, takes_one: bool },
+    Missing,
+}
+
+fn by_width(w: Width, codes: [u32; 4]) -> Way {
+    let code = match w {
+        Width::W8 => codes[0],
+        Width::W16 => codes[1],
+        Width::W32 => codes[2],
+        Width::W64 => codes[3],
+    };
+    if code == 0 {
+        Way::Missing
+    } else {
+        Way::Whole(code)
+    }
+}
+
+fn float_way(op: FloatOp, w: Width) -> Way {
+    let (narrow, wide) = match op {
+        FloatOp::Add => (0xe4, 0xf0),
+        FloatOp::Sub => (0xe5, 0xf1),
+        FloatOp::Mul => (0xe6, 0xf2),
+        FloatOp::Div => (0xe7, 0xf3),
+        FloatOp::Of { op } => {
+            let (narrow, wide) = match op {
+                FloatUn::Sqrt => (0xe3, 0xef),
+                FloatUn::Trunc => (0x69, 0x7a),
+                FloatUn::Floor => (0x68, 0x75),
+                FloatUn::Ceil => (0x67, 0x74),
+                FloatUn::RoundEven => (0x6a, 0x94),
+                FloatUn::Round => return Way::Missing,
+            };
+            return match w {
+                Width::W32 => Way::Second(narrow),
+                Width::W64 => Way::Second(wide),
+                _ => Way::Missing,
+            };
+        }
+    };
+    by_width(w, [0, 0, narrow, wide])
+}
+
+fn vector_way(op: VectorOp, w: Width) -> Way {
+    match op {
+        VectorOp::AndNot => Way::Turned(0x4f),
+        VectorOp::Shl => shift(by_width(w, [0, 0x8b, 0xab, 0xcb])),
+        VectorOp::Shr => shift(by_width(w, [0, 0x8d, 0xad, 0xcd])),
+        VectorOp::Sar => shift(by_width(w, [0, 0x8c, 0xac, 0xcc])),
+        VectorOp::ShlBy => Way::ShiftEach(if w == Width::W64 { 0x86 } else { 0x74 }),
+        VectorOp::ShrBy => Way::ShiftEach(if w == Width::W64 { 0x88 } else { 0x76 }),
+        VectorOp::SarBy => Way::ShiftEach(if w == Width::W64 { 0x87 } else { 0x75 }),
+        VectorOp::ZipLow | VectorOp::ZipHigh if w != Width::W64 => Way::Zip,
+        VectorOp::Pack => halves(by_width(w, [0x66, 0x86, 0, 0])),
+        VectorOp::PackSigned => halves(by_width(w, [0x65, 0x85, 0, 0])),
+        VectorOp::Narrow if w != Width::W64 => Way::Narrow,
+        VectorOp::MulWide => Way::MulWide,
+        VectorOp::MulAdd => Way::Whole(0xba),
+        VectorOp::Tops => match by_width(w, [0x64, 0x84, 0xa4, 0xc4]) {
+            Way::Whole(code) => Way::Tops(code),
+            _ => Way::Missing,
+        },
+        VectorOp::IntToFloat => Way::Second(0xfa),
+        VectorOp::AddClamped => by_width(w, [0x70, 0x90, 0, 0]),
+        VectorOp::SubClamped => by_width(w, [0x73, 0x93, 0, 0]),
+        VectorOp::AddClampedSigned => by_width(w, [0x6f, 0x8f, 0, 0]),
+        VectorOp::SubClampedSigned => by_width(w, [0x72, 0x92, 0, 0]),
+        VectorOp::ExtendLow | VectorOp::ExtendHigh => {
+            match by_width(w, [0x87, 0xa7, 0xc7, 0]) {
+                Way::Whole(code) => Way::Extend(code),
+                _ => Way::Missing,
+            }
+        }
+        VectorOp::Magnitude => match by_width(w, [0x60, 0x80, 0xa0, 0xc0]) {
+            Way::Whole(code) => Way::Second(code),
+            _ => Way::Missing,
+        },
+        VectorOp::FloatToInt if w == Width::W32 => Way::Second(0xf8),
+        VectorOp::WidenFloatLow | VectorOp::WidenFloatHigh => Way::Extend(0x5f),
+        VectorOp::IntToDoubleLow | VectorOp::IntToDoubleHigh => Way::Extend(0xfe),
+        VectorOp::MulLongLow | VectorOp::MulLongHigh if w == Width::W32 => Way::Long(0xdc),
+        VectorOp::SpreadLow | VectorOp::SpreadHigh => {
+            match by_width(w, [0x0f, 0x10, 0x11, 0x12]) {
+                Way::Whole(code) => Way::Spread(code),
+                _ => Way::Missing,
+            }
+        }
+        _ => Way::Missing,
+    }
+}
+
+fn shift(way: Way) -> Way {
+    match way {
+        Way::Whole(code) => Way::Shift(code),
+        _ => Way::Missing,
+    }
+}
+
+fn halves(way: Way) -> Way {
+    match way {
+        Way::Whole(code) => Way::Halves(code),
+        _ => Way::Missing,
+    }
+}
+
+fn way_of(op: LaneOp, w: Width) -> Way {
+    match op {
+        LaneOp::Each { op } => match op {
+            BinOp::Add => by_width(w, [0x6e, 0x8e, 0xae, 0xce]),
+            BinOp::Sub => by_width(w, [0x71, 0x91, 0xb1, 0xd1]),
+            BinOp::Mul => by_width(w, [0, 0x95, 0xb5, 0xd5]),
+            BinOp::And => Way::Whole(0x4e),
+            BinOp::Or => Way::Whole(0x50),
+            BinOp::Xor => Way::Whole(0x51),
+            _ => Way::Missing,
+        },
+        LaneOp::Test { cond } => match cond {
+            Cond::Eq => by_width(w, [0x23, 0x2d, 0x37, 0xd6]),
+            Cond::Uge => by_width(w, [0x2c, 0x36, 0x40, 0]),
+            Cond::Sgt => by_width(w, [0x27, 0x31, 0x3b, 0xd9]),
+            _ => Way::Missing,
+        },
+        LaneOp::Float { op } => float_way(op, w),
+        LaneOp::FloatTest { cond } => match cond {
+            FloatCond::Eq => by_width(w, [0, 0, 0x41, 0x47]),
+            FloatCond::Ne => by_width(w, [0, 0, 0x42, 0x48]),
+            FloatCond::Lt => by_width(w, [0, 0, 0x43, 0x49]),
+            FloatCond::Le => by_width(w, [0, 0, 0x45, 0x4b]),
+        },
+        LaneOp::Vector { op } => vector_way(op, w),
+        LaneOp::Pick { low, high } if low < 4 && high < 4 => Way::Pick { low, high },
+        LaneOp::ShiftAnd { left, count } => {
+            let codes = if left {
+                [0, 0x8b, 0xab, 0xcb]
+            } else {
+                [0, 0x8d, 0xad, 0xcd]
+            };
+            match by_width(w, codes) {
+                Way::Whole(op) => Way::ShiftAnd { op, count },
+                _ => Way::Missing,
+            }
+        }
+        LaneOp::Choose { cond } => match cond {
+            Cond::Ult => by_width(w, [0x77, 0x97, 0xb7, 0]),
+            Cond::Ugt => by_width(w, [0x79, 0x99, 0xb9, 0]),
+            Cond::Slt => by_width(w, [0x76, 0x96, 0xb6, 0]),
+            Cond::Sgt => by_width(w, [0x78, 0x98, 0xb8, 0]),
+            _ => Way::Missing,
+        },
+        LaneOp::Slide { skip } if w == Width::W64 && skip < 8 => Way::Slide(skip),
+        LaneOp::Lookup { high } => Way::Lookup { high },
+        LaneOp::Lowest { op } => match float_way(op, Width::W32) {
+            Way::Whole(op) => Way::Lowest {
+                op,
+                takes_one: false,
+            },
+            Way::Second(op) => Way::Lowest {
+                op,
+                takes_one: true,
+            },
+            _ => Way::Missing,
+        },
+        LaneOp::FloatChoose { greater } => {
+            let codes = if greater {
+                [0, 0, 0xeb, 0xf7]
+            } else {
+                [0, 0, 0xea, 0xf6]
+            };
+            match by_width(w, codes) {
+                Way::Whole(code) => Way::Turned(code),
+                _ => Way::Missing,
+            }
+        }
+        _ => Way::Missing,
+    }
+}
+
+/// The operations on lanes that this crate has a way for.
+pub fn lane_set() -> LaneSet {
+    let mut set = lanes::NONE;
+    for op in CANDIDATES {
+        for w in WIDTHS {
+            if !matches!(way_of(op, w), Way::Missing) {
+                lanes::add(&mut set, op, w);
+            }
+        }
+    }
+    set
+}
+
+fn is_on_high_half(op: LaneOp) -> bool {
+    match op {
+        LaneOp::Vector { op } => op == VectorOp::ZipHigh || lanes::is_on_high_half(op),
+        _ => false,
+    }
+}
+
+fn bytes_of(w: Width) -> u8 {
+    match w {
+        Width::W8 => 1,
+        Width::W16 => 2,
+        Width::W32 => 4,
+        Width::W64 => 8,
+    }
+}
+
+/// How many lanes a word has.
+fn lanes_of(w: Width) -> u8 {
+    match w {
+        Width::W8 => 8,
+        Width::W16 => 4,
+        Width::W32 => 2,
+        Width::W64 => 1,
+    }
+}
+
+impl<'a> Emitter<'a> {
+    pub fn pair(&mut self, joint: Joint) {
+        match joint {
+            Joint::Load { low, addr, .. } => {
+                let offset = self.address(addr);
+                self.vector_op(0);
+                self.at(offset);
+                self.set_both(low);
+            }
+            Joint::Store { addr, low, .. } => {
+                let offset = self.address(addr);
+                match self.home(low) {
+                    Home::Low(nth) => self.local(0x20, self.vector_local(nth)),
+                    _ => self.refuse("a half with no vector"),
+                }
+                self.vector_op(0x0b);
+                self.at(offset);
+            }
+            Joint::Move { low, from, .. } => {
+                self.both(from.lhs, from.rhs);
+                self.set_both(low);
+            }
+            Joint::Lanes {
+                op,
+                w,
+                low,
+                of_low,
+                of_high,
+                ..
+            } => {
+                self.together(op, w, of_low, of_high);
+                self.set_both(low);
+            }
+            Joint::Picks {
+                low,
+                for_low,
+                for_high,
+                ..
+            } => {
+                self.picked(for_low, for_high);
+                self.set_both(low);
+            }
+            _ => self.refuse("a pair of lines on no vector"),
+        }
+    }
+
+    fn set_both(&mut self, low: Reg) {
+        match self.home(low) {
+            Home::Low(nth) => self.local(0x21, self.vector_local(nth)),
+            _ => self.refuse("a half with no vector"),
+        }
+    }
+
+    /// Pushes a vector of two words.
+    fn both(&mut self, low: Operand, high: Operand) {
+        if let (Operand::Imm { bits: low }, Operand::Imm { bits: high }) = (low, high) {
+            self.vector_op(0x0c);
+            self.out.extend_from_slice(&low.to_le_bytes());
+            return self.out.extend_from_slice(&high.to_le_bytes());
+        }
+        let (below, above) = (self.half_at(low), self.half_at(high));
+        if let (Some((a, i)), Some((b, j))) = (below, above) {
+            self.local(0x20, a);
+            if a == b && i == 0 && j == 1 {
+                return;
+            }
+            self.local(0x20, b);
+            self.vector_op(0x0d);
+            for (half, vector) in [(i, 0u8), (j, 16)] {
+                for byte in 0..8u8 {
+                    self.out.push(
+                        half.saturating_mul(8)
+                            .saturating_add(byte)
+                            .saturating_add(vector),
+                    );
+                }
+            }
+            return;
+        }
+        if let (Operand::Reg { reg: a }, Operand::Reg { reg: b }) = (low, high)
+            && a.id == b.id
+        {
+            self.word(low);
+            return self.vector_op(0x12);
+        }
+        if let (Some((vector, 0)), None) = (below, above) {
+            self.local(0x20, vector);
+        } else {
+            self.word(low);
+            self.vector_op(0x12);
+        }
+        self.word(high);
+        self.vector_op(0x1e);
+        self.out.push(1);
+    }
+
+    /// The vector that a word is a half of, and which half.
+    fn half_at(&self, word: Operand) -> Option<(u32, u8)> {
+        let Operand::Reg { reg } = word else {
+            return None;
+        };
+        match self.home(reg) {
+            Home::Low(nth) => Some((self.vector_local(nth), 0)),
+            Home::High(nth) => Some((self.vector_local(nth), 1)),
+            _ => None,
+        }
+    }
+
+    pub fn alone(&mut self, op: LaneOp, w: Width, dst: Reg, lhs: Operand, rhs: Operand) {
+        let scalar = match op {
+            LaneOp::Each { op: BinOp::And } => 0x83,
+            LaneOp::Each { op: BinOp::Or } => 0x84,
+            LaneOp::Each { op: BinOp::Xor } => 0x85,
+            LaneOp::Each { op: BinOp::Add } if w == Width::W64 => 0x7c,
+            LaneOp::Each { op: BinOp::Sub } if w == Width::W64 => 0x7d,
+            LaneOp::Vector {
+                op: VectorOp::AndNot,
+            } => {
+                self.word(lhs);
+                i64_const(&mut self.out, -1);
+                self.out.push(0x85);
+                self.word(rhs);
+                self.out.push(0x83);
+                return self.set(dst);
+            }
+            _ => 0,
+        };
+        if scalar != 0 {
+            self.word(lhs);
+            self.word(rhs);
+            self.out.push(scalar);
+            return self.set(dst);
+        }
+        let sides = Sides { lhs, rhs };
+        if let Way::Tops(code) = way_of(op, w) {
+            self.both(lhs, rhs);
+            self.vector_op(code);
+            return self.set_half(dst);
+        }
+        if let LaneOp::Pick { low, high } = op {
+            let lanes = select_base::joints::Choice { low, high };
+            self.picked(Picking { of: sides, lanes }, Picking { of: sides, lanes });
+        } else {
+            self.together(op, w, sides, sides);
+        }
+        self.vector_op(0x1d);
+        self.out.push(is_on_high_half(op) as u8);
+        self.set(dst);
+    }
+
+    /// Pushes what the operation gives of the words for the low half, and of those for the high half.
+    fn together(&mut self, op: LaneOp, w: Width, low: Sides, high: Sides) {
+        match way_of(op, w) {
+            Way::Whole(code) => {
+                self.both(low.lhs, high.lhs);
+                self.both(low.rhs, high.rhs);
+                self.vector_op(code);
+            }
+            Way::Turned(code) => {
+                self.both(low.rhs, high.rhs);
+                self.both(low.lhs, high.lhs);
+                self.vector_op(code);
+            }
+            Way::Second(code) => {
+                self.both(low.rhs, high.rhs);
+                self.vector_op(code);
+            }
+            Way::Shift(code) => self.shift(op, w, code, low, high),
+            Way::ShiftEach(code) => self.shift_each(w, code, low, high),
+            Way::Lookup { high: is_high } => self.lookup(is_high, low, high),
+            Way::Lowest { op, takes_one } => {
+                if !takes_one {
+                    self.both(low.lhs, high.lhs);
+                }
+                self.both(low.rhs, high.rhs);
+                self.vector_op(op);
+                self.both(low.lhs, high.lhs);
+                self.vector_op(0x0d);
+                self.out.extend_from_slice(&[
+                    0, 1, 2, 3, 20, 21, 22, 23, 8, 9, 10, 11, 28, 29, 30, 31,
+                ]);
+            }
+            Way::ShiftAnd { op, count } => {
+                self.both(low.lhs, high.lhs);
+                i32_const(&mut self.out, count as i32);
+                self.vector_op(op);
+                self.both(low.rhs, high.rhs);
+                self.vector_op(0x4e);
+            }
+            Way::Halves(code) => {
+                self.both(low.lhs, low.rhs);
+                self.both(high.lhs, high.rhs);
+                self.vector_op(code);
+            }
+            Way::Zip => {
+                self.both(low.lhs, low.rhs);
+                self.both(low.lhs, low.rhs);
+                self.vector_op(0x0d);
+                let size = bytes_of(w);
+                for lane in 0..lanes_of(w) {
+                    for from in [0u8, 8] {
+                        for byte in 0..size {
+                            self.out.push(
+                                from.saturating_add(lane.saturating_mul(size))
+                                    .saturating_add(byte),
+                            );
+                        }
+                    }
+                }
+            }
+            Way::Narrow => {
+                self.both(low.lhs, low.rhs);
+                self.both(high.lhs, high.rhs);
+                self.vector_op(0x0d);
+                let size = bytes_of(w);
+                for lane in 0..lanes_of(w).saturating_mul(2) {
+                    for byte in 0..size {
+                        self.out.push(
+                            lane.saturating_mul(size)
+                                .saturating_mul(2)
+                                .saturating_add(byte),
+                        );
+                    }
+                }
+            }
+            Way::Slide(skip) => {
+                self.both(low.lhs, high.lhs);
+                self.both(low.rhs, high.rhs);
+                self.vector_op(0x0d);
+                for half in [0u8, 8] {
+                    for byte in skip..skip.saturating_add(8) {
+                        let at = if byte < 8 {
+                            byte
+                        } else {
+                            byte.saturating_add(8)
+                        };
+                        self.out.push(at.saturating_add(half));
+                    }
+                }
+            }
+            Way::Extend(code) => {
+                self.both(low.rhs, low.rhs);
+                self.vector_op(code);
+            }
+            Way::Long(code) => {
+                self.both(low.lhs, low.lhs);
+                self.both(low.rhs, low.rhs);
+                self.vector_op(code);
+            }
+            Way::MulWide => {
+                for (a, b) in [(low.lhs, high.lhs), (low.rhs, high.rhs)] {
+                    self.both(a, b);
+                    self.local(0x22, self.spare_vector(0));
+                    self.local(0x20, self.spare_vector(0));
+                    self.vector_op(0x0d);
+                    self.out
+                        .extend_from_slice(&[0, 1, 2, 3, 8, 9, 10, 11, 0, 1, 2, 3, 8, 9, 10, 11]);
+                }
+                self.vector_op(0xde);
+            }
+            Way::Spread(code) => {
+                if w == Width::W64 {
+                    self.word(low.rhs);
+                } else {
+                    self.half(low.rhs);
+                }
+                self.vector_op(code);
+            }
+            Way::Pick { .. } | Way::Tops(_) => self.refuse("a pair of lanes that go apart"),
+            Way::Missing => self.refuse(match op {
+                LaneOp::Each { .. } => "missing Each",
+                LaneOp::Test { .. } => "missing Test",
+                LaneOp::Float { .. } => "missing Float",
+                LaneOp::FloatTest { .. } => "missing FloatTest",
+                LaneOp::Choose { .. } => "missing Choose",
+                LaneOp::ShiftAnd { .. } => "missing ShiftAnd",
+                LaneOp::Slide { .. } => "missing Slide",
+                LaneOp::FloatChoose { .. } => "missing FloatChoose",
+                LaneOp::Pick { .. } => "missing Pick",
+                LaneOp::Lookup { .. } | LaneOp::Lowest { .. } => "missing Lowest",
+                LaneOp::Vector { op } => match op {
+                    VectorOp::Shl | VectorOp::Shr | VectorOp::Sar => "missing shift by a number",
+                    VectorOp::ZipLow | VectorOp::ZipHigh => "missing Zip",
+                    VectorOp::Pack | VectorOp::PackSigned => "missing Pack",
+                    VectorOp::Narrow => "missing Narrow",
+                    VectorOp::SumAbs => "missing SumAbs",
+                    VectorOp::MulHighSigned => "missing MulHighSigned",
+                    VectorOp::Quotient => "missing Quotient",
+                    VectorOp::NarrowFloats => "missing NarrowFloats",
+                    VectorOp::DoublesToInts => "missing DoublesToInts",
+                    VectorOp::Rol => "missing Rol",
+                    VectorOp::MulAddBytes => "missing MulAddBytes",
+                    VectorOp::FloatToInt => "missing FloatToInt",
+                    VectorOp::Magnitude => "missing Magnitude",
+                    _ => "missing Vector",
+                },
+            }),
+        }
+    }
+
+    /// The count is a number, and one of the width or more leaves 0 or the sign.
+    fn shift(&mut self, op: LaneOp, w: Width, code: u32, low: Sides, high: Sides) {
+        let width = 8 * bytes_of(w) as u64;
+        let is_signed = matches!(op, LaneOp::Vector { op: VectorOp::Sar });
+        if let Operand::Imm { bits } = low.rhs {
+            if bits >= width && !is_signed {
+                let zero = Operand::Imm { bits: 0 };
+                return self.both(zero, zero);
+            }
+            self.both(low.lhs, high.lhs);
+            i32_const(&mut self.out, half_of(bits.min(width.saturating_sub(1))));
+            return self.vector_op(code);
+        }
+        self.both(low.lhs, high.lhs);
+        if is_signed {
+            self.half(low.rhs);
+            i32_const(&mut self.out, half_of(width.saturating_sub(1)));
+            self.word(low.rhs);
+            i64_const(&mut self.out, width.cast_signed());
+            self.out.extend_from_slice(&[0x54, 0x1b]);
+            return self.vector_op(code);
+        }
+        self.half(low.rhs);
+        self.vector_op(code);
+        let zero = Operand::Imm { bits: 0 };
+        self.both(zero, zero);
+        self.word(low.rhs);
+        i64_const(&mut self.out, width.cast_signed());
+        self.out.extend_from_slice(&[0x54, 0x1b]);
+    }
+
+    /// A count of the width or more leaves 0 or the sign.
+    fn shift_each(&mut self, w: Width, code: u8, low: Sides, high: Sides) {
+        let (values, counts) = (self.spare_vector(0), self.spare_vector(1));
+        self.both(low.lhs, high.lhs);
+        self.local(0x21, values);
+        self.both(low.rhs, high.rhs);
+        self.local(0x21, counts);
+        let is_signed = matches!(code, 0x75 | 0x87);
+        let (unsigned_lane, signed_lane, replace) = match w {
+            Width::W8 => (0x16, 0x15, 0x17),
+            Width::W16 => (0x19, 0x18, 0x1a),
+            Width::W32 => (0x1b, 0x1b, 0x1c),
+            Width::W64 => (0x1d, 0x1d, 0x1e),
+        };
+        let width = bytes_of(w).saturating_mul(8);
+        let zero = Operand::Imm { bits: 0 };
+        self.both(zero, zero);
+        for lane in 0..lanes_of(w).saturating_mul(2) {
+            self.lane(
+                values,
+                if is_signed {
+                    signed_lane
+                } else {
+                    unsigned_lane
+                },
+                lane,
+            );
+            self.lane(counts, unsigned_lane, lane);
+            if is_signed {
+                self.lane_const(w, width.saturating_sub(1));
+            } else {
+                self.out.push(code);
+                self.lane_const(w, 0);
+            }
+            self.lane(counts, unsigned_lane, lane);
+            self.lane_const(w, width);
+            self.out.push(if w == Width::W64 { 0x54 } else { 0x49 });
+            self.out.push(0x1b);
+            if is_signed {
+                self.out.push(code);
+            }
+            self.vector_op(replace);
+            self.out.push(lane);
+        }
+    }
+
+    fn lane(&mut self, vector: u32, op: u32, lane: u8) {
+        self.local(0x20, vector);
+        self.vector_op(op);
+        self.out.push(lane);
+    }
+
+    fn lane_const(&mut self, w: Width, number: u8) {
+        if w == Width::W64 {
+            i64_const(&mut self.out, number as i64);
+        } else {
+            i32_const(&mut self.out, number as i32);
+        }
+    }
+
+    /// A word looks in one half of a table of 16 bytes, and the word beside it in the other half. A byte below
+    /// 128 counts only its low four bits, and one that names nothing in its half gives 0.
+    fn lookup(&mut self, is_high: bool, low: Sides, high: Sides) {
+        if is_high {
+            self.both(high.lhs, low.lhs);
+        } else {
+            self.both(low.lhs, high.lhs);
+        }
+        let indices = self.spare_vector(0);
+        self.both(low.rhs, high.rhs);
+        self.local(0x22, indices);
+        self.bytes(0x0f, 0x0f);
+        self.vector_op(0x4e);
+        self.vector_op(0x0e);
+        self.local(0x20, indices);
+        self.bytes(0x88, 0x88);
+        self.vector_op(0x4e);
+        if is_high {
+            self.bytes(8, 0);
+        } else {
+            self.bytes(0, 8);
+        }
+        self.vector_op(0x23);
+        self.vector_op(0x4e);
+    }
+
+    /// Pushes a vector whose words each repeat one byte.
+    fn bytes(&mut self, low: u8, high: u8) {
+        self.vector_op(0x0c);
+        self.out.extend_from_slice(&[low; 8]);
+        self.out.extend_from_slice(&[high; 8]);
+    }
+
+    /// Two lanes of 32 bits for each word.
+    fn picked(&mut self, low: Picking, high: Picking) {
+        if low.of.same(high.of) {
+            self.both(low.of.lhs, low.of.rhs);
+            self.both(low.of.lhs, low.of.rhs);
+        } else {
+            self.both(low.of.lhs, low.of.rhs);
+            self.both(high.of.lhs, high.of.rhs);
+        }
+        self.vector_op(0x0d);
+        for (lane, from) in [
+            (low.lanes.low, 0u8),
+            (low.lanes.high, 0),
+            (high.lanes.low, 16),
+            (high.lanes.high, 16),
+        ] {
+            for byte in 0..4u8 {
+                self.out.push(
+                    lane.saturating_mul(4)
+                        .saturating_add(byte)
+                        .saturating_add(from),
+                );
+            }
+        }
+    }
+}

@@ -1,0 +1,31 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The codec's functions as exports of a WebAssembly module. The host passes ranges of the module's memory.
+
+use std::slice::{from_raw_parts, from_raw_parts_mut};
+
+std::default_allocator!();
+
+pub fn compress_bound(len: usize) -> usize {
+    zip::compress_bound(len)
+}
+
+/// The stream's length, or -1 if there is less room than `compress_bound` says.
+pub fn compress_level(from: *const u8, len: usize, to: *mut u8, room: usize, level: u32) -> i32 {
+    if room < zip::compress_bound(len) {
+        return -1;
+    }
+    let (data, out) = unsafe { (from_raw_parts(from, len), from_raw_parts_mut(to, room)) };
+    zip::compress(data, level.min(10) as u8, out) as i32
+}
+
+/// The content's length, or -1 if it needs more room, or -2 if the stream is invalid.
+pub fn decompress(from: *const u8, len: usize, to: *mut u8, room: usize) -> i32 {
+    let (stream, out) = unsafe { (from_raw_parts(from, len), from_raw_parts_mut(to, room)) };
+    match zip::decompress(stream, out) {
+        Ok(len) => len as i32,
+        Err(zip::Error::TooSmall) => -1,
+        Err(zip::Error::Invalid) => -2,
+    }
+}

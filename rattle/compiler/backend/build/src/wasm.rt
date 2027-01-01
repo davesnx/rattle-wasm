@@ -1,0 +1,417 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A program's exports as a WebAssembly module, through the optimizers of O3. No theorem covers it.
+
+mod tables;
+
+use crate::optimize::{apply, hollow, prune};
+use crate::passes::marked_inline;
+use crate::{Config, Program, Scope, exposed, recur, rewrites};
+use base::{ItemId, Name};
+use codegen::define::{Scratch, can_define, define_declaration, laid_out_terms, own_term};
+use codegen::{BuildError, Declarations, Named, Unit};
+use layout::{ItemMap, Kind, Layouts};
+use mir::{Function, IntTy, PackedDeclaration, PackedFunction, Ty};
+use mir_optimizer::Outgrown;
+use o3_worker::Worker;
+use object::{Contents, Data, Declaration, Definition, Pointer, Rope, Symbol};
+use plain_atomics::make_plain;
+use pool::Pool;
+use profile::Profile;
+use recipes::Slots;
+use static_loads::{fold_loads, fold_loads_before};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering::Relaxed;
+use tables::{Tables, Target, pointer};
+use wasm_codegen::{Body, Export, HostWord, Parts, Passed};
+use x64_backend::{Signatures, compile_static, descriptor};
+
+/// Why a program has no module.
+#[derive(Debug, Drop)]
+pub enum WasmError {
+    Build(BuildError),
+    Refused(String),
+}
+
+/// What a function gives the linker.
+#[derive(Drop)]
+struct Compiled {
+    body: Body,
+    /// None if a call through a pointer can't reach it.
+    thunk: Option<Body>,
+    slots: Slots,
+}
+
+/// `exports` has the name and the function of each export.
+pub fn build_wasm(
+    program: Program<'_>,
+    exports: &[(String, ItemId)],
+    workers: &mut Vec<Worker>,
+    pool: &Pool,
+) -> Result<Vec<u8>, WasmError> {
+    let (units, copies) = optimized(program, exports, pool)?;
+    module(program, &units, &copies, exports, workers, pool).map_err(|why| WasmError::Refused(why))
+}
+
+fn module(
+    program: Program<'_>,
+    units: &[Unit],
+    copies: &[Named<PackedFunction>],
+    exports: &[(String, ItemId)],
+    workers: &mut Vec<Worker>,
+    pool: &Pool,
+) -> Result<Vec<u8>, String> {
+    let (mut names, mut declared, mut functions) = (HashMap::new(), Vec::new(), Vec::new());
+    for unit in program.crates {
+        name_all(unit, &mut names);
+    }
+    'units: for unit in units {
+        name_all(unit, &mut names);
+        'declarations: for named in unit.declarations() {
+            declared.push(named);
+        }
+        'functions: for named in unit.functions() {
+            functions.push(named);
+        }
+    }
+    let declarations = Declarations::new(&declared, program.limits, pool);
+
+    let mut listed = Vec::new();
+    for (name, id) in exports {
+        let Some(function) = functions.iter().find(|it| it.id() == *id) else {
+            return Err(format!("`{name}` has no body"));
+        };
+        listed.push(export(name, *id, &function.item().get())?);
+    }
+
+    let compiled = compiled(&functions, &declarations, workers, pool);
+    let mut items = ItemMap::new(program.limits);
+    for named in &declared {
+        items.insert(named.id(), &named.item().get());
+    }
+    let mut tables = Tables::new(&items, program.crates, copies, &names);
+    let mut declined = HashMap::new();
+    let mut statics = statics(&declared, &declarations, &mut tables, &mut declined)?;
+    let (mut bodies, mut thunks) = (HashMap::new(), HashMap::new());
+    for (named, (_, outcome)) in functions.iter().zip(compiled) {
+        let id = named.id();
+        let settled = outcome.and_then(|it: Compiled| {
+            let targets = tables.targets(&named.item().get().generics, &it.slots)?;
+            Ok((it, targets))
+        });
+        let (Compiled { body, thunk, .. }, targets) = match settled {
+            Ok(settled) => settled,
+            Err(why) => {
+                declined.insert(id.to_bits(), why);
+                continue;
+            }
+        };
+        bodies.insert(id.to_bits(), body);
+        if let Some(thunk) = thunk {
+            thunks.insert(id.to_bits(), thunk);
+        }
+        let own = Declaration::new(Symbol::Shortcut(id), named.name().clone(), Vec::new());
+        statics.push(Definition::new(own.with_symbol(Symbol::Descriptors(id)), descriptor(id)));
+        statics.push(Definition::new(own, filled(targets.as_slice())));
+    }
+    for (symbol, contents) in tables.made {
+        let own = Declaration::new(symbol, Name::new("table"), Vec::new());
+        statics.push(Definition::new(own, contents));
+    }
+    statics.push(no_inputs());
+    let parts = Parts {
+        bodies,
+        thunks,
+        statics,
+        declined,
+    };
+    wasm_codegen::link(&listed, &parts, &names)
+}
+
+fn name_all(unit: &Unit, names: &mut HashMap<u64, String>) {
+    for named in unit.declarations() {
+        names.insert(named.id().to_bits(), String::from(named.name().as_str()));
+    }
+    for named in unit.functions() {
+        names.insert(named.id().to_bits(), String::from(named.name().as_str()));
+    }
+}
+
+/// A module gets no arguments and no environment, as a native library does. The strings, which are none,
+/// start and end after the two lists of their addresses, which have only their nulls.
+fn no_inputs() -> Definition {
+    let symbol = Symbol::Static(ItemId::input_bounds());
+    let mut pointers = Vec::new();
+    for (index, to) in [64, 64, 64, 48, 56, 64].into_iter().enumerate() {
+        pointers.push(Pointer::new((index as u64).saturating_mul(8), symbol, to));
+    }
+    let own = Declaration::new(symbol, Name::new("inputs"), Vec::new());
+    let data = Data::from_rope(Rope::zeros(64), pointers, 8);
+    Definition::new(own, Contents::Constant(data))
+}
+
+/// Slots that point to these.
+fn filled(targets: &[Target]) -> Contents {
+    let (mut pointers, mut size) = (Vec::new(), 0usize);
+    for target in targets {
+        pointers.push(pointer(size as u64, *target));
+        size = size.saturating_add(8);
+    }
+    Contents::Constant(Data::from_rope(Rope::zeros(size), pointers, 8))
+}
+
+/// The program that the module runs, and descriptions of the copies that a descriptor may lead to.
+fn optimized(
+    program: Program<'_>,
+    exports: &[(String, ItemId)],
+    pool: &Pool,
+) -> Result<(Vec<Unit>, Vec<Named<PackedFunction>>), WasmError> {
+    let mut roots = Vec::new();
+    for (_, id) in exports {
+        roots.push(*id);
+    }
+    let Some(first) = roots.pop() else {
+        return Err(refused("a module needs an export"));
+    };
+    let kept = prune(program.crates, first, roots.clone(), pool).map_err(unbuilt)?;
+    let hollowed = hollow(kept, first, &roots, pool);
+    let kept = prune(&hollowed, first, roots.clone(), pool).map_err(unbuilt)?;
+    let original = fold_loads_before(&kept, marked_inline(program.hints), pool);
+    let Some(source) = make_plain(&original) else {
+        return Err(refused("the program starts a thread"));
+    };
+    let Some(optimizer) = Config::o3(Scope::WholeProgram).optimizer() else {
+        return Err(refused("no optimizer"));
+    };
+    let runs = rewrites::run(
+        &original,
+        &source,
+        optimizer,
+        program,
+        &Profile::none(),
+        &Outgrown::none(),
+        pool,
+    );
+    let copies = exposed::all(&runs);
+    roots.append(&mut exposed::ids(&copies));
+    let applied = apply(&source, &runs, program.limits).map_err(unbuilt)?;
+    let recurred = recur::crates(&applied, pool);
+    let folded = fold_loads(&recurred, pool);
+    let hollowed = hollow(folded, first, &roots, pool);
+    let kept = prune(&hollowed, first, roots, pool).map_err(unbuilt)?;
+    Ok((kept, copies))
+}
+
+fn unbuilt(error: BuildError) -> WasmError {
+    WasmError::Build(error)
+}
+
+fn refused(why: &str) -> WasmError {
+    WasmError::Refused(String::from(why))
+}
+
+fn export(name: &str, id: ItemId, function: &Function<'_>) -> Result<Export, String> {
+    if function.generics.parameter_count > 0 {
+        return Err(format!("`{name}` is generic"));
+    }
+    let mut parameters = Vec::new();
+    for ty in function.parameters.clone() {
+        match host_word(ty) {
+            Some(Some(word)) => parameters.push(word),
+            Some(None) => {}
+            None => return Err(format!("`{name}` takes something that a host can't pass")),
+        }
+    }
+    let mut results = Vec::new();
+    match host_word(function.result) {
+        Some(Some(word)) => results.push(word),
+        Some(None) => {}
+        None => return Err(format!("`{name}` gives something that a host can't take")),
+    }
+    Ok(Export {
+        name: String::from(name),
+        function: id,
+        parameters,
+        results,
+    })
+}
+
+/// `Some(None)` for the unit, which takes no word.
+fn host_word(ty: Ty) -> Option<Option<HostWord>> {
+    let (bits, is_signed) = match ty {
+        Ty::Unit => return Some(None),
+        Ty::Int(IntTy::U64 | IntTy::I64) => return Some(Some(HostWord::Whole)),
+        Ty::Bool | Ty::Int(IntTy::U8) => (8, false),
+        Ty::Int(IntTy::I8) => (8, true),
+        Ty::Int(IntTy::U16) => (16, false),
+        Ty::Int(IntTy::I16) => (16, true),
+        Ty::Usize | Ty::RawPointer | Ty::NonNull | Ty::Int(IntTy::U32) => (32, false),
+        Ty::Isize | Ty::Int(IntTy::I32) => (32, true),
+        _ => return None,
+    };
+    Some(Some(HostWord::Half { bits, is_signed }))
+}
+
+/// What comes of each function, and its index. There may be fewer workers than threads.
+fn compiled(
+    functions: &[&Named<PackedFunction>],
+    declarations: &Declarations,
+    workers: &mut Vec<Worker>,
+    pool: &Pool,
+) -> Vec<(usize, Result<Compiled, String>)> {
+    let (mut all, mut held) = (Vec::new(), Vec::new());
+    all.append(workers);
+    for worker in all {
+        held.push(Mutex::new(worker));
+    }
+    let next = AtomicUsize::new(0);
+    let turns = pool.map(&held, |worker: &Mutex<Worker>| {
+        take_turn(functions, &next, declarations, &mut worker.lock())
+    });
+    for worker in held {
+        workers.push(worker.into_inner());
+    }
+    let mut compiled = Vec::new();
+    for mut turn in turns {
+        compiled.append(&mut turn);
+    }
+    compiled.sort_unstable_by_key(|it| it.0);
+    compiled
+}
+
+/// Compiles functions until none is left. `next` is the index of one that no turn has.
+fn take_turn(
+    functions: &[&Named<PackedFunction>],
+    next: &AtomicUsize,
+    declarations: &Declarations,
+    worker: &mut Worker,
+) -> Vec<(usize, Result<Compiled, String>)> {
+    let mut compiled = Vec::new();
+    loop {
+        let index = next.fetch_add(1, Relaxed);
+        let Some(named) = functions.get(index) else {
+            return compiled;
+        };
+        compiled.push((index, compile(*named, declarations, worker)));
+    }
+}
+
+fn compile(
+    named: &Named<PackedFunction>,
+    declarations: &Declarations,
+    worker: &mut Worker,
+) -> Result<Compiled, String> {
+    let function = named.item().get();
+    if function.generics.parameter_count > 0 {
+        return Err(String::from("it stayed generic"));
+    }
+    let mut layouts = Layouts::with_capacity(0);
+    let mut items = declarations;
+    if layouts.load(&function.generics, &mut items).is_err() {
+        return Err(String::from("it uses a type that is missing"));
+    }
+    let id = named.id();
+    let (body, slots) = worker.compile_wasm(id, &function, &layouts, &Signatures::new())?;
+    Ok(Compiled {
+        body,
+        thunk: thunk(id, &function, &layouts),
+        slots,
+    })
+}
+
+fn thunk(id: ItemId, function: &Function<'_>, layouts: &Layouts<'_>) -> Option<Body> {
+    let mut parameters = Vec::new();
+    for ty in function.parameters.clone() {
+        let shape = layouts.shape(ty)?;
+        let size = layouts.layout(shape).size();
+        parameters.push(match layouts.kind(shape) {
+            Kind::Scalar(Ty::Int(IntTy::U128 | IntTy::I128)) => Passed::Loaded(16),
+            Kind::Scalar(_) if size > 0 => Passed::Same,
+            _ if size <= 16 => Passed::Loaded(size as u32),
+            _ => Passed::Same,
+        });
+    }
+    let size = layouts.layout(layouts.shape(function.result)?).size();
+    let (has_address, results) = if size > 56 {
+        (true, 0)
+    } else {
+        (false, size.div_ceil(8))
+    };
+    Some(wasm_codegen::thunk(id, &parameters, has_address, results as u32))
+}
+
+fn statics(
+    declared: &[&Named<PackedDeclaration>],
+    declarations: &Declarations,
+    tables: &mut Tables<'_>,
+    declined: &mut HashMap<u64, String>,
+) -> Result<Vec<Definition>, String> {
+    let (mut scratch, mut out) = (Scratch::new(), Vec::new());
+    for named in declared {
+        let (id, declaration) = (named.id(), named.item().get());
+        if !matches!(declaration, mir::Declaration::Static(_) | mir::Declaration::ThreadLocal(_)) {
+            continue;
+        }
+        let mut layouts = Layouts::with_capacity(0);
+        let mut items = declarations;
+        let own = own_term(id);
+        let terms = laid_out_terms(&declaration, own.as_slice());
+        if layouts.load(&terms, &mut items).is_err()
+            || !can_define(&declaration, &layouts, &scratch)
+        {
+            return Err(format!("the type of `{}` can't be laid out", named.name().as_str()));
+        }
+        let whole = Declaration::new(Symbol::Static(id), named.name().clone(), Vec::new());
+        let mir::Declaration::Static(it) = &declaration else {
+            if define_declaration(
+                &whole,
+                id,
+                &declaration,
+                &layouts,
+                &mut scratch,
+                &mut out,
+            ).is_err()
+            {
+                return Err(format!("`{}` can't be stored", named.name().as_str()));
+            }
+            continue;
+        };
+        let Ok((contents, slots)) = compile_static(it, &layouts) else {
+            return Err(format!("`{}` can't be stored", named.name().as_str()));
+        };
+        match tables.targets(&terms, &slots) {
+            Ok(targets) => {
+                out.push(Definition::new(whole, settled(contents, id, targets.as_slice())))
+            }
+            Err(why) => {
+                declined.insert(id.to_bits(), why);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A static points to its own slots where a native program puts what they hold as it starts.
+fn settled(contents: Contents, id: ItemId, targets: &[Target]) -> Contents {
+    let settle = |data: Data| {
+        let mut pointers = Vec::new();
+        for it in data.pointers() {
+            let slot = (it.addend() / 8) as usize;
+            pointers.push(match targets.get(slot) {
+                Some(target) if it.target().key() == Symbol::Shortcut(id).key() => {
+                    pointer(it.offset(), *target)
+                }
+                _ => *it,
+            });
+        }
+        Data::from_rope(data.bytes().clone(), pointers, data.align())
+    };
+    match contents {
+        Contents::Constant(data) => Contents::Constant(settle(data)),
+        Contents::Variable(data) => Contents::Variable(settle(data)),
+        other => other,
+    }
+}

@@ -1,0 +1,429 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! One function: its locals, its frame, and what the later steps write into.
+
+ghost { from Rattle.mid.specs.Graph use end_of, line_of };
+ghost { from Rattle.mid.specs.Grown use Sized };
+ghost {
+  from Rattle.mid.specs.Shape use InstRuns, Shaped, TermRuns, end_regs, line_reads, line_writes
+};
+ghost { from Rattle.mid.types use Block-Type as Block, Inst };
+
+use crate::bytes::{I32, I64, V128, half_of, i32_const, i64_const, unsigned};
+use crate::flow::{Places, places};
+use crate::lines::joints;
+use ids::Class;
+use mid::{Block, Func, Inst, Operand, Reg};
+use mid_flow::dom::Dom;
+use mid_flow::graph::Graph as Flow;
+use mid_flow::loops::Loops;
+use mid_func::regs::{self, Regs};
+use o3_graph::Graph;
+use object::Symbol;
+use select_base::joints::Joint;
+
+/// Why a function gets no code.
+pub type Refused = &'static str;
+
+/// Objects start here, so a constant offset below it never carries an address past 2^32.
+pub const LOWEST: u64 = 65536;
+
+/// What the linker writes into a body, as a number in LEB128.
+#[derive(Clone, Copy)]
+pub enum Fill {
+    /// The index of a function.
+    Call(Symbol),
+    /// The index of the type of a function with this many parameters and results.
+    Type(u32, u32),
+    /// The address of a static.
+    Address(Symbol),
+    /// The address of this body's constants.
+    Constants,
+    /// The lowest address that the stack may reach.
+    StackEnd,
+}
+
+#[derive(Clone, Copy)]
+pub struct Hole {
+    /// How many of the body's bytes come before the number.
+    pub at: usize,
+    pub fill: Fill,
+}
+
+#[derive(Drop)]
+pub struct Body {
+    /// All are `i64`.
+    pub parameters: u32,
+    pub results: u32,
+    /// The declaration of locals and the code.
+    pub bytes: Vec<u8>,
+    pub holes: Vec<Hole>,
+    pub constants: Vec<u64>,
+}
+
+/// Where a register of Mid lives.
+#[derive(Clone, Copy)]
+pub enum Home {
+    None,
+    /// A local of type `i64`.
+    Word(u32),
+    /// A half of a vector. The number counts the vectors.
+    Low(u32),
+    High(u32),
+}
+
+#[derive(Drop)]
+pub struct Homes {
+    /// By register.
+    of: Vec<Home>,
+    /// The locals of type `i64`, with the parameters.
+    words: u32,
+    vectors: u32,
+}
+
+#[derive(Drop)]
+pub struct Emitter<'a> {
+    pub f: &'a Func,
+    pub graph: &'a Graph,
+    pub flow: &'a Flow,
+    pub loops: &'a Loops,
+    pub places: Places,
+    /// By line: what it does with the next one, on the two halves of a vector.
+    pub joints: Vec<Option<Joint>>,
+    homes: Homes,
+    pub parameters: u32,
+    pub out: Vec<u8>,
+    pub holes: Vec<Hole>,
+    pub refused: Option<Refused>,
+}
+
+/// How many locals of type `i64` the emitter keeps for itself, after the registers'.
+const SPARE_WORDS: u32 = 3;
+
+const SPARE_VECTORS: u32 = 2;
+
+/// Fills the tables `flow`, `dom` and `loops`.
+pub fn compile(
+    f: &Func,
+    graph: &Graph,
+    constants: Vec<u64>,
+    flow: &mut Flow,
+    dom: &mut Dom,
+    loops: &mut Loops,
+) -> Result<Body, Refused> {
+    let Some(own) = graph.callees.first() else {
+        return Err("a function with no signature");
+    };
+    if !mid_func::shape::fits(f) {
+        return Err("a function that doesn't fit its tables");
+    }
+    flow.fill(f);
+    dom.fill(flow);
+    loops.clear(f.nblocks);
+    loops.fill(flow, dom);
+
+    let mut it = Emitter {
+        f,
+        graph,
+        flow,
+        loops,
+        places: places(f, flow, dom, loops),
+        joints: joints(f),
+        homes: settle(f, flow, own.parameters.len)?,
+        parameters: own.parameters.len,
+        out: Vec::new(),
+        holes: Vec::new(),
+        refused: None,
+    };
+    it.declare();
+    it.enter();
+    it.blocks();
+    it.out.extend_from_slice(&[0x00, 0x0b]);
+    if let Some(why) = it.refused {
+        return Err(why);
+    }
+    Ok(Body {
+        parameters: own.parameters.len,
+        results: own.results.len,
+        bytes: it.out,
+        holes: it.holes,
+        constants,
+    })
+}
+
+/// Gives each register that the reached blocks name a home.
+fn settle(f: &Func, flow: &Flow, parameters: u32) -> Result<Homes, Refused>
+    requires { Sized f.now × Shaped f.now }
+{
+    let mut homes = Homes {
+        of: vec![Home::None; f.nregs],
+        words: parameters,
+        vectors: 0,
+    };
+    for nth in 0..f.params.len {
+        let Some(&reg) = f.results.get(f.params.first.saturating_add(nth) as usize) else {
+            return Err("a parameter with no register");
+        };
+        if let Some(Class::Int | Class::Float) = f.classes.get(reg.id as usize).copied()
+            && let Some(home @ Home::None) = homes.of.get_mut(reg.id as usize)
+        {
+            *home = Home::Word(nth);
+        }
+    }
+    let mut list = Regs::new();
+    for rank in 0..flow.norder {
+        let Some(block) = block_at(f, flow, rank) else {
+            return Err("a block out of range");
+        };
+        for nth in 0..block.insts.len {
+            let Some(inst) = line(f, block.insts.first.saturating_add(nth)) else {
+                return Err("a line out of range");
+            };
+            regs::reads(f, &inst, &mut list);
+            homes.settle(f, &list);
+            regs::writes(f, &inst, &mut list);
+            homes.settle(f, &list);
+        }
+        regs::term_reads(f, &block.term, &mut list);
+        homes.settle(f, &list);
+    }
+    Ok(homes)
+}
+
+fn block_at(f: &Func, flow: &Flow, rank: usize) -> Option<Block>
+    requires { Sized f.now × Shaped f.now }
+    ensures {
+        (block : Block)
+        → result ≡ Some block
+        → TermRuns f.now block.term × (length (end_regs (end_of f.now block.term)) ≤ 256)
+    }
+{
+    let id = flow.order.get(rank)?.id as usize;
+    if id >= f.nblocks {
+        return None;
+    }
+    f.blocks.get(id).copied()
+}
+
+pub fn line(f: &Func, row: u32) -> Option<Inst>
+    requires { Sized f.now × Shaped f.now }
+    ensures {
+        (inst : Inst)
+        → result ≡ Some inst
+        → InstRuns f.now inst
+          × (length (line_reads (line_of f.now inst)) ≤ 256)
+          × (length (line_writes (line_of f.now inst)) ≤ 256)
+    }
+{
+    if row as usize >= f.ninsts {
+        return None;
+    }
+    f.insts.get(row as usize).copied()
+}
+
+impl Homes {
+    fn settle(&mut self, f: &Func, list: &Regs) {
+        for reg in list.regs.iter().take(list.len) {
+            self.settle_one(f, reg.id as usize);
+        }
+    }
+
+    fn settle_one(&mut self, f: &Func, id: usize) {
+        if !matches!(self.of.get(id), Some(Home::None)) {
+            return;
+        }
+        let low = match f.classes.get(id).copied() {
+            Some(Class::Low) => id,
+            Some(Class::High) => id.saturating_sub(1),
+            _ => {
+                if let Some(home) = self.of.get_mut(id) {
+                    *home = Home::Word(self.words);
+                }
+                self.words = self.words.saturating_add(1);
+                return;
+            }
+        };
+        if let Some(home) = self.of.get_mut(low) {
+            *home = Home::Low(self.vectors);
+        }
+        if let Some(home) = self.of.get_mut(low.saturating_add(1)) {
+            *home = Home::High(self.vectors);
+        }
+        self.vectors = self.vectors.saturating_add(1);
+    }
+}
+
+impl<'a> Emitter<'a> {
+    pub fn refuse(&mut self, why: Refused) {
+        if self.refused.is_none() {
+            self.refused = Some(why);
+        }
+    }
+
+    /// The nth of the emitter's own locals of type `i64`.
+    pub fn spare_word(&self, nth: u32) -> u32 {
+        self.homes.words.saturating_add(nth)
+    }
+
+    fn first_vector(&self) -> u32 {
+        self.homes.words.saturating_add(SPARE_WORDS)
+    }
+
+    pub fn vector_local(&self, nth: u32) -> u32 {
+        self.first_vector().saturating_add(nth)
+    }
+
+    pub fn spare_vector(&self, nth: u32) -> u32 {
+        self.vector_local(self.homes.vectors.saturating_add(nth))
+    }
+
+    /// The local of type `i32` with the address of the function's area.
+    fn frame(&self) -> u32 {
+        self.spare_vector(SPARE_VECTORS)
+    }
+
+    /// Runs of locals of one type.
+    fn declare(&mut self) {
+        let words = self.first_vector().saturating_sub(self.parameters);
+        let vectors = self.homes.vectors.saturating_add(SPARE_VECTORS);
+        self.out.push(3);
+        for (count, ty) in [(words, I64), (vectors, V128), (1, I32)] {
+            unsigned(&mut self.out, count as u64);
+            self.out.push(ty);
+        }
+    }
+
+    /// Takes the area from the stack, and moves the parameters that don't stay where they arrive.
+    fn enter(&mut self) {
+        if self.f.area > 0 {
+            let size = self.area();
+            self.out.extend_from_slice(&[0x23, 0]);
+            i32_const(&mut self.out, size);
+            self.out.push(0x6b);
+            self.local(0x22, self.frame());
+            self.out.extend_from_slice(&[0x24, 0]);
+            self.local(0x20, self.frame());
+            self.out.push(0x41);
+            self.hole(Fill::StackEnd);
+            self.out.extend_from_slice(&[0x48, 0x04, 0x40, 0x00, 0x0b]);
+        }
+        let f = self.f;
+        for nth in 0..f.params.len {
+            let Some(&reg) = f.results.get(f.params.first.saturating_add(nth) as usize) else {
+                return;
+            };
+            match self.home(reg) {
+                Home::Word(local) if local == nth => {}
+                _ => {
+                    self.local(0x20, nth);
+                    self.set(reg);
+                }
+            }
+        }
+    }
+
+    /// Gives the area back. The results are pushed after this.
+    pub fn leave(&mut self) {
+        if self.f.area > 0 {
+            let size = self.area();
+            self.local(0x20, self.frame());
+            i32_const(&mut self.out, size);
+            self.out.push(0x6a);
+            self.out.extend_from_slice(&[0x24, 0]);
+        }
+    }
+
+    fn area(&mut self) -> i32 {
+        if self.f.area > 1 << 24 {
+            self.refuse("a frame over 16 MiB");
+            return 0;
+        }
+        (self.f.area.saturating_add(15) & !15).cast_signed()
+    }
+
+    pub fn hole(&mut self, fill: Fill) {
+        self.holes.push(Hole {
+            at: self.out.len(),
+            fill,
+        });
+    }
+
+    pub fn home(&self, reg: Reg) -> Home {
+        match self.homes.of.get(reg.id as usize) {
+            Some(home) => *home,
+            None => Home::None,
+        }
+    }
+
+    /// `op` is `local.get`, `local.set` or `local.tee`.
+    pub fn local(&mut self, op: u8, index: u32) {
+        self.out.push(op);
+        unsigned(&mut self.out, index as u64);
+    }
+
+    /// Pushes the address of the function's area, as an `i32`.
+    pub fn push_area(&mut self) {
+        self.local(0x20, self.frame());
+    }
+
+    /// Pushes the whole word.
+    pub fn word(&mut self, from: Operand) {
+        match from {
+            Operand::Imm { bits } => i64_const(&mut self.out, bits.cast_signed()),
+            Operand::Reg { reg } => match self.home(reg) {
+                Home::Word(local) => self.local(0x20, local),
+                Home::Low(nth) => {
+                    self.local(0x20, self.vector_local(nth));
+                    self.vector_op(0x1d);
+                    self.out.push(0);
+                }
+                Home::High(nth) => {
+                    self.local(0x20, self.vector_local(nth));
+                    self.vector_op(0x1d);
+                    self.out.push(1);
+                }
+                Home::None => self.refuse("a register with no home"),
+            },
+        }
+    }
+
+    /// Pushes the low 32 bits, as an `i32`.
+    pub fn half(&mut self, from: Operand) {
+        match from {
+            Operand::Imm { bits } => i32_const(&mut self.out, half_of(bits)),
+            Operand::Reg { .. } => {
+                self.word(from);
+                self.out.push(0xa7);
+            }
+        }
+    }
+
+    /// Pops an `i64` into the register.
+    pub fn set(&mut self, to: Reg) {
+        let (vector, lane) = match self.home(to) {
+            Home::Word(local) => return self.local(0x21, local),
+            Home::Low(nth) => (self.vector_local(nth), 0),
+            Home::High(nth) => (self.vector_local(nth), 1),
+            Home::None => return self.refuse("a register with no home"),
+        };
+        let spare = self.spare_word(0);
+        self.local(0x21, spare);
+        self.local(0x20, vector);
+        self.local(0x20, spare);
+        self.vector_op(0x1e);
+        self.out.push(lane);
+        self.local(0x21, vector);
+    }
+
+    /// Pops an `i32` into the register, whose upper half becomes 0.
+    pub fn set_half(&mut self, to: Reg) {
+        self.out.push(0xad);
+        self.set(to);
+    }
+
+    pub fn vector_op(&mut self, op: u32) {
+        self.out.push(crate::bytes::VECTOR);
+        unsigned(&mut self.out, op as u64);
+    }
+}

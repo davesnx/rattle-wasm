@@ -161,6 +161,35 @@ where
     Ok(pool)
 }
 
+/// Stops at Mid, for a target that this crate has no selection for. Leaves the function in
+/// `tables.middle.spare`, and gives the constant pool that it loads from.
+pub fn run_middle<level l>(
+    graph: &Graph,
+    options: Options,
+    tables: &mut Tables,
+) -> Result<Vec<u64>, Pass>
+where
+    l >= 1,
+    logic l
+    requires { Ready_ tables.old }
+    ensures ready { Ready_ tables.new }
+    ensures expanded {
+        IfOk result λ pool.
+          IsExpandedFrom (mid (func_of graph.now)) pool (mid tables.new.middle.spare.old)
+    }
+{
+    tables.middle.skipped = skipped::NONE;
+    let outcome = expand(graph, options, tables);
+    if outcome.is_ok() || !options.simplifies {
+        return outcome;
+    }
+    let plain = Options {
+        simplifies: false,
+        ..options
+    };
+    expand(graph, plain, tables)
+}
+
 fn expand<level l>(graph: &Graph, options: Options, tables: &mut Tables) -> Result<Vec<u64>, Pass>
 where
     l >= 1,

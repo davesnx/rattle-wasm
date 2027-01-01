@@ -25,6 +25,8 @@ use std::sync::Arc;
 use types::{ItemKind, LangItem};
 use wasm_output::{Argument, FieldPart};
 
+pub(super) const TAKEN: &str = "error: Wasm function export `memory` conflicts with linear memory";
+
 #[derive(Drop)]
 pub struct Source {
     units: Vec<Arc<Unit>>,
@@ -147,11 +149,9 @@ fn write_checked(arguments: &Arguments<'_>, bytes: &[u8]) -> Result<(), String> 
     Ok(())
 }
 
+/// The functions to export, and what the module calls them.
 #[never_panics]
-fn emit(
-    sources: &[&Source],
-    args: &Arguments<'_>,
-) -> Result<(Vec<u8>, Option<antt::Module>), String> {
+pub(super) fn exports<'a>(args: &Arguments<'a>) -> Result<(Vec<&'a str>, Vec<&'a str>), String> {
     let mut names = Vec::new();
     let mut aliases = Vec::new();
     for &binding in &args.wasm_exports {
@@ -162,6 +162,15 @@ fn emit(
         names.push(name);
         aliases.push(alias);
     }
+    Ok((names, aliases))
+}
+
+#[never_panics]
+fn emit(
+    sources: &[&Source],
+    args: &Arguments<'_>,
+) -> Result<(Vec<u8>, Option<antt::Module>), String> {
+    let (names, aliases) = exports(args)?;
     let check = args.wasm_check;
     if check.is_some() && matches!(args.level(), Level::O3) {
         return Err(String::from(
@@ -388,9 +397,7 @@ fn emit(
             return Err(String::from("error: Memory64 mappings require --wasm-persistent"));
         }
         if aliases.contains(&"memory") {
-            return Err(String::from(
-                "error: Wasm function export `memory` conflicts with linear memory",
-            ));
+            return Err(String::from(TAKEN));
         }
         memory::declare(&mut module, &mut exports, next.heap, next.persistent, next.memory64)?;
     }

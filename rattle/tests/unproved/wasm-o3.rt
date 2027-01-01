@@ -1,0 +1,232 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What `wasm-o3.test.mjs` runs both natively and as WebAssembly.
+
+use std::collections::{BTreeMap, HashMap};
+
+#[derive(Clone, Copy)]
+struct Small {
+    a: u8,
+    b: u8,
+    c: u8,
+}
+
+#[derive(Clone, Copy)]
+struct Pair {
+    a: u64,
+    b: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Large {
+    words: [u64; 9],
+}
+
+fn small(it: Small, by: u32) -> u32 {
+    (it.a as u32).wrapping_mul(by) ^ ((it.b as u32) << 8) ^ ((it.c as u32) << 16)
+}
+
+fn pair(it: Pair, by: f64) -> Pair {
+    Pair {
+        a: it.a.wrapping_add(by.to_bits()),
+        b: it.b ^ 5,
+    }
+}
+
+fn wide(it: Pair, unit: (), n: u128) -> u128 {
+    let _ = unit;
+    n.wrapping_mul(it.a as u128) >> (it.b % 128)
+}
+
+fn large(it: Large, by: u8) -> Large {
+    let mut out = it;
+    out.words[0] = it.words[8].rotate_left(by as u32);
+    out
+}
+
+fn swap<T: Copy>(x: T, y: T) -> (T, T) {
+    (y, x)
+}
+
+fn add(x: u32, y: u32) -> u32 {
+    x.wrapping_add(y)
+}
+
+fn multiply(x: u32, y: u32) -> u32 {
+    x.wrapping_mul(y)
+}
+
+static STEPS: [fn(u32, u32) -> u32; 2] = [add, multiply];
+
+#[inline(never)]
+fn call<A: Copy, B: Copy, C: Copy>(f: fn(A, B) -> C, a: A, b: B) -> C {
+    f(a, b)
+}
+
+#[inline(never)]
+fn call_wide(f: fn(Pair, (), u128) -> u128, it: Pair, n: u128) -> u128 {
+    f(it, (), n)
+}
+
+fn pointers(n: u32) {
+    let mut state = n;
+    for step in 0..9u32 {
+        state = call(STEPS[(state % 2) as usize], state, step + 3);
+    }
+    let it = Small {
+        a: (n & 255) as u8,
+        b: 200,
+        c: 7,
+    };
+    let two = call(pair, Pair { a: u64::MAX, b: n }, 1.5);
+    let nine = call(
+        large,
+        Large {
+            words: [n as u64 | 1 << 63; 9],
+        },
+        11,
+    );
+    println!("{state} {} {} {}", call(small, it, 1000), two.a, two.b);
+    println!("{} {}", nine.words[0], call_wide(wide, two, u128::MAX / 7));
+    let (x, y) = call(swap::<u64>, 3, n as u64);
+    println!("{x} {y}");
+}
+
+fn numbers(n: u32) {
+    let mut bytes = Vec::new();
+    for i in 0..n {
+        bytes.push((i.wrapping_mul(2654435761) >> 24) as u8);
+    }
+    let (mut sum, mut zeros, mut most) = (0u32, 0u32, 0u8);
+    for &it in &bytes {
+        sum = sum.wrapping_add(it as u32);
+        zeros += u32::from(it == 0);
+        most = most.max(it);
+    }
+    println!("{sum} {zeros} {most}");
+    let mut signed = Vec::new();
+    for i in 0..n {
+        signed.push(i.wrapping_mul(2654435761).cast_signed());
+    }
+    signed.sort();
+    let (low, high) = (signed[0], signed[signed.len() - 1]);
+    println!("{low} {high} {} {}", low / 7, low % 1000);
+    println!("{} {} {}", n.leading_zeros(), n.count_ones(), n.swap_bytes());
+    let mut total = 0.0f64;
+    for i in 1..=n {
+        total += 1.0 / (i as f64);
+    }
+    println!("{total} {} {}", (total as f32).sqrt(), total.floor() as i32);
+}
+
+fn collections(n: u32) {
+    let (mut tree, mut table) = (BTreeMap::new(), HashMap::new());
+    for i in 0..n {
+        tree.insert(i.wrapping_mul(2654435761), i);
+        table.insert(format!("key {i}"), i);
+    }
+    let mut mixed = 0u32;
+    for (key, value) in &tree {
+        mixed = mixed.wrapping_mul(31).wrapping_add(key ^ value);
+    }
+    let found = table.get("key 7").copied();
+    println!("{mixed} {} {found:?} {:?}", table.len(), table.get("key"));
+    println!("{:>8}|{:<6}|{:#x} é {:?}", n, "ab", n, "tab\t");
+}
+
+trait Shape {
+    fn area(&self) -> u32;
+
+    fn name(&self) -> String {
+        format!("shape of {}", self.area())
+    }
+}
+
+impl Shape for u32 {
+    fn area(&self) -> u32 {
+        self.wrapping_mul(*self)
+    }
+}
+
+impl Shape for Pair {
+    fn area(&self) -> u32 {
+        self.b ^ 9
+    }
+
+    fn name(&self) -> String {
+        format!("pair {}", self.a)
+    }
+}
+
+static KNOWN: [&(dyn Shape + Sync); 2] = [&7u32, &Pair { a: 1 << 40, b: 6 }];
+static SWAP: fn(u64, u64) -> (u64, u64) = swap::<u64>;
+
+#[inline(never)]
+fn show(shapes: &[&dyn Shape]) {
+    for it in shapes {
+        println!("{} {}", it.name(), it.area());
+    }
+}
+
+fn tables(n: u32) {
+    let owned: Vec<Box<dyn Shape + Drop>> = vec![Box::new(n), Box::new(Pair { a: 3, b: n })];
+    show(&[KNOWN[(n % 2) as usize], KNOWN[1], &n]);
+    for it in &owned {
+        println!("{} {}", it.name(), it.area());
+    }
+    println!("{:?}", SWAP(1, n as u64));
+}
+
+pub fn run(n: u32) {
+    pointers(n);
+    numbers(n);
+    collections(n);
+    tables(n);
+}
+
+pub fn divide(a: u32, b: u32) -> u32 {
+    a / b
+}
+
+pub fn before(n: u32) -> u32 {
+    n.checked_sub(1).expect("nothing is before 0")
+}
+
+pub fn kinds(a: u8, b: i16, c: bool, d: i64) -> i64 {
+    d.wrapping_mul(a as i64)
+        .wrapping_add(b as i64)
+        .wrapping_sub(i64::from(c))
+}
+
+pub fn byte(a: u8, b: u8) -> u8 {
+    a.wrapping_add(b)
+}
+
+pub fn short(a: u16, b: u16) -> u16 {
+    a.wrapping_mul(b)
+}
+
+pub fn signed_byte(a: u8) -> i8 {
+    a.wrapping_add(1).cast_signed()
+}
+
+pub fn signed_short(a: u16) -> i16 {
+    a.wrapping_add(1).cast_signed()
+}
+
+pub fn half(n: isize) -> isize {
+    n / 2
+}
+
+pub fn threads(n: u32) -> u32 {
+    std::thread::spawn(move || n).join()
+}
+
+pub fn fused(n: u32) -> u32 {
+    (n as f64).mul_add(1.5, 2.5) as u32
+}
+
+fn main() {
+    run(3000);
+}

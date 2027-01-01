@@ -20,8 +20,10 @@ use layout::Layouts;
 use mir::Function;
 use o3::{Declined, Options, Tables, causes};
 use profile::Profile;
+use recipes::Slots;
 use std::marker::Model;
 use std::sync::Arc;
+use wasm_codegen::Body;
 use x64_backend::{Compiled, Signatures};
 
 const GIB: usize = 1 << 30;
@@ -110,6 +112,46 @@ impl Worker {
             self.options,
             &mut self.tables,
         )
+    }
+
+    /// The function as WebAssembly, which no theorem covers, and what it reads from its slots.
+    pub fn compile_wasm<'a>(
+        &mut self,
+        id: ItemId,
+        function: &'a Function<'a>,
+        layouts: &'a Layouts<'a>,
+        signatures: &'a Signatures<'a>,
+    ) -> Result<(Body, Slots), String> {
+        if function.generics.parameter_count == 0 && !x64_backend::can_start(function, layouts) {
+            return Err(String::from("it has a type with no known layout"));
+        }
+        let lowered = match to_mid::lower(id, function, layouts, signatures) {
+            Ok(lowered) => lowered,
+            Err(reason) => return Err(format!("lowering declines it: {reason:?}")),
+        };
+        if !lowered.wrapper.bytes().is_empty() {
+            return Err(String::from("generic code that stayed shared"));
+        }
+        let options = Options {
+            doubles: false,
+            lanes: wasm_codegen::lane_set(),
+            ..self.options
+        };
+        let tables = &mut self.tables.passes;
+        let constants = match o3_passes::run_middle(&lowered.graph, options, tables) {
+            Ok(constants) => constants,
+            Err(pass) => return Err(format!("{pass:?} refuses it")),
+        };
+        let walk = &mut tables.back.select.walk;
+        let body = wasm_codegen::compile(
+            tables.middle.spare,
+            &lowered.graph,
+            constants,
+            &mut walk.tables.graph,
+            &mut walk.dom,
+            &mut walk.loops,
+        )?;
+        Ok((body, lowered.slots))
     }
 
     /// Why `compile` has just declined a function.

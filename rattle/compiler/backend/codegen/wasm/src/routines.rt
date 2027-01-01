@@ -1,0 +1,145 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The routines that every program may call.
+
+use crate::bytes::{I32, MISC, i32_const, i64_const};
+use crate::link::{HEAP_END, HEAP_START};
+use object::Runtime;
+
+const BLOCK: u8 = 0x02;
+const LOOP: u8 = 0x03;
+const IF: u8 = 0x04;
+const END: u8 = 0x0b;
+const BRANCH_IF: u8 = 0x0d;
+const RETURN: u8 = 0x0f;
+const SELECT: u8 = 0x1b;
+const GET: u8 = 0x20;
+const SET: u8 = 0x21;
+const TEE: u8 = 0x22;
+const GLOBAL_GET: u8 = 0x23;
+const GLOBAL_SET: u8 = 0x24;
+const MEMORY_SIZE: u8 = 0x3f;
+const MEMORY_GROW: u8 = 0x40;
+/// These are of `i32`.
+const LESS: u8 = 0x49;
+const GREATER: u8 = 0x4b;
+const ADD: u8 = 0x6a;
+const SUBTRACT: u8 = 0x6b;
+const SHIFT: u8 = 0x74;
+const SHIFT_RIGHT: u8 = 0x76;
+const WRAP: u8 = 0xa7;
+const EXTEND: u8 = 0xad;
+const NO_RESULT: u8 = 0x40;
+
+#[derive(Drop)]
+pub struct Routine {
+    pub parameters: u32,
+    pub results: u32,
+    pub bytes: Vec<u8>,
+}
+
+/// The pages are those of WebAssembly, of 64 KiB. The byte whose address is a page's number says whether the
+/// page is in use. Nothing else lies that low.
+const FIRST_PAGE: i32 = (HEAP_START >> 16) as i32;
+
+const PAGES_END: i32 = (HEAP_END >> 16) as i32;
+
+const HEAP_ROOM: i64 = (HEAP_END - HEAP_START as u64) as i64;
+
+/// The global with the end of the pages that were ever in use. Those after it are still zeros.
+const TOUCHED: u8 = 1;
+
+pub fn has(routine: Runtime) -> bool {
+    matches!(
+        routine,
+        Runtime::MapPages
+            | Runtime::UnmapPages
+            | Runtime::RemapPages
+            | Runtime::Wait
+            | Runtime::Wake
+            | Runtime::Panic
+            | Runtime::Overflow
+    )
+}
+
+/// `RemapPages` always refuses, which it may do for no reason. Its caller copies then.
+pub fn body(routine: Runtime) -> Routine {
+    let (parameters, results, bytes) = match routine {
+        Runtime::MapPages => (1, 1, map_pages()),
+        Runtime::UnmapPages => (2, 1, unmap_pages()),
+        Runtime::RemapPages => (3, 1, vec![0, 0x42, 0, END]),
+        Runtime::Wait => (4, 1, wait()),
+        Runtime::Wake => (2, 1, vec![0, 0x42, 0, END]),
+        _ => (0, 0, vec![0, 0x00, END]),
+    };
+    Routine {
+        parameters,
+        results,
+        bytes,
+    }
+}
+
+/// Takes the first run of free pages that is long enough. A size over the heap's has none.
+///
+/// `end` goes up by a page at a time, and `start` moves behind each page that is in use. Then the memory grows to
+/// `end`, and the pages of the run that were ever in use become zeros.
+fn map_pages() -> Vec<u8> {
+    let (size, count, start, end) = (0, 1, 2, 3);
+    let mut out = vec![1, 3, I32];
+    out.extend_from_slice(&[BLOCK, NO_RESULT]);
+    out.extend_from_slice(&[GET, size, 0x42, 1, 0x7d]);
+    i64_const(&mut out, HEAP_ROOM);
+    out.extend_from_slice(&[0x5a, BRANCH_IF, 0]);
+    out.extend_from_slice(&[GET, size]);
+    page_count(&mut out);
+    out.extend_from_slice(&[SET, count]);
+    i32_const(&mut out, FIRST_PAGE);
+    out.extend_from_slice(&[TEE, start, SET, end]);
+    out.extend_from_slice(&[LOOP, NO_RESULT, GET, end]);
+    i32_const(&mut out, PAGES_END);
+    out.extend_from_slice(&[0x4f, BRANCH_IF, 1]);
+    out.extend_from_slice(&[GET, end, 0x2d, 0, 0]);
+    out.extend_from_slice(&[IF, NO_RESULT, GET, end, 0x41, 1, ADD, SET, start, END]);
+    out.extend_from_slice(&[GET, end, 0x41, 1, ADD, TEE, end]);
+    out.extend_from_slice(&[GET, start, SUBTRACT, GET, count, LESS, BRANCH_IF, 0, END]);
+    out.extend_from_slice(&[GET, end, MEMORY_SIZE, 0, GREATER, IF, NO_RESULT]);
+    out.extend_from_slice(&[GET, end, MEMORY_SIZE, 0, SUBTRACT, MEMORY_GROW, 0]);
+    out.extend_from_slice(&[0x41, 0x7f, 0x46, BRANCH_IF, 1, END]);
+    out.extend_from_slice(&[GET, start, 0x41, 1, GET, count, MISC, 11, 0]);
+    out.extend_from_slice(&[GET, start, GLOBAL_GET, TOUCHED, LESS, IF, NO_RESULT]);
+    out.extend_from_slice(&[GET, start, 0x41, 16, SHIFT, 0x41, 0]);
+    out.extend_from_slice(&[
+        GET, end, GLOBAL_GET, TOUCHED, GET, end, GLOBAL_GET, TOUCHED, LESS, SELECT,
+    ]);
+    out.extend_from_slice(&[GET, start, SUBTRACT, 0x41, 16, SHIFT, MISC, 11, 0, END]);
+    out.extend_from_slice(&[GET, end, GLOBAL_GET, TOUCHED, GREATER]);
+    out.extend_from_slice(&[IF, NO_RESULT, GET, end, GLOBAL_SET, TOUCHED, END]);
+    out.extend_from_slice(&[GET, start, 0x41, 16, SHIFT, EXTEND, RETURN, END]);
+    out.extend_from_slice(&[0x42, 0, END]);
+    out
+}
+
+fn unmap_pages() -> Vec<u8> {
+    let (start, size) = (0, 1);
+    let mut out = vec![0, GET, start, WRAP, 0x41, 16, SHIFT_RIGHT, 0x41, 0, GET, size];
+    page_count(&mut out);
+    out.extend_from_slice(&[MISC, 11, 0, 0x42, 0, END]);
+    out
+}
+
+/// The module has one thread, so a wait with no end would never return.
+fn wait() -> Vec<u8> {
+    let (word, expected, is_timed) = (0, 1, 2);
+    let mut out = vec![0, GET, word, WRAP, 0x28, 0, 0, GET, expected, WRAP, 0x46];
+    out.extend_from_slice(&[
+        GET, is_timed, 0x50, 0x71, IF, NO_RESULT, 0x00, END, 0x42, 0, END,
+    ]);
+    out
+}
+
+/// Turns a size into an `i32`.
+fn page_count(out: &mut Vec<u8>) {
+    i64_const(out, 65535);
+    out.extend_from_slice(&[0x7c, 0x42, 16, 0x88, WRAP]);
+}

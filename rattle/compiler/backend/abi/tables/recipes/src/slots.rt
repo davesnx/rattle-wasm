@@ -413,6 +413,20 @@ impl Slots {
         slot_offset(self.own.is_plain(), 0)
     }
 
+    pub fn request_count(&self) -> usize {
+        self.own.asks.len()
+    }
+
+    /// What the slot with this number holds, and the terms given to that. None if it is within a type.
+    pub fn request(&self, number: usize) -> Option<(Wanted, &[TermIndex])> {
+        let ask = self.own.asks.get(number)?;
+        if ask.path.is_empty() {
+            Some((ask.wanted, ask.arguments.as_slice()))
+        } else {
+            None
+        }
+    }
+
     fn ask(
         &mut self,
         wanted: Wanted,

@@ -73,6 +73,32 @@ The adapter passes separate byte ranges between 16 MiB and 80 MiB of memory. It 
 
 `compress(src, length, dst, capacity)` selects level 0, which [stores the input verbatim](../../third_party/lean-zip/lean_blocks/src/stored.rt). Levels 1–8 use lean-zip’s [direct, greedy and lazy searches](../../third_party/lean-zip/lean_matches/src/wasm.rt). Levels 9 and 10 also compare a [backward parse](../../third_party/lean-zip/lean_optimal/src/wasm.rt) with the lazy search. The Wasm encoder uses fixed Huffman codes and falls back to stored blocks when the compressed data would fill the bound. Native lean-zip can also use dynamic Huffman codes and choose search settings based on the input, so the streams can differ.
 
+## Build the proved codec for speed
+
+The [top-level theorem](#the-top-level-theorem) is about the source in [`zip`](zip/src/lib.rt), which the native programs use. This builds that source as a module, through the native optimizers, with [a few exports](wasm/exports.rt) for the host to call. From `rattle/`, with the [built compiler](../../README.md#building-from-source) and Node.js 22:
+
+```sh
+node examples/zlib/wasm/build.mjs build/codec.wasm
+node --input-type=module -e '
+    import assert from "node:assert/strict";
+    import { readFileSync } from "node:fs";
+    import { inflateSync } from "node:zlib";
+    const { instance } = await WebAssembly.instantiate(readFileSync("build/codec.wasm"));
+    const { memory, compress_bound, compress_level } = instance.exports;
+    const input = Buffer.from("hello from Rattle\n".repeat(4096));
+    const from = 16 << 20, to = 48 << 20;
+    new Uint8Array(memory.buffer).set(input, from);
+    const size = compress_level(from, input.length, to, compress_bound(input.length), 6);
+    const stream = new Uint8Array(memory.buffer, to, size);
+    assert.deepEqual(inflateSync(stream), input);
+    console.log(input.length, size);
+'
+```
+
+This prints `73728 223`. It is the `faster` variant with all its levels, so it writes the same streams as the native build of that variant. `decompress(from, length, to, room)` returns the content's length, `-1` if that needs more room, or `-2` if the stream is invalid. The build takes about a minute of processor time.
+
+**What is proved.** The theorem covers the codec's source. It doesn't cover the exports, which trust the host's addresses, or the step from optimized code to Wasm. [A test](../../tests/unproved/wasm-o3.test.mjs) checks the module in both directions against zlib.
+
 ## Run lean-zip in a browser
 
 After building the [package](#compress-and-decompress-with-wasm-js), serve it on localhost:

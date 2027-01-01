@@ -128,6 +128,7 @@ allowances = [
   ("build::wasm::write_checked",
       calls_named [ "close", "fstat", "newfstatat", "openat", "read", "statx", "unlinkat", "write" ]),
   ("build::whole::write_executable", unrestricted),
+  ("build::whole::write_module", unrestricted),
   ("config::workers", calls_named [ "close", "fstat", "openat", "read", "write" ]),
   ("config::workers_for_library", calls_named [ "write" ]),
   ("expand::run", unrestricted),

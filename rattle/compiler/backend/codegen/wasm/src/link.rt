@@ -1,0 +1,545 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Joins the bodies and statics that the exports reach into one module.
+
+use crate::body::{Body, Fill, LOWEST};
+use crate::bytes::{I32, I64, half_of, i32_const, signed, sized, unsigned};
+use crate::routines;
+use base::ItemId;
+use object::{Contents, Data, Definition, Runtime, Symbol};
+use runtime::CALLS;
+use simplify::pool::FIRST;
+use std::collections::HashMap;
+
+/// The host's buffers lie between the stack and the heap.
+const STACK_TOP: u32 = 16 << 20;
+
+/// The stack has the other half.
+const STATICS_END: u64 = 8 << 20;
+
+const TOO_LARGE: &str = "the statics take over 8 MiB";
+
+pub const HEAP_START: u32 = 80 << 20;
+
+/// The memory may take all that an `i32` can address.
+pub const HEAP_END: u64 = 1 << 32;
+
+/// A system call is an import from the module `linux`, which takes as many words as Linux does.
+pub const CALL_WORDS: u32 = 6;
+
+/// How the host passes a word.
+#[derive(Clone, Copy)]
+pub enum HostWord {
+    /// An `i32` with a number of 8, 16 or 32 bits. A function leaves anything in the word's other bits.
+    Half { bits: u8, is_signed: bool },
+    Whole,
+}
+
+#[derive(Drop)]
+pub struct Export {
+    pub name: String,
+    pub function: ItemId,
+    pub parameters: Vec<HostWord>,
+    pub results: Vec<HostWord>,
+}
+
+/// All that the module may need.
+#[derive(Drop)]
+pub struct Parts {
+    pub bodies: HashMap<u64, Body>,
+    /// What a call through a pointer enters, by the function's id.
+    pub thunks: HashMap<u64, Body>,
+    pub statics: Vec<Definition>,
+    /// Why a function or a static is missing, by its id.
+    pub declined: HashMap<u64, String>,
+}
+
+#[derive(Drop)]
+struct Linker<'a> {
+    parts: &'a Parts,
+    definitions: HashMap<u128, &'a Contents>,
+    /// By `Symbol::key`.
+    numbers: HashMap<u128, usize>,
+    functions: Vec<Symbol>,
+    /// A thunk's is its place in the table of functions.
+    addresses: HashMap<u128, u64>,
+    statics: Vec<Symbol>,
+    thunks: Vec<Symbol>,
+    /// What the memory holds from `LOWEST` on.
+    image: Vec<u8>,
+    end: u64,
+    types: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+pub fn link(
+    exports: &[Export],
+    parts: &Parts,
+    names: &HashMap<u64, String>,
+) -> Result<Vec<u8>, String> {
+    let mut definitions = HashMap::new();
+    for definition in &parts.statics {
+        definitions.insert(definition.symbol().key(), definition.contents());
+    }
+    let mut it = Linker {
+        parts,
+        definitions,
+        numbers: HashMap::new(),
+        functions: Vec::new(),
+        addresses: HashMap::new(),
+        statics: Vec::new(),
+        thunks: Vec::new(),
+        image: Vec::new(),
+        end: LOWEST,
+        types: Vec::new(),
+    };
+    for export in exports {
+        it.need_function(Symbol::Function(export.function));
+    }
+    it.reach(names)?;
+    it.put_imports_first();
+    let constants = it.lay_out()?;
+    let mut out = it.module(exports, &constants)?;
+    out.push(0);
+    sized(&mut out, &it.name_section(names));
+    Ok(out)
+}
+
+fn import_name(symbol: Symbol) -> Option<&'static str> {
+    let Symbol::Runtime(Runtime::SystemCall(id)) = symbol else {
+        return None;
+    };
+    for (name, _, _) in CALLS {
+        if ItemId::root(name) == id {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn name_of(symbol: Symbol, names: &HashMap<u64, String>) -> String {
+    match of_item(symbol, names) {
+        Some(name) => name.clone(),
+        None => format!("{symbol:?}"),
+    }
+}
+
+/// What the table has for the symbol's function or static.
+fn of_item(symbol: Symbol, table: &HashMap<u64, String>) -> Option<&String> {
+    let (Symbol::Function(id)
+    | Symbol::Static(id)
+    | Symbol::ThreadLocal(id)
+    | Symbol::Thunk(id)
+    | Symbol::Descriptors(id)
+    | Symbol::Shortcut(id)) = symbol
+    else {
+        return None;
+    };
+    table.get(&id.to_bits())
+}
+
+fn align_up(at: u64, align: u64) -> u64 {
+    let mask = align.saturating_sub(1);
+    at.saturating_add(mask) & !mask
+}
+
+impl<'a> Linker<'a> {
+    fn need_function(&mut self, symbol: Symbol) {
+        if self.numbers.get(&symbol.key()).is_none() {
+            self.numbers.insert(symbol.key(), self.functions.len());
+            self.functions.push(symbol);
+        }
+    }
+
+    /// The table's place 0 stays empty.
+    fn need_address(&mut self, symbol: Symbol) {
+        if self.addresses.get(&symbol.key()).is_some() {
+            return;
+        }
+        if let Symbol::Thunk(_) = symbol {
+            self.thunks.push(symbol);
+            self.addresses
+                .insert(symbol.key(), self.thunks.len() as u64);
+            self.need_function(symbol);
+        } else {
+            self.addresses.insert(symbol.key(), 0);
+            self.statics.push(symbol);
+        }
+    }
+
+    fn body(&self, symbol: Symbol) -> Option<&'a Body> {
+        match symbol {
+            Symbol::Function(id) => self.parts.bodies.get(&id.to_bits()),
+            Symbol::Thunk(id) => self.parts.thunks.get(&id.to_bits()),
+            _ => None,
+        }
+    }
+
+    /// Words that say why the symbol is missing, and which of the listed functions refers to it.
+    fn user(&self, symbol: Symbol, names: &HashMap<u64, String>) -> String {
+        let why = match of_item(symbol, &self.parts.declined) {
+            Some(why) => format!(" ({why})"),
+            None => String::new(),
+        };
+        for function in self.functions.as_slice() {
+            let Some(body) = self.body(*function) else {
+                continue;
+            };
+            let refers = body.holes.iter().any(|hole| match hole.fill {
+                Fill::Call(other) | Fill::Address(other) => other.key() == symbol.key(),
+                Fill::Type(..) | Fill::Constants | Fill::StackEnd => false,
+            });
+            if refers {
+                return format!("{why}, but `{}` needs it", name_of(*function, names));
+            }
+        }
+        why
+    }
+
+    /// Lists every function and static that the first functions lead to.
+    fn reach(&mut self, names: &HashMap<u64, String>) -> Result<(), String> {
+        let (mut function, mut item) = (0usize, 0usize);
+        loop {
+            if let Some(&symbol) = self.functions.get(function) {
+                function = function.saturating_add(1);
+                if let Symbol::Runtime(routine) = symbol {
+                    if !routines::has(routine) && import_name(symbol).is_none() {
+                        let user = self.user(symbol, names);
+                        return Err(format!("the program needs `{routine:?}`{user}"));
+                    }
+                    continue;
+                }
+                let Some(body) = self.body(symbol) else {
+                    let user = self.user(symbol, names);
+                    return Err(format!("`{}` has no code{user}", name_of(symbol, names)));
+                };
+                for hole in body.holes.as_slice() {
+                    match hole.fill {
+                        Fill::Call(callee) => self.need_function(callee),
+                        Fill::Address(symbol) => self.need_address(symbol),
+                        Fill::Type(..) | Fill::Constants | Fill::StackEnd => {}
+                    }
+                }
+                continue;
+            }
+            let Some(&symbol) = self.statics.get(item) else {
+                return Ok(());
+            };
+            item = item.saturating_add(1);
+            let Some(contents) = self.definitions.get(&symbol.key()).copied() else {
+                let user = self.user(symbol, names);
+                return Err(format!("`{}` has no address{user}", name_of(symbol, names)));
+            };
+            for pointer in contents.pointers() {
+                self.need_address(pointer.target());
+            }
+        }
+    }
+
+    fn put_imports_first(&mut self) {
+        let mut ordered = Vec::new();
+        for is_import in [true, false] {
+            for symbol in self.functions.as_slice() {
+                if import_name(*symbol).is_some() == is_import {
+                    self.numbers.insert(symbol.key(), ordered.len());
+                    ordered.push(*symbol);
+                }
+            }
+        }
+        self.functions = ordered;
+    }
+
+    /// Gives each static its address, and then writes what they hold. Those that start as zeros come last.
+    fn lay_out(&mut self) -> Result<Vec<u64>, String> {
+        let statics = self.statics.clone();
+        self.place(&statics, false);
+        if self.end > STATICS_END {
+            return Err(String::from(TOO_LARGE));
+        }
+        self.image
+            .resize(self.end.saturating_sub(LOWEST) as usize, 0);
+        let mut constants = Vec::new();
+        for symbol in self.functions.clone() {
+            let words: &[u64] = match self.body(symbol) {
+                Some(body) => &body.constants,
+                None => &[],
+            };
+            constants.push(self.pool(words));
+        }
+        self.place(&statics, true);
+        for symbol in &statics {
+            if let Some(Contents::Constant(data) | Contents::Variable(data)) = self
+                .definitions
+                .get(&symbol.key())
+                .copied()
+            {
+                self.write(*symbol, data)?;
+            }
+        }
+        self.end = align_up(self.end, 16);
+        if self.end > STATICS_END {
+            return Err(String::from(TOO_LARGE));
+        }
+        Ok(constants)
+    }
+
+    fn place(&mut self, statics: &[Symbol], zeroed: bool) {
+        for symbol in statics {
+            let Some(contents) = self.definitions.get(&symbol.key()).copied() else {
+                continue;
+            };
+            let is_zeroed = matches!(
+                contents,
+                Contents::Zeroed(..) | Contents::ThreadLocal(..) | Contents::Cache(..)
+            );
+            if is_zeroed == zeroed {
+                let at = align_up(self.end, contents.align());
+                self.addresses.insert(symbol.key(), at);
+                self.end = at.saturating_add(contents.size() as u64);
+            }
+        }
+    }
+
+    /// Adds a function's constants after the image, and gives their address.
+    fn pool(&mut self, words: &[u64]) -> u64 {
+        if words.is_empty() {
+            return LOWEST;
+        }
+        let at = align_up(self.end, 16);
+        self.image.resize(at.saturating_sub(LOWEST) as usize, 0);
+        for word in words {
+            self.image.extend_from_slice(&word.to_le_bytes());
+        }
+        self.end = at.saturating_add((words.len() as u64).saturating_mul(8));
+        at
+    }
+
+    fn write(&mut self, symbol: Symbol, data: &Data) -> Result<(), String> {
+        let address = self.addresses.get(&symbol.key()).copied().unwrap_or(0);
+        let start = address.saturating_sub(LOWEST) as usize;
+        self.put(start, &data.bytes().to_vec())?;
+        for pointer in data.pointers() {
+            let Some(&target) = self.addresses.get(&pointer.target().key()) else {
+                return Err(String::from("a static points to something with no address"));
+            };
+            let address = target.wrapping_add(pointer.addend());
+            self.put(
+                start.saturating_add(pointer.offset() as usize),
+                &address.to_le_bytes(),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn put(&mut self, at: usize, bytes: &[u8]) -> Result<(), String> {
+        let Some(room) = self.image.get_mut(at..at.saturating_add(bytes.len())) else {
+            return Err(String::from("a static lies outside the image"));
+        };
+        for (to, from) in room.iter_mut().zip(bytes) {
+            *to = *from;
+        }
+        Ok(())
+    }
+
+    fn type_of(&mut self, parameters: Vec<u8>, results: Vec<u8>) -> u64 {
+        for (index, it) in self.types.iter().enumerate() {
+            if it.0 == parameters && it.1 == results {
+                return index as u64;
+            }
+        }
+        self.types.push((parameters, results));
+        self.types.len().saturating_sub(1) as u64
+    }
+
+    /// The body with its holes filled.
+    fn filled(&mut self, body: &Body, constants: u64) -> Result<Vec<u8>, String> {
+        let (mut out, mut done) = (Vec::with_capacity(body.bytes.len()), 0usize);
+        for hole in body.holes.as_slice() {
+            let Some(before) = body.bytes.get(done..hole.at) else {
+                return Err(String::from("holes out of order"));
+            };
+            out.extend_from_slice(before);
+            done = hole.at;
+            match hole.fill {
+                Fill::Call(symbol) => match self.numbers.get(&symbol.key()) {
+                    Some(&number) => unsigned(&mut out, number as u64),
+                    None => return Err(String::from("a call of no function")),
+                },
+                Fill::Address(symbol) => match self.addresses.get(&symbol.key()) {
+                    Some(&address) => signed(&mut out, address.cast_signed()),
+                    None => return Err(String::from("the address of no static")),
+                },
+                Fill::Type(parameters, results) => {
+                    let ty = self.type_of(
+                        vec![I64; parameters as usize],
+                        vec![I64; results as usize],
+                    );
+                    unsigned(&mut out, ty);
+                }
+                Fill::Constants => signed(&mut out, constants.wrapping_sub(FIRST).cast_signed()),
+                Fill::StackEnd => signed(&mut out, self.end.cast_signed()),
+            }
+        }
+        out.extend_from_slice(body.bytes.get(done..).unwrap_or(&[]));
+        Ok(out)
+    }
+
+    /// The names of the functions, for stack traces and profiles.
+    fn name_section(&self, names: &HashMap<u64, String>) -> Vec<u8> {
+        let mut listed = Vec::new();
+        unsigned(&mut listed, self.functions.len() as u64);
+        for (index, symbol) in self.functions.iter().enumerate() {
+            unsigned(&mut listed, index as u64);
+            sized(&mut listed, name_of(*symbol, names).as_bytes());
+        }
+        let mut out = Vec::new();
+        sized(&mut out, b"name");
+        out.push(1);
+        sized(&mut out, &listed);
+        out
+    }
+
+    fn module(&mut self, exports: &[Export], constants: &[u64]) -> Result<Vec<u8>, String> {
+        let (mut listed, mut code) = (Vec::new(), Vec::new());
+        let (mut imported, mut imports) = (Vec::new(), 0usize);
+        let functions = self.functions.clone();
+        for (index, symbol) in functions.iter().enumerate() {
+            if let Some(name) = import_name(*symbol) {
+                let ty = self.type_of(vec![I64; CALL_WORDS as usize], vec![I64]);
+                sized(&mut imported, b"linux");
+                sized(&mut imported, name.as_bytes());
+                imported.push(0);
+                unsigned(&mut imported, ty);
+                imports = imports.saturating_add(1);
+                continue;
+            }
+            let (parameters, results, bytes) = if let Symbol::Runtime(routine) = *symbol {
+                let it = routines::body(routine);
+                (it.parameters, it.results, it.bytes)
+            } else {
+                let Some(body) = self.body(*symbol) else {
+                    return Err(String::from("a function with no code"));
+                };
+                let at = constants.get(index).copied().unwrap_or(0);
+                (body.parameters, body.results, self.filled(body, at)?)
+            };
+            let ty = self.type_of(vec![I64; parameters as usize], vec![I64; results as usize]);
+            unsigned(&mut listed, ty);
+            sized(&mut code, &bytes);
+        }
+        let mut named = Vec::new();
+        for (index, export) in exports.iter().enumerate() {
+            let Some(&number) = self.numbers.get(&Symbol::Function(export.function).key()) else {
+                return Err(String::from("an export with no code"));
+            };
+            let (parameters, results) = (types_of(&export.parameters), types_of(&export.results));
+            let ty = self.type_of(parameters, results);
+            unsigned(&mut listed, ty);
+            sized(&mut code, &entry(export, number));
+            sized(&mut named, export.name.as_bytes());
+            named.push(0);
+            unsigned(&mut named, functions.len().saturating_add(index) as u64);
+        }
+        sized(&mut named, b"memory");
+        named.extend_from_slice(&[2, 0]);
+
+        let mut types = Vec::new();
+        for (parameters, results) in &self.types {
+            types.push(0x60);
+            sized(&mut types, parameters);
+            sized(&mut types, results);
+        }
+        let mut table = vec![0x70, 0];
+        unsigned(&mut table, self.thunks.len().saturating_add(1) as u64);
+        let mut entries = vec![0];
+        i32_const(&mut entries, 1);
+        entries.push(0x0b);
+        unsigned(&mut entries, self.thunks.len() as u64);
+        for thunk in self.thunks.as_slice() {
+            let Some(&number) = self.numbers.get(&thunk.key()) else {
+                return Err(String::from("a thunk with no code"));
+            };
+            unsigned(&mut entries, number as u64);
+        }
+        let mut memory = vec![1];
+        unsigned(&mut memory, (HEAP_START >> 16) as u64);
+        unsigned(&mut memory, HEAP_END >> 16);
+        let mut globals = Vec::new();
+        for start in [STACK_TOP, HEAP_START >> 16] {
+            globals.extend_from_slice(&[I32, 1]);
+            i32_const(&mut globals, start.cast_signed());
+            globals.push(0x0b);
+        }
+        let mut data = vec![0];
+        i32_const(&mut data, half_of(LOWEST));
+        data.push(0x0b);
+        sized(&mut data, &self.image);
+
+        let count = functions
+            .len()
+            .saturating_add(exports.len())
+            .saturating_sub(imports);
+        let mut out = vec![0, 97, 115, 109, 1, 0, 0, 0];
+        section(&mut out, 1, self.types.len(), types);
+        section(&mut out, 2, imports, imported);
+        section(&mut out, 3, count, listed);
+        section(&mut out, 4, 1, table);
+        section(&mut out, 5, 1, memory);
+        section(&mut out, 6, 2, globals);
+        section(&mut out, 7, exports.len().saturating_add(1), named);
+        section(&mut out, 9, 1, entries);
+        section(&mut out, 10, count, code);
+        section(&mut out, 11, 1, data);
+        Ok(out)
+    }
+}
+
+fn section(out: &mut Vec<u8>, id: u8, count: usize, contents: Vec<u8>) {
+    let mut whole = Vec::with_capacity(contents.len().saturating_add(5));
+    unsigned(&mut whole, count as u64);
+    whole.extend_from_slice(&contents);
+    out.push(id);
+    sized(out, &whole);
+}
+
+fn types_of(words: &[HostWord]) -> Vec<u8> {
+    let mut types = Vec::new();
+    for word in words {
+        types.push(match *word {
+            HostWord::Half { .. } => I32,
+            HostWord::Whole => I64,
+        });
+    }
+    types
+}
+
+/// What the host calls. It turns the host's words into those of the function, and back.
+fn entry(export: &Export, number: usize) -> Vec<u8> {
+    let mut out = vec![0];
+    for (index, word) in export.parameters.iter().enumerate() {
+        out.push(0x20);
+        unsigned(&mut out, index as u64);
+        if let HostWord::Half { is_signed, .. } = *word {
+            out.push(if is_signed { 0xac } else { 0xad });
+        }
+    }
+    out.push(0x10);
+    unsigned(&mut out, number as u64);
+    if let Some(HostWord::Half { bits, is_signed }) = export.results.first().copied() {
+        out.push(0xa7);
+        match (bits, is_signed) {
+            (8, true) => out.push(0xc0),
+            (16, true) => out.push(0xc1),
+            (8, false) => keep(&mut out, 0xff),
+            (16, false) => keep(&mut out, 0xffff),
+            _ => {}
+        }
+    }
+    out.push(0x0b);
+    out
+}
+
+fn keep(out: &mut Vec<u8>, mask: i32) {
+    i32_const(out, mask);
+    out.push(0x71);
+}

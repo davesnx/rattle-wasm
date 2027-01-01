@@ -1,0 +1,22 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Optimized Mid to a WebAssembly module. No theorem covers this crate.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+mod body;
+mod bytes;
+mod flow;
+mod lines;
+mod link;
+mod routines;
+mod thunk;
+mod vectors;
+
+pub use body::{Body, Fill, Hole, Refused, compile};
+pub use link::{Export, HostWord, Parts, link};
+pub use thunk::{Passed, thunk};
+pub use vectors::lane_set;
