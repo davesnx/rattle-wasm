@@ -1,8 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! A program's exports as a WebAssembly module, through the optimizers of O3. No theorem covers it.
-
 mod tables;
 
 use crate::optimize::{apply, hollow, prune};
@@ -29,23 +27,19 @@ use tables::{Tables, Target, pointer};
 use wasm_codegen::{Body, Export, HostWord, Parts, Passed};
 use x64_backend::{Signatures, compile_static, descriptor};
 
-/// Why a program has no module.
 #[derive(Debug, Drop)]
 pub enum WasmError {
     Build(BuildError),
     Refused(String),
 }
 
-/// What a function gives the linker.
 #[derive(Drop)]
 struct Compiled {
     body: Body,
-    /// None if a call through a pointer can't reach it.
     thunk: Option<Body>,
     slots: Slots,
 }
 
-/// `exports` has the name and the function of each export.
 pub fn build_wasm(
     program: Program<'_>,
     exports: &[(String, ItemId)],
@@ -140,8 +134,6 @@ fn name_all(unit: &Unit, names: &mut HashMap<u64, String>) {
     }
 }
 
-/// A module gets no arguments and no environment, as a native library does. The strings, which are none,
-/// start and end after the two lists of their addresses, which have only their nulls.
 fn no_inputs() -> Definition {
     let symbol = Symbol::Static(ItemId::input_bounds());
     let mut pointers = Vec::new();
@@ -153,7 +145,6 @@ fn no_inputs() -> Definition {
     Definition::new(own, Contents::Constant(data))
 }
 
-/// Slots that point to these.
 fn filled(targets: &[Target]) -> Contents {
     let (mut pointers, mut size) = (Vec::new(), 0usize);
     for target in targets {
@@ -163,7 +154,6 @@ fn filled(targets: &[Target]) -> Contents {
     Contents::Constant(Data::from_rope(Rope::zeros(size), pointers, 8))
 }
 
-/// The program that the module runs, and descriptions of the copies that a descriptor may lead to.
 fn optimized(
     program: Program<'_>,
     exports: &[(String, ItemId)],
@@ -239,7 +229,6 @@ fn export(name: &str, id: ItemId, function: &Function<'_>) -> Result<Export, Str
     })
 }
 
-/// `Some(None)` for the unit, which takes no word.
 fn host_word(ty: Ty) -> Option<Option<HostWord>> {
     let (bits, is_signed) = match ty {
         Ty::Unit => return Some(None),
@@ -255,7 +244,6 @@ fn host_word(ty: Ty) -> Option<Option<HostWord>> {
     Some(Some(HostWord::Half { bits, is_signed }))
 }
 
-/// What comes of each function, and its index. There may be fewer workers than threads.
 fn compiled(
     functions: &[&Named<PackedFunction>],
     declarations: &Declarations,
@@ -282,7 +270,6 @@ fn compiled(
     compiled
 }
 
-/// Compiles functions until none is left. `next` is the index of one that no turn has.
 fn take_turn(
     functions: &[&Named<PackedFunction>],
     next: &AtomicUsize,
@@ -394,7 +381,6 @@ fn statics(
     Ok(out)
 }
 
-/// A static points to its own slots where a native program puts what they hold as it starts.
 fn settled(contents: Contents, id: ItemId, targets: &[Target]) -> Contents {
     let settle = |data: Data| {
         let mut pointers = Vec::new();

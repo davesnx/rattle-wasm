@@ -1,8 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! Operations on lanes, as 128-bit instructions on both words of a vector or on a word alone.
-
 use crate::body::{Emitter, Home};
 use crate::bytes::{half_of, i32_const, i64_const};
 use machine::{FloatUn, Width};
@@ -11,34 +9,25 @@ use mid_func::lanes;
 use select_base::joints::{Joint, Picking, Sides};
 use select_base::set::{CANDIDATES, WIDTHS};
 
-/// How the emitter does an operation on lanes.
 #[derive(Clone, Copy)]
 enum Way {
-    /// An instruction on the first words and the second words.
     Whole(u32),
-    /// The same, with its operands in the other order.
     Turned(u32),
-    /// On the second words alone.
     Second(u32),
     Shift(u32),
-    /// The opcode for lanes of 32 bits or fewer, or for one of 64. Each lane has its own count.
     ShiftEach(u8),
     ShiftAnd { op: u32, count: u8 },
-    /// An instruction whose operands are the two words of the low half, and of the high half.
     Halves(u32),
-    /// The bytes that the shuffle takes of the first words and of the second words.
     Zip,
     Narrow,
     Pick { low: u8, high: u8 },
     Slide(u8),
-    /// The low half of the second words, made twice as long.
     Extend(u32),
     Long(u32),
     MulWide,
     Tops(u32),
     Spread(u32),
     Lookup { high: bool },
-    /// In the lowest 32 bits of each word, above which the first word stays.
     Lowest { op: u32, takes_one: bool },
     Missing,
 }
@@ -216,7 +205,6 @@ fn way_of(op: LaneOp, w: Width) -> Way {
     }
 }
 
-/// The operations on lanes that this crate has a way for.
 pub fn lane_set() -> LaneSet {
     let mut set = lanes::NONE;
     for op in CANDIDATES {
@@ -245,7 +233,6 @@ fn bytes_of(w: Width) -> u8 {
     }
 }
 
-/// How many lanes a word has.
 fn lanes_of(w: Width) -> u8 {
     match w {
         Width::W8 => 8,
@@ -308,7 +295,6 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Pushes a vector of two words.
     fn both(&mut self, low: Operand, high: Operand) {
         if let (Operand::Imm { bits: low }, Operand::Imm { bits: high }) = (low, high) {
             self.vector_op(0x0c);
@@ -351,7 +337,6 @@ impl<'a> Emitter<'a> {
         self.out.push(1);
     }
 
-    /// The vector that a word is a half of, and which half.
     fn half_at(&self, word: Operand) -> Option<(u32, u8)> {
         let Operand::Reg { reg } = word else {
             return None;
@@ -405,7 +390,6 @@ impl<'a> Emitter<'a> {
         self.set(dst);
     }
 
-    /// Pushes what the operation gives of the words for the low half, and of those for the high half.
     fn together(&mut self, op: LaneOp, w: Width, low: Sides, high: Sides) {
         match way_of(op, w) {
             Way::Whole(code) => {
@@ -555,7 +539,6 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// The count is a number, and one of the width or more leaves 0 or the sign.
     fn shift(&mut self, op: LaneOp, w: Width, code: u32, low: Sides, high: Sides) {
         let width = 8 * bytes_of(w) as u64;
         let is_signed = matches!(op, LaneOp::Vector { op: VectorOp::Sar });
@@ -586,7 +569,6 @@ impl<'a> Emitter<'a> {
         self.out.extend_from_slice(&[0x54, 0x1b]);
     }
 
-    /// A count of the width or more leaves 0 or the sign.
     fn shift_each(&mut self, w: Width, code: u8, low: Sides, high: Sides) {
         let (values, counts) = (self.spare_vector(0), self.spare_vector(1));
         self.both(low.lhs, high.lhs);
@@ -646,8 +628,6 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// A word looks in one half of a table of 16 bytes, and the word beside it in the other half. A byte below
-    /// 128 counts only its low four bits, and one that names nothing in its half gives 0.
     fn lookup(&mut self, is_high: bool, low: Sides, high: Sides) {
         if is_high {
             self.both(high.lhs, low.lhs);
@@ -672,14 +652,12 @@ impl<'a> Emitter<'a> {
         self.vector_op(0x4e);
     }
 
-    /// Pushes a vector whose words each repeat one byte.
     fn bytes(&mut self, low: u8, high: u8) {
         self.vector_op(0x0c);
         self.out.extend_from_slice(&[low; 8]);
         self.out.extend_from_slice(&[high; 8]);
     }
 
-    /// Two lanes of 32 bits for each word.
     fn picked(&mut self, low: Picking, high: Picking) {
         if low.of.same(high.of) {
             self.both(low.of.lhs, low.of.rhs);

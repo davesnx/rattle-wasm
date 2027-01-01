@@ -1,8 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! One function: its locals, its frame, and what the later steps write into.
-
 ghost { from Rattle.mid.specs.Graph use end_of, line_of };
 ghost { from Rattle.mid.specs.Grown use Sized };
 ghost {
@@ -23,61 +21,45 @@ use o3_graph::Graph;
 use object::Symbol;
 use select_base::joints::Joint;
 
-/// Why a function gets no code.
 pub type Refused = &'static str;
 
-/// Objects start here, so a constant offset below it never carries an address past 2^32.
 pub const LOWEST: u64 = 65536;
 
-/// What the linker writes into a body, as a number in LEB128.
 #[derive(Clone, Copy)]
 pub enum Fill {
-    /// The index of a function.
     Call(Symbol),
-    /// The index of the type of a function with this many parameters and results.
     Type(u32, u32),
-    /// The address of a static.
     Address(Symbol),
-    /// The address of this body's constants.
     Constants,
-    /// The lowest address that the stack may reach.
     StackEnd,
 }
 
 #[derive(Clone, Copy)]
 pub struct Hole {
-    /// How many of the body's bytes come before the number.
     pub at: usize,
     pub fill: Fill,
 }
 
 #[derive(Drop)]
 pub struct Body {
-    /// All are `i64`.
     pub parameters: u32,
     pub results: u32,
-    /// The declaration of locals and the code.
     pub bytes: Vec<u8>,
     pub holes: Vec<Hole>,
     pub constants: Vec<u64>,
 }
 
-/// Where a register of Mid lives.
 #[derive(Clone, Copy)]
 pub enum Home {
     None,
-    /// A local of type `i64`.
     Word(u32),
-    /// A half of a vector. The number counts the vectors.
     Low(u32),
     High(u32),
 }
 
 #[derive(Drop)]
 pub struct Homes {
-    /// By register.
     of: Vec<Home>,
-    /// The locals of type `i64`, with the parameters.
     words: u32,
     vectors: u32,
 }
@@ -89,7 +71,6 @@ pub struct Emitter<'a> {
     pub flow: &'a Flow,
     pub loops: &'a Loops,
     pub places: Places,
-    /// By line: what it does with the next one, on the two halves of a vector.
     pub joints: Vec<Option<Joint>>,
     homes: Homes,
     pub parameters: u32,
@@ -98,12 +79,10 @@ pub struct Emitter<'a> {
     pub refused: Option<Refused>,
 }
 
-/// How many locals of type `i64` the emitter keeps for itself, after the registers'.
 const SPARE_WORDS: u32 = 3;
 
 const SPARE_VECTORS: u32 = 2;
 
-/// Fills the tables `flow`, `dom` and `loops`.
 pub fn compile(
     f: &Func,
     graph: &Graph,
@@ -152,7 +131,6 @@ pub fn compile(
     })
 }
 
-/// Gives each register that the reached blocks name a home.
 fn settle(f: &Func, flow: &Flow, parameters: u32) -> Result<Homes, Refused>
     requires { Sized f.now × Shaped f.now }
 {
@@ -261,7 +239,6 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// The nth of the emitter's own locals of type `i64`.
     pub fn spare_word(&self, nth: u32) -> u32 {
         self.homes.words.saturating_add(nth)
     }
@@ -278,12 +255,10 @@ impl<'a> Emitter<'a> {
         self.vector_local(self.homes.vectors.saturating_add(nth))
     }
 
-    /// The local of type `i32` with the address of the function's area.
     fn frame(&self) -> u32 {
         self.spare_vector(SPARE_VECTORS)
     }
 
-    /// Runs of locals of one type.
     fn declare(&mut self) {
         let words = self.first_vector().saturating_sub(self.parameters);
         let vectors = self.homes.vectors.saturating_add(SPARE_VECTORS);
@@ -294,7 +269,6 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Takes the area from the stack, and moves the parameters that don't stay where they arrive.
     fn enter(&mut self) {
         if self.f.area > 0 {
             let size = self.area();
@@ -323,7 +297,6 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Gives the area back. The results are pushed after this.
     pub fn leave(&mut self) {
         if self.f.area > 0 {
             let size = self.area();
@@ -356,18 +329,15 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// `op` is `local.get`, `local.set` or `local.tee`.
     pub fn local(&mut self, op: u8, index: u32) {
         self.out.push(op);
         unsigned(&mut self.out, index as u64);
     }
 
-    /// Pushes the address of the function's area, as an `i32`.
     pub fn push_area(&mut self) {
         self.local(0x20, self.frame());
     }
 
-    /// Pushes the whole word.
     pub fn word(&mut self, from: Operand) {
         match from {
             Operand::Imm { bits } => i64_const(&mut self.out, bits.cast_signed()),
@@ -388,7 +358,6 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Pushes the low 32 bits, as an `i32`.
     pub fn half(&mut self, from: Operand) {
         match from {
             Operand::Imm { bits } => i32_const(&mut self.out, half_of(bits)),
@@ -399,7 +368,6 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Pops an `i64` into the register.
     pub fn set(&mut self, to: Reg) {
         let (vector, lane) = match self.home(to) {
             Home::Word(local) => return self.local(0x21, local),
@@ -416,7 +384,6 @@ impl<'a> Emitter<'a> {
         self.local(0x21, vector);
     }
 
-    /// Pops an `i32` into the register, whose upper half becomes 0.
     pub fn set_half(&mut self, to: Reg) {
         self.out.push(0xad);
         self.set(to);
